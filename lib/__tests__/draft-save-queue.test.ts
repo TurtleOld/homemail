@@ -59,7 +59,6 @@ describe('createSaveQueue', () => {
     const queue = queueOf(save, { hasPendingChanges: () => dirty });
 
     const closing = queue.run();
-    // The user removes a file while the request is on the wire.
     dirty = true;
     const closingAgain = queue.run();
     await finish({ status: 'saved', revision: 1 });
@@ -68,7 +67,6 @@ describe('createSaveQueue', () => {
     dirty = false;
     await finish({ status: 'saved', revision: 2 });
 
-    // Both callers settle on the outcome that covers the newest revision.
     await expect(closing).resolves.toEqual({ status: 'saved', revision: 2 });
     await expect(closingAgain).resolves.toEqual({ status: 'saved', revision: 2 });
   });
@@ -92,9 +90,8 @@ describe('createSaveQueue', () => {
     const state = { draftId: 'draft-a' };
 
     const autosave = queue.run();
-    state.draftId = 'draft-b'; // the save reports the replacement it created
+    state.draftId = 'draft-b';
 
-    // Sending waits for that request, then reads the replaced draft id.
     const sending = queue.wait();
     expect(save).toHaveBeenCalledOnce();
     await finish({ status: 'saved', revision: 1 });

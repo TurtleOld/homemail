@@ -184,7 +184,6 @@ describe('Compose draft saving', () => {
     await flush();
     expect(pendingSaves).toHaveLength(1);
 
-    // The user keeps editing while the request is on the wire.
     fireEvent.change(screen.getByPlaceholderText('subjectPlaceholder'), {
       target: { value: 'Edited while saving' },
     });
@@ -230,7 +229,6 @@ describe('Compose draft saving', () => {
     await flush();
     expect(pendingSaves).toHaveLength(1);
 
-    // The user switches to another minimized draft before the answer arrives.
     rerender(
       <Compose
         open
@@ -248,18 +246,14 @@ describe('Compose draft saving', () => {
     });
     await flush();
 
-    // The replaced draft still has a tab, so that tab is pointed at the copy the
-    // server now holds — under the id of the tab that saved it.
     expect(onDraftSaved).toHaveBeenCalledWith(
       expect.objectContaining({ tabId: 'tab-a', id: 'draft-a2', subject: 'Original subject' })
     );
 
-    // The draft that is open now keeps its own text, and its composer stays open.
     expect(screen.getByDisplayValue('Second draft')).toBeInTheDocument();
     expect(onClose).not.toHaveBeenCalled();
   });
   it('takes the new draft id when the same tab is opened again before the answer', async () => {
-    // The tab of A, as the layout keeps it: every save reported for it lands here.
     const tabA = { draft: draft({ attachments: [attachment('blob-a')] }) };
     const onDraftSaved = vi.fn((saved: any) => {
       tabA.draft = { ...tabA.draft, id: saved.id, attachments: saved.attachments };
@@ -272,8 +266,6 @@ describe('Compose draft saving', () => {
       onMinimize,
     });
 
-    // The subject typed in A and a file picked before leaving are part of the save
-    // that is in flight; the tab record keeps the older subject and file list.
     fireEvent.change(screen.getByPlaceholderText('subjectPlaceholder'), {
       target: { value: 'Saved subject' },
     });
@@ -319,13 +311,10 @@ describe('Compose draft saving', () => {
     expect(screen.queryByText('new.txt')).not.toBeInTheDocument();
     expect(screen.getByDisplayValue('Original subject')).toBeInTheDocument();
 
-    // A file picked in the reopened tab, and a body typed there: their own edits,
-    // kept while the fields this session never touched follow the saved revision.
     await attachFile('second.txt');
     expect(screen.getByText('second.txt')).toBeInTheDocument();
     editorState.html = '<p>Edited after returning</p>';
 
-    // The copy the server made holds both attachments under new references.
     await settleSaves({
       id: 'draft-a2',
       attachments: [attachment('blob-a2'), { ...attachment('blob-b2'), filename: 'new.txt' }],
@@ -341,17 +330,12 @@ describe('Compose draft saving', () => {
         ],
       })
     );
-    // The saved revision is the base, so the file the tab record lacked is back —
-    // under the reference the server stored it with — and so is its subject.
     expect(screen.getByText('report.pdf')).toBeInTheDocument();
     expect(screen.getByText('new.txt')).toBeInTheDocument();
     expect(screen.getByText('second.txt')).toBeInTheDocument();
     expect(screen.getByDisplayValue('Saved subject')).toBeInTheDocument();
-    // The body was typed in after the reopening, so the saved one does not replace it.
     expect(editorState.html).toBe('<p>Edited after returning</p>');
 
-    // The open editor belongs to the replaced draft, so its next save addresses
-    // the copy the server now holds — both attachment references included.
     fireEvent.change(screen.getByPlaceholderText('subjectPlaceholder'), {
       target: { value: 'Back on the first draft' },
     });
@@ -371,7 +355,6 @@ describe('Compose draft saving', () => {
     });
   });
   it('keeps the attachment row of a reopened tab pointed at the live copy', async () => {
-    // The tab of A as the layout keeps it: each reported save updates it.
     const tabA = { draft: draft({ attachments: [attachment('blob-a')] }) };
     const onDraftSaved = vi.fn((saved: any) => {
       tabA.draft = { ...tabA.draft, id: saved.id, attachments: saved.attachments };
@@ -394,13 +377,10 @@ describe('Compose draft saving', () => {
     await flush();
     await settleSaves({ id: 'draft-a2', attachments: [attachment('blob-a2')] });
 
-    // The tab now holds the copy the server made, under a new reference.
     expect(tabA.draft.attachments).toEqual([
       expect.objectContaining({ blobId: 'blob-a2', clientId: expect.any(String) }),
     ]);
 
-    // Reopening the tab brings the attachment back with the identity it had, so a
-    // save of this session can still map its own answer onto the row.
     rerender(view());
     await flush();
     expect(screen.getByText('report.pdf')).toBeInTheDocument();
@@ -415,7 +395,6 @@ describe('Compose draft saving', () => {
       attachments: [{ filename: 'report.pdf', mime: 'application/pdf', blobId: 'blob-a2' }],
     });
 
-    // Leaving the tab and coming back while that save runs must not lose the row.
     rerender(
       <Compose
         open
@@ -431,7 +410,6 @@ describe('Compose draft saving', () => {
     await flush();
     await settleSaves({ id: 'draft-a3', attachments: [attachment('blob-a3')] });
 
-    // A stale reference here would point at the draft the save just destroyed.
     fireEvent.click(screen.getByLabelText('close'));
     await flush();
     expect(saveBodies.at(-1)).toMatchObject({
@@ -443,7 +421,6 @@ describe('Compose draft saving', () => {
     const initialDraft = draft({ cc: ['cc@example.test'] });
     const { rerender } = renderCompose({ tabId: 'tab-a', initialDraft, onDraftSaved });
 
-    // Cc is shown because the restored draft has a recipient there.
     expect(screen.getByDisplayValue('cc@example.test')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'hide' }));
     await flush();
@@ -451,14 +428,12 @@ describe('Compose draft saving', () => {
     fireEvent.click(screen.getByLabelText('close'));
     await flush();
 
-    // The message the server stores has no Cc, and the tab must not keep one.
     expect(saveBodies[0]).toMatchObject({ cc: [] });
     await settleSaves({ id: 'draft-a2', attachments: [] });
 
     const savedTab = onDraftSaved.mock.calls[0]![0] as { id: string; cc: string; showCc: boolean };
     expect(savedTab).toMatchObject({ id: 'draft-a2', cc: '', showCc: false });
 
-    // Reopening the tab from that record leaves Cc hidden and empty.
     rerender(
       <Compose
         open

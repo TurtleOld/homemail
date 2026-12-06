@@ -952,13 +952,10 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
   }, []);
 
   const handleDraftSent = useCallback((tabId: string) => {
-    // A sent draft is gone from the server, so its tab must not stay offered.
     setMinimizedDrafts((prev) => prev.filter((d) => d.tabId !== tabId));
   }, []);
 
   const handleDraftSaved = useCallback((saved: SavedDraftTab) => {
-    // The tab becomes the confirmed revision: its id, its references and the text
-    // the server holds, so restoring it cannot bring back a replaced draft.
     setMinimizedDrafts((prev) =>
       prev.map((draft) => (draft.tabId === saved.tabId ? { ...draft, ...saved } : draft))
     );
@@ -1031,7 +1028,6 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
       ? {
           id: activeDraft.id,
           to: parseEmailList(activeDraft.to),
-          // A hidden recipient field is empty in the saved message.
           cc: activeDraft.showCc ? parseEmailList(activeDraft.cc) : [],
           bcc: activeDraft.showBcc ? parseEmailList(activeDraft.bcc) : [],
           subject: activeDraft.subject,

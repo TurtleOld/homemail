@@ -258,8 +258,6 @@ async function uploadAttachmentPart(
   let blobId = attachment.blobId;
 
   if (!blobId) {
-    // A part with neither content nor a blob id would vanish from the message
-    // silently, so it fails instead.
     if (!attachment.data) {
       throw new Error(`Attachment ${attachment.filename} has no content and no blob id`);
     }
@@ -1774,8 +1772,6 @@ export class StalwartJMAPProvider implements MailProvider {
         draft.bcc && draft.bcc.length > 0 ? draft.bcc.map((email) => ({ email })) : undefined;
 
       const replace = async (): Promise<SavedDraft> => {
-        // Checked before anything is stored: an id that is not a draft of this
-        // account must never be replaced, even if the client claims it is.
         if (draft.id) {
           await this.ensureDraftTarget(client, actualAccountId, draft.id, draftsMailbox.id);
         }
@@ -1835,7 +1831,6 @@ export class StalwartJMAPProvider implements MailProvider {
           notUpdated?: Record<string, any>;
         };
         if (!data.created || Object.keys(data.created).length === 0) {
-          // Provide actionable error details instead of a generic message.
           const notCreated = data.notCreated ? JSON.stringify(data.notCreated) : undefined;
           const notUpdated = data.notUpdated ? JSON.stringify(data.notUpdated) : undefined;
           if (notCreated || notUpdated) {
@@ -1848,8 +1843,6 @@ export class StalwartJMAPProvider implements MailProvider {
 
         const createdId = Object.values(data.created)[0].id;
 
-        // Drops the replacement and reports the original failure, so the composer
-        // keeps working against the draft it already knows.
         const rollback = async (error: unknown): Promise<never> => {
           try {
             await client.destroyEmails([createdId], actualAccountId);
@@ -1880,8 +1873,6 @@ export class StalwartJMAPProvider implements MailProvider {
 
         if (draft.id) {
           try {
-            // deleteDraft re-checks that the email really is a draft before
-            // destroying it, so a stale or foreign id is never deleted here.
             await this.deleteDraft(accountId, draft.id);
           } catch (error) {
             // A lost response leaves the outcome unknown: the server may already

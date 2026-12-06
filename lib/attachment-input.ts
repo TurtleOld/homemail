@@ -39,7 +39,6 @@ function isBase64(value: string): boolean {
     if (!isAlphanumeric && !isSymbol) return false;
   }
 
-  // Only padding may follow the first '='.
   for (let index = contentEnd; index < value.length; index += 1) {
     if (value.charCodeAt(index) !== 61) return false; // '='
   }

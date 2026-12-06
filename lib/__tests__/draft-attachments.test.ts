@@ -99,7 +99,6 @@ describe('applySavedAttachments', () => {
   });
 
   it('binds the response through the rows that were sent, not their position', () => {
-    // The user removed the first file while the request was running.
     const sent = [row('file-1'), row('file-2')];
     const current = [row('file-2')];
 
@@ -159,7 +158,6 @@ describe('mergeReopenedAttachments', () => {
   it('takes the saved revision when the reopened tab was not edited', () => {
     const confirmed = [restored('row-1', 'blob-2')];
 
-    // The reopened tab was rebuilt from the pre-save snapshot.
     expect(
       mergeReopenedAttachments(
         confirmed,

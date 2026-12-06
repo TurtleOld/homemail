@@ -350,15 +350,10 @@ export function Compose({
     if (hydratedAttachmentsRef.current === hydrationKey) return;
     hydratedAttachmentsRef.current = hydrationKey;
 
-    // A new opening starts a new tab and a new session: a response of the draft
-    // that was open before must not land here. Revisions keep counting across
-    // openings, so a number from one session can never describe another's work.
     tabIdRef.current = tabId ?? `draft_${Date.now()}`;
     sessionIdRef.current += 1;
     isDirtyRef.current = false;
 
-    // Fields are collected first, so the values this opening set can be recorded
-    // as its baseline: restoring a snapshot is not an edit the user made.
     let fields: ComposerFields = {
       to: '',
       cc: '',
@@ -408,8 +403,6 @@ export function Compose({
     setShowBcc(fields.showBcc);
     setSubject(fields.subject);
     fieldsBaselineRef.current = fieldsSignature(fields);
-    // What this opening set, so a later response can tell an untouched field from
-    // one the user edited after coming back to the tab.
     hydratedFieldsRef.current = fields;
     hydratedHtmlRef.current = editor.getHTML();
     requestAnimationFrame(() => {
@@ -470,7 +463,6 @@ export function Compose({
 
   useEffect(() => {
     if (!didInitRef.current || !open) return;
-    // Values this component set itself (a restored snapshot) match the baseline.
     if (fieldsSignature({ to, cc, bcc, showCc, showBcc, subject }) === fieldsBaselineRef.current) {
       return;
     }
@@ -495,8 +487,6 @@ export function Compose({
     // with `sent`, not with whatever the user changes while the request runs.
     const sent = state.attachments;
     const revision = revisionRef.current;
-    // Set when the answer lands on a tab that was reopened in the meantime: its
-    // rows no longer line up with `sent`, so the confirmed list leads instead.
     let reopened = false;
 
     setSaving(true);
@@ -518,8 +508,6 @@ export function Compose({
       });
 
       if (!res.ok) {
-        // Another draft was opened while this request ran: its error is not this
-        // one's problem, and its text must not be replaced by this response.
         if (sessionIdRef.current !== session) return { status: 'stale' };
 
         const errorData = await res.json().catch(() => ({}));
@@ -534,15 +522,11 @@ export function Compose({
 
       const data = (await res.json()) as { id: string; attachments?: DraftAttachment[] };
       const draft: SavedDraft = { id: data.id, attachments: data.attachments ?? [] };
-      // The tab keeps the rows of the revision that was sent — with their local
-      // ids — so reopening it maps later answers onto the same rows.
       const tabAttachments = applySavedAttachments(sent, sent, draft.attachments);
       const savedTab: SavedDraftTab = {
         tabId,
         id: draft.id,
         to: state.to,
-        // Hidden recipients are not part of the saved message, so the tab must not
-        // carry them back when it is reopened.
         cc: state.showCc ? state.cc : '',
         bcc: state.showBcc ? state.bcc : '',
         showCc: state.showCc,
@@ -557,8 +541,6 @@ export function Compose({
         // tab has to follow the replacement or it would keep a dead draft id.
         onDraftSavedRef.current?.(savedTab);
 
-        // Returning to this very tab before the answer arrived leaves the editor
-        // on the replaced draft, so it takes the new id and references instead.
         if (tabIdRef.current !== tabId) return { status: 'stale' };
         reopened = true;
       }
@@ -571,12 +553,7 @@ export function Compose({
         : applySavedAttachments(live.attachments, sent, draft.attachments);
 
       if (reopened) {
-        // The session that reopened the tab started from the snapshot taken before
-        // this save. Every field, body and file list it has not touched since is
-        // taken from the revision the server now holds; edits it did make stay.
         const hydrated = hydratedFieldsRef.current;
-        // A recipient field and its visibility travel together: restoring a hidden
-        // copy of Cc must not revive recipients the saved message does not have.
         const cc = restorePair(
           { value: live.cc, shown: live.showCc },
           hydrated ? { value: hydrated.cc, shown: hydrated.showCc } : null,
@@ -605,7 +582,6 @@ export function Compose({
         setShowCc(restored.showCc);
         setShowBcc(restored.showBcc);
         setSubject(restored.subject);
-        // The restored values are the new baseline, not an edit.
         fieldsBaselineRef.current = fieldsSignature(restored);
 
         if (bodyUntouched) {
@@ -625,11 +601,7 @@ export function Compose({
           ? mergeReopenedAttachments(tabAttachments, hydratedRowsRef.current, prev)
           : applySavedAttachments(prev, sent, draft.attachments)
       );
-      // A minimized tab follows the replacement, otherwise it keeps saving into a
-      // draft this save already removed.
       onDraftSavedRef.current?.(savedTab);
-      // Edits made while the request was running are not covered by this save, and
-      // a session that replaced this one owns its own work.
       if (!reopened && revisionRef.current === revision) {
         isDirtyRef.current = false;
         setIsDirty(false);
@@ -704,13 +676,9 @@ export function Compose({
     sendInProgressRef.current = true;
     const sendSession = sessionIdRef.current;
     try {
-      // Let a running save finish before reading the draft: it replaces the draft
-      // this message would otherwise address, blob references included.
       await saveQueueRef.current!.wait();
       if (sessionIdRef.current !== sendSession) return;
 
-      // Everything below reads one snapshot, so a save that settled while this
-      // ran cannot leave the message addressing a draft that no longer exists.
       const sendState = draftStateRef.current;
 
       let html = editor.getHTML();
@@ -825,8 +793,6 @@ export function Compose({
         toast.success(
           t('scheduledSuccess', { date: new Date(responseData.sendAt).toLocaleString() })
         );
-        // The draft is on its way whatever is open now, so its tab goes; only the
-        // composer to close is the one this message came from.
         onDraftSent?.(sendTabId);
         if (sessionIdRef.current === sendSession) onClose();
         setSending(false);
@@ -881,8 +847,6 @@ export function Compose({
       }
 
       toast.success(t('sent'));
-      // The sent draft is gone from the server, whatever is open now, so its tab
-      // goes; a composer that was opened meanwhile must not be closed.
       onDraftSent?.(sendTabId);
       if (sessionIdRef.current === sendSession) onClose();
     } catch (error) {
@@ -988,33 +952,25 @@ export function Compose({
   };
 
   const handleClose = async () => {
-    // A send owns the draft: saving now would replace what is being sent.
     if (sendInProgressRef.current) return;
 
     let result = await saveDraft();
 
-    // Nothing worth keeping (no recipient, subject or body): close as before.
     if (result.status === 'empty') {
       onClose();
       return;
     }
 
-    // A file or text changed while the request was running: the response does
-    // not describe it, so save the newer revision before folding away.
     if (result.status === 'saved' && isDirtyRef.current) {
       result = await saveDraft();
     }
 
-    // A stale response belongs to a draft that is no longer open: nothing to fold
-    // away here.
     if (result.status === 'stale') return;
 
     // A failed save, or a revision still unsaved, keeps the editor open: the
     // text and the files exist only in the browser at this point.
     if (result.status !== 'saved' || isDirtyRef.current) return;
 
-    // The tab holds the confirmed snapshot, not the values this handler closed
-    // over, so a file removed during the request is not restored with it.
     const snapshot = draftStateRef.current;
     if (onMinimize && (snapshot.to || snapshot.subject || editor?.getHTML())) {
       onMinimize({
@@ -1027,8 +983,6 @@ export function Compose({
         showBcc: snapshot.showBcc,
         subject: snapshot.subject,
         html: editor?.getHTML() || '',
-        // The live rows carry the references of the saved revision and the local
-        // ids a later reopening keeps.
         attachments: snapshot.attachments,
       });
     } else {

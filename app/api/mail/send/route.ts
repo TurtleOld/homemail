@@ -140,8 +140,6 @@ export async function POST(request: NextRequest) {
         return NextResponse.json({ error: 'Scheduled send time must be in the future' }, { status: 400 });
       }
 
-      // The draft may be replaced or deleted before dispatch, and a part blob id
-      // only works while its draft exists, so the content is copied now.
       const scheduledAttachments = await resolveScheduledAttachments(
         validatedData.attachments,
         validatedData.draftId,

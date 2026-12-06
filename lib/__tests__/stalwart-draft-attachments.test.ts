@@ -70,7 +70,6 @@ function draftClient(
         const stored = storedDrafts[emailId];
         return stored ? [stored] : [];
       }
-      // Draft check and deleteDraft read the mailbox membership of the id.
       return [
         draftEmail ?? { id: emailId, keywords: { $draft: true }, mailboxIds: { 'drafts-1': true } },
       ];
@@ -329,7 +328,6 @@ describe('StalwartJMAPProvider saveDraft attachments', () => {
     const provider = providerWithClient(
       draftClient(request, {
         uploadBlob: vi.fn().mockResolvedValue('blob-b'),
-        // The server reports the replacement without the stored part.
         storedDrafts: { 'draft-b': storedDraft('draft-b', []) },
         destroyEmails,
       })
@@ -347,7 +345,6 @@ describe('StalwartJMAPProvider saveDraft attachments', () => {
       })
     ).rejects.toThrow(/could not be read back/);
 
-    // The replacement is removed and the draft the composer knows is untouched.
     expect(destroyEmails).toHaveBeenCalledOnce();
     expect(destroyEmails).toHaveBeenCalledWith(['draft-b'], 'account-1');
   });
@@ -376,8 +373,8 @@ describe('StalwartJMAPProvider saveDraft attachments', () => {
     const request = vi.fn().mockResolvedValue(createdResponse('draft-2'));
     const destroyEmails = vi
       .fn()
-      .mockRejectedValueOnce(new Error('destroy failed')) // deleteDraft
-      .mockResolvedValueOnce(undefined); // rollback
+      .mockRejectedValueOnce(new Error('destroy failed'))
+      .mockResolvedValueOnce(undefined);
     const provider = providerWithClient(draftClient(request, { destroyEmails }));
 
     await expect(
@@ -401,7 +398,6 @@ describe('StalwartJMAPProvider saveDraft attachments', () => {
     const destroyEmails = vi.fn().mockRejectedValue(new Error('socket hang up'));
     const getEmails = vi.fn(async (ids: string[], args?: { properties?: string[] }) => {
       const properties = args?.properties ?? [];
-      // The existence check finds nothing: the original is already removed.
       if (properties.length === 1) return [];
       return [{ id: ids[0], keywords: { $draft: true }, mailboxIds: { 'drafts-1': true } }];
     });
@@ -499,7 +495,6 @@ describe('StalwartJMAPProvider saveDraft attachments', () => {
     expect(first.status).toBe('fulfilled');
     expect(second).toMatchObject({ status: 'rejected' });
     expect((second as PromiseRejectedResult).reason).toBeInstanceOf(DraftConflictError);
-    // The second save waited for the first instead of storing a second copy.
     expect(request).toHaveBeenCalledOnce();
   });
 
@@ -622,7 +617,6 @@ describe('draft attachment round trip', () => {
       })
     );
 
-    // 1. Save: the picked file is uploaded and its reference comes back.
     const saved = await provider.saveDraft('account-1', {
       to: ['recipient@example.test'],
       subject: 'Report',
@@ -631,7 +625,6 @@ describe('draft attachment round trip', () => {
     });
     expect(uploadBlob).toHaveBeenCalledWith(content, 'account-1', 'application/pdf');
 
-    // 2. Reopen: the stored draft reports the attachment of the saved draft.
     const reopened = await provider.getMessage('account-1', saved.id);
     expect(reopened?.attachments).toEqual([
       expect.objectContaining({
@@ -642,8 +635,6 @@ describe('draft attachment round trip', () => {
       }),
     ]);
 
-    // 3. Send what the reopened draft carries, through the same conversions the
-    // composer uses, so the round trip is the tested path.
     await provider.sendMessage('account-1', {
       to: ['recipient@example.test'],
       subject: 'Report',
