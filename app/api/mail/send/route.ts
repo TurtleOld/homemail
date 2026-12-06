@@ -163,7 +163,13 @@ export async function POST(request: NextRequest) {
         createdAt: new Date(),
         updatedAt: new Date(),
       };
-      await writeStorage(`delivery:${session.accountId}:${messageId}`, tracking);
+      // The server already accepted the message, so a tracking write failure must not
+      // fail the request: a false error would prompt the user to send the mail again.
+      try {
+        await writeStorage(`delivery:${session.accountId}:${messageId}`, tracking);
+      } catch (error) {
+        logger.error('Failed to save delivery tracking after sending:', error);
+      }
     }
 
     if (validatedData.draftId) {

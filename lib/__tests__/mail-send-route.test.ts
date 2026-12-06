@@ -7,6 +7,8 @@ const mocks = vi.hoisted(() => ({
   getMailProviderForAccount: vi.fn(),
   sendMessage: vi.fn(),
   deleteDraft: vi.fn(),
+  writeStorage: vi.fn(),
+  loggerError: vi.fn(),
 }));
 
 vi.mock('@/lib/csrf', () => ({ validateCsrf: mocks.validateCsrf }));
@@ -26,10 +28,13 @@ vi.mock('@/lib/security-logger', () => ({
   SecurityLogger: { logSuspiciousActivity: vi.fn() },
 }));
 vi.mock('@/lib/storage', () => ({
-  writeStorage: vi.fn(),
+  writeStorage: mocks.writeStorage,
   readStorage: vi.fn(),
   encryptData: (value: string) => value,
   decryptData: (value: string) => value,
+}));
+vi.mock('@/lib/logger', () => ({
+  logger: { error: mocks.loggerError },
 }));
 
 import { POST } from '@/app/api/mail/send/route';
@@ -100,6 +105,40 @@ describe('mail send route', () => {
       'current-account',
       expect.objectContaining({ requestReadReceipt: true })
     );
+  });
+
+  it('confirms the send when delivery tracking cannot be saved', async () => {
+    mocks.writeStorage.mockRejectedValue(new Error('storage is read-only'));
+
+    const response = await POST(sendRequest({
+      to: ['recipient@example.test'],
+      subject: 'Hello',
+      html: '<p>Body</p>',
+      requestReadReceipt: true,
+    }));
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ success: true, messageId: 'sent-message-id' });
+    expect(mocks.sendMessage).toHaveBeenCalledOnce();
+    expect(mocks.loggerError).toHaveBeenCalledWith(
+      expect.stringContaining('delivery tracking'),
+      expect.any(Error)
+    );
+  });
+
+  it('reports a provider failure as an error instead of a successful send', async () => {
+    mocks.sendMessage.mockRejectedValue(new Error('upstream refused'));
+
+    const response = await POST(sendRequest({
+      to: ['recipient@example.test'],
+      subject: 'Hello',
+      html: '<p>Body</p>',
+      requestReadReceipt: true,
+    }));
+
+    expect(response.status).toBe(500);
+    expect(await response.json()).toEqual({ error: 'Internal server error' });
+    expect(mocks.writeStorage).not.toHaveBeenCalled();
   });
 
   it('returns validation issues as details for an invalid body', async () => {
