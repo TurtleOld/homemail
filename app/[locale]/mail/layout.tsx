@@ -19,10 +19,12 @@ import type {
   MessageDetail,
   MessageThreadDetail,
   Draft,
+  DraftAttachment,
   QuickFilterType,
   FilterGroup,
   Label,
 } from '@/lib/types';
+import { draftAttachmentsFromMessage } from '@/lib/draft-attachments';
 import { Button } from '@/components/ui/button';
 import {
   Trash2,
@@ -64,7 +66,8 @@ import { useSwipeable } from 'react-swipeable';
 import { useHotkeys } from 'react-hotkeys-hook';
 import { getMailViewport } from '@/lib/mail-responsive';
 import { getLocalizedFolderName } from '@/lib/folder-name';
-import { cn } from '@/lib/utils';
+import { cn, parseEmailList } from '@/lib/utils';
+import type { MinimizedDraft, SavedDraftTab } from '@/components/compose';
 import {
   buildMailListHref,
   buildMailMessageHref,
@@ -77,13 +80,6 @@ import {
   writeMailScrollOffset,
   writeMailScrollPosition,
 } from '@/lib/mail-scroll-state';
-
-interface MinimizedDraft {
-  id: string;
-  to: string;
-  subject: string;
-  html: string;
-}
 
 interface Signature {
   id: string;
@@ -163,7 +159,7 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
   const [filterGroup, setFilterGroup] = useState<FilterGroup | undefined>();
   const [realtimeConnected, setRealtimeConnected] = useState(false);
   const [minimizedDrafts, setMinimizedDrafts] = useState<MinimizedDraft[]>([]);
-  const [activeDraftId, setActiveDraftId] = useState<string | null>(null);
+  const [activeDraftTabId, setActiveDraftTabId] = useState<string | null>(null);
   const [loadedDraft, setLoadedDraft] = useState<Draft | null>(null);
   const openingDraftIdRef = useRef<string | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(false);
@@ -864,7 +860,7 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
     });
     setForwardFrom(null);
     setLoadedDraft(null);
-    setActiveDraftId(null);
+    setActiveDraftTabId(null);
     setComposerMode('inline');
     setComposeOpen(true);
   };
@@ -894,7 +890,7 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
     });
     setForwardFrom(null);
     setLoadedDraft(null);
-    setActiveDraftId(null);
+    setActiveDraftTabId(null);
     setComposerMode('inline');
     setComposeOpen(true);
   };
@@ -907,7 +903,7 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
     });
     setReplyTo(null);
     setLoadedDraft(null);
-    setActiveDraftId(null);
+    setActiveDraftTabId(null);
     setComposerMode('inline');
     setComposeOpen(true);
   };
@@ -927,20 +923,21 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
 
   const handleMinimizeDraft = useCallback((draft: MinimizedDraft) => {
     setMinimizedDrafts((prev) => {
-      const existing = prev.find((d) => d.id === draft.id);
-      if (existing) return prev.map((d) => (d.id === draft.id ? draft : d));
+      // Matched by tab, not by draft id: the saved draft got a new id.
+      const existing = prev.find((d) => d.tabId === draft.tabId);
+      if (existing) return prev.map((d) => (d.tabId === draft.tabId ? draft : d));
       return [...prev, draft];
     });
     setComposeOpen(false);
-    setActiveDraftId(null);
+    setActiveDraftTabId(null);
   }, []);
 
   const handleRestoreDraft = useCallback(
-    (draftId: string) => {
-      const draft = minimizedDrafts.find((d) => d.id === draftId);
+    (tabId: string) => {
+      const draft = minimizedDrafts.find((d) => d.tabId === tabId);
       if (draft) {
         setLoadedDraft(null);
-        setActiveDraftId(draftId);
+        setActiveDraftTabId(tabId);
         setReplyTo(null);
         setForwardFrom(null);
         setComposerMode('floating');
@@ -950,15 +947,28 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
     [minimizedDrafts]
   );
 
-  const handleCloseDraft = useCallback((draftId: string) => {
-    setMinimizedDrafts((prev) => prev.filter((d) => d.id !== draftId));
+  const handleCloseDraft = useCallback((tabId: string) => {
+    setMinimizedDrafts((prev) => prev.filter((d) => d.tabId !== tabId));
+  }, []);
+
+  const handleDraftSent = useCallback((tabId: string) => {
+    // A sent draft is gone from the server, so its tab must not stay offered.
+    setMinimizedDrafts((prev) => prev.filter((d) => d.tabId !== tabId));
+  }, []);
+
+  const handleDraftSaved = useCallback((saved: SavedDraftTab) => {
+    // The tab becomes the confirmed revision: its id, its references and the text
+    // the server holds, so restoring it cannot bring back a replaced draft.
+    setMinimizedDrafts((prev) =>
+      prev.map((draft) => (draft.tabId === saved.tabId ? { ...draft, ...saved } : draft))
+    );
   }, []);
 
   const handleComposeClose = useCallback(() => {
     setComposeOpen(false);
     setReplyTo(null);
     setForwardFrom(null);
-    setActiveDraftId(null);
+    setActiveDraftTabId(null);
     setLoadedDraft(null);
   }, []);
 
@@ -980,9 +990,10 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
           bcc: messageDetail.bcc?.map((b) => b.email),
           subject: messageDetail.subject,
           html: messageDetail.body.html || messageDetail.body.text?.replace(/\n/g, '<br>') || '',
+          attachments: draftAttachmentsFromMessage(messageDetail.attachments),
         };
         setLoadedDraft(draft);
-        setActiveDraftId(draft.id ?? null);
+        setActiveDraftTabId(null);
         setReplyTo(null);
         setForwardFrom(null);
         setComposerMode('floating');
@@ -1011,15 +1022,21 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
     [selectedFolderId, folders, navigateToMessage, openDraftForEditing]
   );
 
-  const activeDraft = activeDraftId ? minimizedDrafts.find((d) => d.id === activeDraftId) : null;
+  const activeDraft = activeDraftTabId
+    ? minimizedDrafts.find((d) => d.tabId === activeDraftTabId)
+    : null;
   const composeDraft =
     loadedDraft ||
     (activeDraft
       ? {
           id: activeDraft.id,
-          to: activeDraft.to ? [activeDraft.to] : [],
+          to: parseEmailList(activeDraft.to),
+          // A hidden recipient field is empty in the saved message.
+          cc: activeDraft.showCc ? parseEmailList(activeDraft.cc) : [],
+          bcc: activeDraft.showBcc ? parseEmailList(activeDraft.bcc) : [],
           subject: activeDraft.subject,
           html: activeDraft.html,
+          attachments: activeDraft.attachments,
         }
       : undefined);
 
@@ -1107,7 +1124,7 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
         setReplyTo(null);
         setForwardFrom(null);
         setLoadedDraft(null);
-        setActiveDraftId(null);
+        setActiveDraftTabId(null);
         setComposerMode('floating');
         setComposeOpen(true);
       }
@@ -1472,7 +1489,7 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
               setReplyTo(null);
               setForwardFrom(null);
               setLoadedDraft(null);
-              setActiveDraftId(null);
+              setActiveDraftTabId(null);
               setComposerMode('floating');
               setComposeOpen(true);
             }}
@@ -1506,7 +1523,7 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
                   setReplyTo(null);
                   setForwardFrom(null);
                   setLoadedDraft(null);
-                  setActiveDraftId(null);
+                  setActiveDraftTabId(null);
                   setComposerMode('floating');
                   setComposeOpen(true);
                   if (isNavigationOverlay) setSidebarOpen(false);
@@ -1817,18 +1834,21 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
         mode="floating"
         onClose={handleComposeClose}
         onMinimize={handleMinimizeDraft}
+        onDraftSaved={handleDraftSaved}
+        onDraftSent={handleDraftSent}
         replyTo={replyTo || undefined}
         forwardFrom={forwardFrom || undefined}
         initialDraft={composeDraft}
+        tabId={activeDraftTabId ?? undefined}
         signatures={settings?.signatures || []}
       />
       {minimizedDrafts.length > 0 && (
         <div className="fixed bottom-0 right-4 flex gap-2 z-50 max-md:right-2 max-md:bottom-16">
           {minimizedDrafts.map((draft) => (
             <div
-              key={draft.id}
+              key={draft.tabId}
               className="flex cursor-pointer items-center gap-2 rounded-t-2xl border border-white/80 bg-background/95 px-3 py-2 shadow-lg transition-colors hover:mail-hover-surface"
-              onClick={() => handleRestoreDraft(draft.id)}
+              onClick={() => handleRestoreDraft(draft.tabId)}
             >
               <FileText className="h-4 w-4 text-muted-foreground" />
               <span className="text-sm max-w-[150px] truncate">
@@ -1837,7 +1857,7 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
               <button
                 onClick={(e) => {
                   e.stopPropagation();
-                  handleCloseDraft(draft.id);
+                  handleCloseDraft(draft.tabId);
                 }}
                 className="p-1 hover:bg-destructive/20 rounded"
               >

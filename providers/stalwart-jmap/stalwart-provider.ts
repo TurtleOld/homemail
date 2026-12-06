@@ -1,4 +1,5 @@
-import type { MailProvider } from '../mail-provider';
+import type { MailProvider, ProviderDraft } from '../mail-provider';
+import { withInProcessLock } from '@/lib/in-process-lock';
 import type {
   Account,
   Folder,
@@ -6,12 +7,16 @@ import type {
   MessageDetail,
   MessageThreadDetail,
   Draft,
+  DraftAttachment,
   Attachment,
   MessageSourceHandle,
   MessageSourceDiagnostics,
   SourceAuthResult,
   SourceAuthStatus,
+  OutgoingAttachment,
+  SavedDraft,
 } from '@/lib/types';
+import { draftAttachmentsFromMessage } from '@/lib/draft-attachments';
 import { logger } from '@/lib/logger';
 import { JMAPClient } from './jmap-client';
 import { convertFilterToJMAP } from '@/lib/filter-to-jmap';
@@ -225,6 +230,123 @@ function parseDkimResult(authResultsHeader: string, dkimSignatureHeader: string)
   return { status: 'unavailable', domain };
 }
 
+/** An attachment leaf of an email body structure (RFC 8621, section 4.1.4). */
+type AttachmentPart = {
+  blobId: string;
+  type: string;
+  name: string;
+  disposition: 'attachment';
+};
+
+/**
+ * Stores the content of one attachment as a blob of its own.
+ *
+ * Args:
+ *   client: JMAP client of the account.
+ *   accountId: Account that stores the message.
+ *   attachment: Attachment to store, carrying either content or a blob id of
+ *     the draft being replaced (its content is embedded in the new message).
+ *
+ * Returns:
+ *   The body part referencing the stored content.
+ */
+async function uploadAttachmentPart(
+  client: JMAPClient,
+  accountId: string,
+  attachment: OutgoingAttachment
+): Promise<AttachmentPart> {
+  let blobId = attachment.blobId;
+
+  if (!blobId) {
+    // A part with neither content nor a blob id would vanish from the message
+    // silently, so it fails instead.
+    if (!attachment.data) {
+      throw new Error(`Attachment ${attachment.filename} has no content and no blob id`);
+    }
+    blobId = await client.uploadBlob(attachment.data, accountId, attachment.mime);
+  }
+
+  return {
+    blobId,
+    type: attachment.mime,
+    name: attachment.filename,
+    disposition: 'attachment',
+  };
+}
+
+/**
+ * Assembles the body structure of an outgoing email.
+ *
+ * RFC 8621 (section 4.6) forbids setting `attachments` next to `bodyStructure`,
+ * so attachments are leaves of a multipart/mixed tree instead.
+ *
+ * Args:
+ *   bodyPart: Part carrying the body text.
+ *   attachmentParts: Attachment leaves to append.
+ *
+ * Returns:
+ *   The body structure to send.
+ */
+function buildBodyStructure(
+  bodyPart: Record<string, unknown>,
+  attachmentParts: AttachmentPart[]
+): Record<string, unknown> {
+  if (attachmentParts.length === 0) {
+    return bodyPart;
+  }
+  return { type: 'multipart/mixed', subParts: [bodyPart, ...attachmentParts] };
+}
+
+/**
+ * Stores every attachment of an outgoing email.
+ *
+ * Args:
+ *   client: JMAP client of the account.
+ *   accountId: Account that stores the message.
+ *   attachments: Attachments to store.
+ *
+ * Returns:
+ *   The attachment leaves of the email body structure.
+ */
+async function uploadAttachmentParts(
+  client: JMAPClient,
+  accountId: string,
+  attachments: OutgoingAttachment[]
+): Promise<AttachmentPart[]> {
+  const parts: AttachmentPart[] = [];
+  for (const attachment of attachments) {
+    parts.push(await uploadAttachmentPart(client, accountId, attachment));
+  }
+  return parts;
+}
+
+/**
+ * Reads the attachment references of a stored draft.
+ *
+ * Every save replaces the draft object, so the composer has to be handed the
+ * references of the replacement: a blob id only works while the email holding
+ * it exists.
+ *
+ * Args:
+ *   client: JMAP client of the account.
+ *   accountId: Account holding the draft.
+ *   draftId: Stored draft to read.
+ *
+ * Returns:
+ *   The attachments of the draft, addressed by blob id.
+ */
+async function readDraftAttachments(
+  client: JMAPClient,
+  accountId: string,
+  draftId: string
+): Promise<DraftAttachment[]> {
+  const emails = await client.getEmails([draftId], { accountId, properties: ['bodyStructure'] });
+  const bodyStructure = emails[0]?.bodyStructure;
+  return draftAttachmentsFromMessage(
+    bodyStructure ? extractAttachmentsFromBodyStructure(bodyStructure) : []
+  );
+}
+
 function parseDmarcResult(authResultsHeader: string): SourceAuthResult {
   const clause = findAuthClause(authResultsHeader, 'dmarc');
   if (!clause) return { status: 'unavailable' };
@@ -232,6 +354,19 @@ function parseDmarcResult(authResultsHeader: string): SourceAuthResult {
     status: parseClauseStatus(clause, 'dmarc') ?? 'unavailable',
     domain: extractAuthField(clause, 'header\\.from'),
   };
+}
+
+/**
+ * Raised when the draft a save would replace no longer exists.
+ *
+ * Another window replaced or deleted it, so storing this save would leave a
+ * second copy of the same draft behind. Routes answer it with a conflict.
+ */
+export class DraftConflictError extends Error {
+  constructor(draftId: string) {
+    super(`Draft ${draftId} no longer exists; refusing to save a duplicate`);
+    this.name = 'DraftConflictError';
+  }
 }
 
 export class StalwartJMAPProvider implements MailProvider {
@@ -1354,7 +1489,7 @@ export class StalwartJMAPProvider implements MailProvider {
       bcc?: string[];
       subject: string;
       html: string;
-      attachments?: Array<{ filename: string; mime: string; data: Buffer }>;
+      attachments?: OutgoingAttachment[];
       inReplyTo?: string;
       references?: string[];
       requestReadReceipt?: boolean;
@@ -1387,20 +1522,11 @@ export class StalwartJMAPProvider implements MailProvider {
     const cc = message.cc?.map((email) => ({ email }));
     const bcc = message.bcc?.map((email) => ({ email }));
 
-    const emailAttachments: Array<{ blobId: string; type: string; name: string; size: number }> =
-      [];
-
-    if (message.attachments && message.attachments.length > 0) {
-      for (const att of message.attachments) {
-        const blobId = await client.uploadBlob(att.data, actualAccountId, att.mime);
-        emailAttachments.push({
-          blobId,
-          type: att.mime,
-          name: att.filename,
-          size: att.data.length,
-        });
-      }
-    }
+    const emailAttachments = await uploadAttachmentParts(
+      client,
+      actualAccountId,
+      message.attachments ?? []
+    );
 
     const isEncrypted = message.html.includes('-----BEGIN PGP MESSAGE-----');
 
@@ -1436,7 +1562,10 @@ export class StalwartJMAPProvider implements MailProvider {
           from,
           to,
           subject: message.subject,
-          bodyStructure: { partId: 'body', type: 'text/plain' },
+          bodyStructure: buildBodyStructure(
+            { partId: 'body', type: 'text/plain' },
+            emailAttachments
+          ),
           bodyValues: { body: { value: message.html } },
         }
       : {
@@ -1444,13 +1573,16 @@ export class StalwartJMAPProvider implements MailProvider {
           from,
           to,
           subject: message.subject,
-          bodyStructure: {
-            type: 'multipart/alternative',
-            subParts: [
-              { partId: 'plain', type: 'text/plain' },
-              { partId: 'html', type: 'text/html' },
-            ],
-          },
+          bodyStructure: buildBodyStructure(
+            {
+              type: 'multipart/alternative',
+              subParts: [
+                { partId: 'plain', type: 'text/plain' },
+                { partId: 'html', type: 'text/html' },
+              ],
+            },
+            emailAttachments
+          ),
           bodyValues: {
             plain: { value: plainText },
             html: { value: htmlContent },
@@ -1468,10 +1600,6 @@ export class StalwartJMAPProvider implements MailProvider {
     }
     if (message.references && message.references.length > 0) {
       emailBody.references = message.references;
-    }
-
-    if (emailAttachments.length > 0) {
-      emailBody.attachments = emailAttachments;
     }
 
     if (message.requestReadReceipt) {
@@ -1617,7 +1745,7 @@ export class StalwartJMAPProvider implements MailProvider {
     }
   }
 
-  async saveDraft(accountId: string, draft: Draft): Promise<string> {
+  async saveDraft(accountId: string, draft: ProviderDraft): Promise<SavedDraft> {
     try {
       const client = await this.getClient(accountId);
       const session = await client.getSession();
@@ -1645,81 +1773,153 @@ export class StalwartJMAPProvider implements MailProvider {
       const bcc =
         draft.bcc && draft.bcc.length > 0 ? draft.bcc.map((email) => ({ email })) : undefined;
 
-      const draftEmail = {
-        mailboxIds: { [draftsMailbox.id]: true },
-        from,
-        to,
-        cc,
-        bcc,
-        subject: draft.subject || '(без темы)',
-        keywords: { $draft: true },
-        bodyStructure: {
-          partId: 'body',
-          type: 'text/html',
-        },
-        bodyValues: {
-          body: {
-            value: draft.html || '',
-          },
-        },
-      };
+      const replace = async (): Promise<SavedDraft> => {
+        // Checked before anything is stored: an id that is not a draft of this
+        // account must never be replaced, even if the client claims it is.
+        if (draft.id) {
+          await this.ensureDraftTarget(client, actualAccountId, draft.id, draftsMailbox.id);
+        }
 
-      // bodyValues is immutable on update in JMAP (RFC 8621).
-      // To update the body, destroy the old draft and create a new one atomically.
-      const requests: any[] = draft.id
-        ? [
-            [
-              'Email/set',
-              {
-                accountId: actualAccountId,
-                destroy: [draft.id],
-                create: {
-                  draft1: draftEmail,
-                },
-              },
-              '0',
-            ],
-          ]
-        : [
-            [
-              'Email/set',
-              {
-                accountId: actualAccountId,
-                create: {
-                  draft1: draftEmail,
-                },
-              },
-              '0',
-            ],
-          ];
-
-      const response = await client.request(requests);
-
-      const setResponse = response.methodResponses[0];
-      if (setResponse[0] !== 'Email/set') {
-        throw new Error('Invalid draft save response');
-      }
-
-      const data = setResponse[1] as {
-        created?: Record<string, { id: string }>;
-        updated?: Record<string, any>;
-        notCreated?: Record<string, any>;
-        notUpdated?: Record<string, any>;
-      };
-      if (data.created) {
-        return Object.values(data.created)[0].id;
-      }
-
-      // Provide actionable error details instead of a generic message.
-      const notCreated = data.notCreated ? JSON.stringify(data.notCreated) : undefined;
-      const notUpdated = data.notUpdated ? JSON.stringify(data.notUpdated) : undefined;
-      if (notCreated || notUpdated) {
-        throw new Error(
-          `Failed to get draft ID. notCreated=${notCreated || 'n/a'} notUpdated=${notUpdated || 'n/a'}`
+        // Attachments are stored before the old draft is touched, so a failed
+        // upload leaves the stored draft intact instead of wiping it.
+        const draftAttachments = await uploadAttachmentParts(
+          client,
+          actualAccountId,
+          draft.attachments ?? []
         );
-      }
 
-      throw new Error('Failed to get draft ID (no created/updated returned)');
+        const draftEmail = {
+          mailboxIds: { [draftsMailbox.id]: true },
+          from,
+          to,
+          cc,
+          bcc,
+          subject: draft.subject || '(без темы)',
+          keywords: { $draft: true },
+          bodyStructure: buildBodyStructure(
+            { partId: 'body', type: 'text/html' },
+            draftAttachments
+          ),
+          bodyValues: {
+            body: {
+              value: draft.html || '',
+            },
+          },
+        };
+
+        // bodyValues is immutable on update in JMAP (RFC 8621), so the draft is
+        // replaced. The replacement is created first: Email/set processes deletes
+        // even when the create fails, which would otherwise lose the old draft.
+        const response = await client.request([
+          [
+            'Email/set',
+            {
+              accountId: actualAccountId,
+              create: {
+                draft1: draftEmail,
+              },
+            },
+            '0',
+          ],
+        ]);
+
+        const setResponse = response.methodResponses[0];
+        if (setResponse[0] !== 'Email/set') {
+          throw new Error('Invalid draft save response');
+        }
+
+        const data = setResponse[1] as {
+          created?: Record<string, { id: string }>;
+          updated?: Record<string, any>;
+          notCreated?: Record<string, any>;
+          notUpdated?: Record<string, any>;
+        };
+        if (!data.created || Object.keys(data.created).length === 0) {
+          // Provide actionable error details instead of a generic message.
+          const notCreated = data.notCreated ? JSON.stringify(data.notCreated) : undefined;
+          const notUpdated = data.notUpdated ? JSON.stringify(data.notUpdated) : undefined;
+          if (notCreated || notUpdated) {
+            throw new Error(
+              `Failed to get draft ID. notCreated=${notCreated || 'n/a'} notUpdated=${notUpdated || 'n/a'}`
+            );
+          }
+          throw new Error('Failed to get draft ID (no created/updated returned)');
+        }
+
+        const createdId = Object.values(data.created)[0].id;
+
+        // Drops the replacement and reports the original failure, so the composer
+        // keeps working against the draft it already knows.
+        const rollback = async (error: unknown): Promise<never> => {
+          try {
+            await client.destroyEmails([createdId], actualAccountId);
+          } catch (cleanupError) {
+            logger.error(
+              `[saveDraft] Draft ${createdId} left behind after a failed save`,
+              cleanupError
+            );
+          }
+          throw error instanceof Error ? error : new Error(String(error));
+        };
+
+        // The references must be read back before the old draft disappears: the
+        // composer addresses its attachments through them, and a partial list
+        // would leave content behind a draft that no longer exists.
+        let attachments: DraftAttachment[] = [];
+        try {
+          if (draftAttachments.length > 0) {
+            attachments = await readDraftAttachments(client, actualAccountId, createdId);
+          }
+        } catch (error) {
+          await rollback(error);
+        }
+
+        if (attachments.length !== draftAttachments.length) {
+          await rollback(new Error('Saved draft attachments could not be read back'));
+        }
+
+        if (draft.id) {
+          try {
+            // deleteDraft re-checks that the email really is a draft before
+            // destroying it, so a stale or foreign id is never deleted here.
+            await this.deleteDraft(accountId, draft.id);
+          } catch (error) {
+            // A lost response leaves the outcome unknown: the server may already
+            // have removed the original. Dropping the replacement then would lose
+            // both copies, so it goes only when the original is provably still
+            // there.
+            let originalAlive: boolean | null = null;
+            try {
+              originalAlive = await this.emailExists(client, actualAccountId, draft.id);
+            } catch (checkError) {
+              logger.error(
+                `[saveDraft] Could not check whether ${draft.id} still exists`,
+                checkError
+              );
+            }
+
+            if (originalAlive === true) {
+              await rollback(error);
+            }
+
+            logger.error(
+              `[saveDraft] Draft ${draft.id} could not be confirmed removed; kept replacement ${createdId}`,
+              error
+            );
+          }
+        }
+
+        return { id: createdId, attachments };
+      };
+
+      if (!draft.id) return await replace();
+
+      // Two windows saving one draft would otherwise create a copy each and
+      // destroy "the" original twice; the mutex serialises them, so the second
+      // finds the draft already replaced and reports a conflict. The key uses the
+      // canonical account id, so the same draft is one key whatever the login
+      // spelling was.
+      return await withInProcessLock(`draft-save:${actualAccountId}:${draft.id}`, replace);
     } catch (error) {
       throw error;
     }
@@ -1764,6 +1964,65 @@ export class StalwartJMAPProvider implements MailProvider {
     } catch (error) {
       return null;
     }
+  }
+
+  /**
+   * Refuses to replace an email that is not a draft.
+   *
+   * Args:
+   *   client: JMAP client of the account.
+   *   accountId: Account holding the email.
+   *   emailId: Email the composer claims is its draft.
+   *   draftsMailboxId: Mailbox with the drafts role.
+   *
+   * Throws:
+   *   Error: when the email exists but is neither flagged `$draft` nor stored in
+   *     the drafts mailbox, and when it is gone altogether — a save must then
+   *     report a conflict instead of storing a second copy of the same draft.
+   */
+  private async ensureDraftTarget(
+    client: JMAPClient,
+    accountId: string,
+    emailId: string,
+    draftsMailboxId: string
+  ): Promise<void> {
+    const emails = await client.getEmails([emailId], {
+      accountId,
+      properties: ['id', 'keywords', 'mailboxIds'],
+    });
+    const email = emails[0];
+    if (!email) {
+      throw new DraftConflictError(emailId);
+    }
+
+    const isDraft =
+      email.keywords?.['$draft'] === true || email.mailboxIds?.[draftsMailboxId] === true;
+    if (!isDraft) {
+      throw new Error(`Refusing to replace non-draft email ${emailId}`);
+    }
+  }
+
+  /**
+   * Checks whether an email is still stored in the account.
+   *
+   * Args:
+   *   client: JMAP client of the account.
+   *   accountId: Account to look the email up in.
+   *   emailId: Email to look for.
+   *
+   * Returns:
+   *   True when the email is still there.
+   *
+   * Throws:
+   *   Error: when the lookup itself fails, so an unknown state stays unknown.
+   */
+  private async emailExists(
+    client: JMAPClient,
+    accountId: string,
+    emailId: string
+  ): Promise<boolean> {
+    const emails = await client.getEmails([emailId], { accountId, properties: ['id'] });
+    return emails.length > 0;
   }
 
   async deleteDraft(accountId: string, draftId: string): Promise<void> {

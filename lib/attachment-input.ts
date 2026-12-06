@@ -1,0 +1,92 @@
+/**
+ * Wire shape of the attachments the composer sends to the draft and send APIs.
+ *
+ * A file picked in this session travels as base64 `data`; an attachment restored
+ * from a saved draft travels as the server-side `blobId` instead, so its content
+ * is never shipped to the browser and back. Both routes share this schema so a
+ * payload the draft accepts cannot be rejected by send, or the other way round.
+ */
+
+import { z } from 'zod';
+import type { OutgoingAttachment } from '@/lib/types';
+
+/**
+ * Checks that a string is padded standard base64, without recursing over it.
+ *
+ * A pattern anchored over a multi-megabyte attachment recurses once per
+ * repetition and overflows the stack, so the check walks the string instead.
+ *
+ * Args:
+ *   value: Attachment content as the composer sent it.
+ *
+ * Returns:
+ *   True for padded standard base64; empty content counts as valid.
+ */
+function isBase64(value: string): boolean {
+  if (value.length % 4 !== 0) return false;
+
+  const paddingStart = value.indexOf('=');
+  const contentEnd = paddingStart === -1 ? value.length : paddingStart;
+  if (value.length - contentEnd > 2) return false;
+
+  for (let index = 0; index < contentEnd; index += 1) {
+    const char = value.charCodeAt(index);
+    const isAlphanumeric =
+      (char >= 65 && char <= 90) || // A-Z
+      (char >= 97 && char <= 122) || // a-z
+      (char >= 48 && char <= 57); // 0-9
+    const isSymbol = char === 43 || char === 47; // '+' '/'
+    if (!isAlphanumeric && !isSymbol) return false;
+  }
+
+  // Only padding may follow the first '='.
+  for (let index = contentEnd; index < value.length; index += 1) {
+    if (value.charCodeAt(index) !== 61) return false; // '='
+  }
+
+  return true;
+}
+
+/** Fields shared by both attachment shapes. */
+const attachmentFile = {
+  filename: z.string().min(1).max(255),
+  mime: z.string().min(1).max(100),
+};
+
+export const attachmentInputSchema = z.union([
+  z.object({
+    ...attachmentFile,
+    data: z.string().refine(isBase64, {
+      message: 'Attachment content must be base64',
+    }),
+  }),
+  z.object({
+    ...attachmentFile,
+    blobId: z.string().min(1).max(255),
+  }),
+]);
+
+export type AttachmentInputPayload = z.infer<typeof attachmentInputSchema>;
+
+/**
+ * Decodes wire attachments into the shape a mail provider stores.
+ *
+ * Args:
+ *   attachments: Attachments of the request, if it carried any.
+ *
+ * Returns:
+ *   The attachments with decoded content, or undefined when nothing is attached.
+ */
+export function toOutgoingAttachments(
+  attachments: AttachmentInputPayload[] | undefined
+): OutgoingAttachment[] | undefined {
+  return attachments?.map((attachment) =>
+    'blobId' in attachment
+      ? { filename: attachment.filename, mime: attachment.mime, blobId: attachment.blobId }
+      : {
+          filename: attachment.filename,
+          mime: attachment.mime,
+          data: Buffer.from(attachment.data, 'base64'),
+        }
+  );
+}

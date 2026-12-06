@@ -8,7 +8,14 @@ import type {
   Attachment,
   MessageFilter,
   MessageSourceHandle,
+  OutgoingAttachment,
+  SavedDraft,
 } from '@/lib/types';
+
+/** A draft with attachment content decoded, as a provider stores it. */
+export type ProviderDraft = Omit<Draft, 'attachments'> & {
+  attachments?: OutgoingAttachment[];
+};
 
 /**
  * Raised when a submission request may have reached the server but no
@@ -65,13 +72,13 @@ export interface MailProvider {
       bcc?: string[];
       subject: string;
       html: string;
-      attachments?: Array<{ filename: string; mime: string; data: Buffer }>;
+      attachments?: OutgoingAttachment[];
       inReplyTo?: string;
       references?: string[];
       requestReadReceipt?: boolean;
     }
   ): Promise<string>;
-  saveDraft(accountId: string, draft: Draft): Promise<string>;
+  saveDraft(accountId: string, draft: ProviderDraft): Promise<SavedDraft>;
   getDraft(accountId: string, draftId: string): Promise<Draft | null>;
   deleteDraft(accountId: string, draftId: string): Promise<void>;
   getAttachment(accountId: string, messageId: string, attachmentId: string): Promise<Attachment & { data: Buffer } | null>;
