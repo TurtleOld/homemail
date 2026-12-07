@@ -7,6 +7,8 @@ const mocks = vi.hoisted(() => ({
   getMailProviderForAccount: vi.fn(),
   sendMessage: vi.fn(),
   deleteDraft: vi.fn(),
+  getAttachment: vi.fn(),
+  updateScheduledMessages: vi.fn(),
   writeStorage: vi.fn(),
   loggerError: vi.fn(),
 }));
@@ -34,7 +36,10 @@ vi.mock('@/lib/storage', () => ({
   decryptData: (value: string) => value,
 }));
 vi.mock('@/lib/logger', () => ({
-  logger: { error: mocks.loggerError },
+  logger: { error: mocks.loggerError, info: vi.fn(), warn: vi.fn() },
+}));
+vi.mock('@/lib/scheduled-messages', () => ({
+  updateScheduledMessages: mocks.updateScheduledMessages,
 }));
 
 import { POST } from '@/app/api/mail/send/route';
@@ -57,6 +62,7 @@ describe('mail send route', () => {
     mocks.getMailProviderForAccount.mockReturnValue({
       sendMessage: mocks.sendMessage,
       deleteDraft: mocks.deleteDraft,
+      getAttachment: mocks.getAttachment,
     });
   });
 
@@ -157,5 +163,91 @@ describe('mail send route', () => {
         }),
       ])
     );
+  });
+
+  it('decodes a newly attached file into bytes for the provider', async () => {
+    const response = await POST(
+      sendRequest({
+        to: ['recipient@example.test'],
+        subject: 'Report',
+        html: '<p>See attached</p>',
+        attachments: [
+          {
+            filename: 'report.pdf',
+            mime: 'application/pdf',
+            data: Buffer.from('pdf-bytes').toString('base64'),
+          },
+        ],
+      })
+    );
+
+    expect(response.status).toBe(200);
+    expect(mocks.sendMessage).toHaveBeenCalledWith(
+      'current-account',
+      expect.objectContaining({
+        attachments: [
+          {
+            filename: 'report.pdf',
+            mime: 'application/pdf',
+            data: Buffer.from('pdf-bytes'),
+          },
+        ],
+      })
+    );
+  });
+
+  it('sends an attachment restored from a draft by its blob id', async () => {
+    const response = await POST(
+      sendRequest({
+        to: ['recipient@example.test'],
+        subject: 'Report',
+        html: '<p>See attached</p>',
+        draftId: 'draft-1',
+        attachments: [{ filename: 'report.pdf', mime: 'application/pdf', blobId: 'blob-report' }],
+      })
+    );
+
+    expect(response.status).toBe(200);
+    expect(mocks.sendMessage).toHaveBeenCalledWith(
+      'current-account',
+      expect.objectContaining({
+        attachments: [{ filename: 'report.pdf', mime: 'application/pdf', blobId: 'blob-report' }],
+      })
+    );
+  });
+
+  it('queues the content of a restored attachment instead of its draft part id', async () => {
+    mocks.getAttachment.mockResolvedValue({
+      id: 'blob-report',
+      filename: 'report.pdf',
+      mime: 'application/pdf',
+      size: 9,
+      data: Buffer.from('pdf-bytes'),
+    });
+
+    const response = await POST(
+      sendRequest({
+        to: ['recipient@example.test'],
+        subject: 'Report',
+        html: '<p>See attached</p>',
+        draftId: 'draft-1',
+        scheduledSend: {
+          enabled: true,
+          sendAt: new Date(Date.now() + 60_000).toISOString(),
+        },
+        attachments: [{ filename: 'report.pdf', mime: 'application/pdf', blobId: 'blob-report' }],
+      })
+    );
+
+    expect(response.status).toBe(200);
+    expect(mocks.getAttachment).toHaveBeenCalledWith('current-account', 'draft-1', 'blob-report');
+
+    const update = mocks.updateScheduledMessages.mock.calls[0]![0] as (
+      queue: Record<string, unknown[]>
+    ) => Record<string, Array<{ attachments?: unknown }>>;
+    const queue = update({});
+    expect(queue['current-account']![0]!.attachments).toEqual([
+      { filename: 'report.pdf', mime: 'application/pdf', data: 'cGRmLWJ5dGVz' },
+    ]);
   });
 });

@@ -6,8 +6,56 @@ import { logger } from '@/lib/logger';
 import { writeStorage, encryptData, decryptData } from '@/lib/storage';
 import { updateScheduledMessages } from '@/lib/scheduled-messages';
 import { validateEmailList, sanitizeEmail } from '@/lib/email-validator';
+import { attachmentInputSchema, toOutgoingAttachments, type AttachmentInputPayload } from '@/lib/attachment-input';
 import { SecurityLogger } from '@/lib/security-logger';
 import type { DeliveryTracking } from '@/lib/types';
+import type { ScheduledMessage } from '@/lib/scheduled-messages';
+
+/**
+ * Copies restored draft attachments into the queued message itself.
+ *
+ * A queued message must not depend on the draft it came from, so the content is
+ * read into the queue now instead of referencing a part that may disappear.
+ *
+ * Args:
+ *   attachments: Attachments of the outgoing message.
+ *   draftId: Saved draft the attachments were restored from, if any.
+ *   accountId: Account sending the message.
+ *
+ * Returns:
+ *   The attachments to queue, with base64 content.
+ */
+async function resolveScheduledAttachments(
+  attachments: AttachmentInputPayload[] | undefined,
+  draftId: string | undefined,
+  accountId: string
+): Promise<ScheduledMessage['attachments']> {
+  if (!attachments || attachments.length === 0) return undefined;
+
+  const provider = getMailProviderForAccount(accountId);
+  const resolved: NonNullable<ScheduledMessage['attachments']> = [];
+
+  for (const attachment of attachments) {
+    if (!('blobId' in attachment)) {
+      resolved.push({ filename: attachment.filename, mime: attachment.mime, data: attachment.data });
+      continue;
+    }
+
+    const stored = draftId
+      ? await provider.getAttachment(accountId, draftId, attachment.blobId)
+      : null;
+    if (!stored) {
+      throw new Error(`Attachment ${attachment.filename} could not be read from the draft`);
+    }
+    resolved.push({
+      filename: attachment.filename,
+      mime: attachment.mime,
+      data: stored.data.toString('base64'),
+    });
+  }
+
+  return resolved;
+}
 
 const sendSchema = z.object({
   to: z.array(z.string()).min(1),
@@ -20,15 +68,7 @@ const sendSchema = z.object({
     enabled: z.boolean(),
     sendAt: z.string().datetime(),
   }).optional(),
-  attachments: z
-    .array(
-      z.object({
-        filename: z.string().max(255),
-        mime: z.string().max(100),
-        data: z.string(),
-      })
-    )
-    .optional(),
+  attachments: z.array(attachmentInputSchema).optional(),
   requestReadReceipt: z.boolean().optional(),
   inReplyTo: z.string().max(1000).optional(),
   references: z.array(z.string().max(1000)).max(100).optional(),
@@ -100,6 +140,12 @@ export async function POST(request: NextRequest) {
         return NextResponse.json({ error: 'Scheduled send time must be in the future' }, { status: 400 });
       }
 
+      const scheduledAttachments = await resolveScheduledAttachments(
+        validatedData.attachments,
+        validatedData.draftId,
+        session.accountId
+      );
+
       const scheduledMessage = {
         id: `scheduled_${Date.now()}_${Math.random().toString(36).substring(7)}`,
         accountId: session.accountId,
@@ -109,7 +155,7 @@ export async function POST(request: NextRequest) {
         subject: validatedData.subject,
         // Encrypt HTML body at rest — may contain sensitive email content.
         html: encryptData(validatedData.html),
-        attachments: validatedData.attachments,
+        attachments: scheduledAttachments,
         sendAt: sendAt.toISOString(),
         draftId: validatedData.draftId,
         inReplyTo: validatedData.inReplyTo,
@@ -143,11 +189,7 @@ export async function POST(request: NextRequest) {
       inReplyTo: validatedData.inReplyTo,
       references: validatedData.references,
       requestReadReceipt: validatedData.requestReadReceipt,
-      attachments: validatedData.attachments?.map((att) => ({
-        filename: att.filename,
-        mime: att.mime,
-        data: Buffer.from(att.data, 'base64'),
-      })),
+      attachments: toOutgoingAttachments(validatedData.attachments),
     });
 
     if (validatedData.requestReadReceipt) {

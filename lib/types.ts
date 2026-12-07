@@ -149,6 +149,38 @@ export type Attachment = {
   disposition?: 'attachment' | 'inline';
 };
 
+/**
+ * An attachment of a draft as the composer hands it to the API.
+ *
+ * A file picked in this session carries its content as base64 `data` until the
+ * draft is saved. An attachment restored from a saved draft carries the
+ * server-side `blobId` instead, so the content never travels again. `clientId`
+ * is the row identity of the composer and never reaches the server: it keeps one
+ * row recognisable across saves and reopenings of its tab.
+ */
+export type DraftAttachment = {
+  filename: string;
+  mime: string;
+  size?: number;
+  data?: string;
+  blobId?: string;
+  clientId?: string;
+};
+
+/** A saved draft and the attachment references that hold its content. */
+export type SavedDraft = {
+  id: string;
+  attachments: DraftAttachment[];
+};
+
+/** An attachment handed to a mail provider: decoded content, or an existing blob. */
+export type OutgoingAttachment = {
+  filename: string;
+  mime: string;
+  data?: Buffer;
+  blobId?: string;
+};
+
 export type Draft = {
   id?: string;
   to: string[];
@@ -156,7 +188,7 @@ export type Draft = {
   bcc?: string[];
   subject: string;
   html: string;
-  attachments?: Array<{ filename: string; mime: string; data: Buffer }>;
+  attachments?: DraftAttachment[];
 };
 
 export type QuickFilterType =
