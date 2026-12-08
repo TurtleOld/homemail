@@ -1,5 +1,6 @@
 import type { AutoSortRule, MessageListItem, MessageDetail, FilterGroup, FilterCondition } from './types';
 import type { MailProvider } from '@/providers/mail-provider';
+import { findArchiveFolder } from './archive-folder';
 
 function isValidFilterGroup(group: FilterGroup | undefined | null): group is FilterGroup {
   if (!group) return false;
@@ -259,7 +260,7 @@ export async function applyRuleActions(
             const daysSinceMessage = Math.floor((Date.now() - messageDate.getTime()) / (1000 * 60 * 60 * 24));
             if (action.payload?.days && daysSinceMessage >= action.payload.days) {
               const folders = await provider.getFolders(accountId);
-              const archiveFolder = folders.find((f) => f.role === 'trash' || f.name.toLowerCase().includes('archive'));
+              const archiveFolder = findArchiveFolder(folders);
               if (archiveFolder) {
                 await provider.bulkUpdateMessages(accountId, {
                   ids: [messageId],

@@ -68,6 +68,7 @@
     "draftLoadErrorTitle": "Draft load error",
     "selectMessages": "Select messages",
     "actionError": "Action failed",
+    "archiveFolderUnavailable": "Could not archive: the Archive folder is unavailable",
     "actionSuccess": "Action completed",
     "connectionError": "Connection error",
     "moveError": "Failed to move message",

@@ -23,7 +23,7 @@ export type ContactGroup = {
   updatedAt: Date;
 };
 
-export type FolderRole = 'inbox' | 'sent' | 'drafts' | 'trash' | 'spam' | 'custom';
+export type FolderRole = 'inbox' | 'sent' | 'drafts' | 'trash' | 'spam' | 'archive' | 'custom';
 
 export type Folder = {
   id: string;

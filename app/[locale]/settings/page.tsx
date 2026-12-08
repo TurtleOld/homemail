@@ -2140,14 +2140,16 @@ function FoldersTab() {
             >
               <Edit2 className="h-4 w-4" />
             </Button>
-            <Button
-              variant="ghost"
-              size="sm"
-              onClick={() => handleDelete(folder.id, folder.name, folder.role)}
-              disabled={deleteMutation.isPending}
-            >
-              <Trash2 className="h-4 w-4" />
-            </Button>
+            {folder.role !== 'archive' && (
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => handleDelete(folder.id, folder.name, folder.role)}
+                disabled={deleteMutation.isPending}
+              >
+                <Trash2 className="h-4 w-4" />
+              </Button>
+            )}
           </div>
         </div>
         {folder.children?.map((child) => renderFolderTree(child, level + 1))}
@@ -2165,7 +2167,11 @@ function FoldersTab() {
     }
   };
 
-  const customFolders = folders.filter((f) => f.role === 'custom');
+  // The archive folder is a system folder, but renaming it is safe and the
+  // archive lookup prefers its role, so it is listed next to the custom ones.
+  const editableFolders = organizedFolders.filter(
+    (f) => f.role === 'custom' || f.role === 'archive'
+  );
 
   return (
     <div className="space-y-6">
@@ -2189,14 +2195,12 @@ function FoldersTab() {
           </div>
 
           {isLoading && <p className="text-sm text-muted-foreground">{t('loading')}</p>}
-          {!isLoading && organizedFolders.filter((f) => f.role === 'custom').length === 0 && (
+          {!isLoading && editableFolders.length === 0 && (
             <p className="text-sm text-muted-foreground">{t('empty')}</p>
           )}
-          {!isLoading && organizedFolders.filter((f) => f.role === 'custom').length > 0 && (
+          {!isLoading && editableFolders.length > 0 && (
             <div className="space-y-2">
-              {organizedFolders
-                .filter((f) => f.role === 'custom')
-                .map((folder) => renderFolderTree(folder))}
+              {editableFolders.map((folder) => renderFolderTree(folder))}
             </div>
           )}
         </div>

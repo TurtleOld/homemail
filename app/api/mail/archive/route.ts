@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSession } from '@/lib/session';
 import { getMailProviderForAccount } from '@/lib/get-provider';
+import { findArchiveFolder } from '@/lib/archive-folder';
 
 export async function POST(request: NextRequest) {
   const session = await getSession();
@@ -36,7 +37,7 @@ export async function POST(request: NextRequest) {
     }
 
     const folders = await provider.getFolders(session.accountId);
-    const archiveFolder = folders.find((f) => f.role === 'trash' || f.name.toLowerCase().includes('archive'));
+    const archiveFolder = findArchiveFolder(folders);
 
     if (!archiveFolder) {
       return NextResponse.json({ error: 'Archive folder not found' }, { status: 404 });

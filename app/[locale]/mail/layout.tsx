@@ -691,7 +691,12 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
       });
 
       if (!res.ok) {
-        toast.error(t('actionError'));
+        const errorData: { code?: string } | null = await res.json().catch(() => null);
+        toast.error(
+          errorData?.code === 'archive_folder_unavailable'
+            ? t('archiveFolderUnavailable')
+            : t('actionError')
+        );
         return false;
       }
 
