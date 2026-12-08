@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { getSession } from '@/lib/session';
 import { getMailProviderForAccount } from '@/lib/get-provider';
 import { checkRateLimit } from '@/lib/rate-limit';
+import { ArchiveFolderUnavailableError } from '@/providers/stalwart-jmap/stalwart-provider';
 
 const bulkActionSchema = z.object({
   ids: z.array(z.string()).min(1),
@@ -42,6 +43,19 @@ export async function POST(request: NextRequest) {
   } catch (error) {
     if (error instanceof z.ZodError) {
       return NextResponse.json({ error: 'Invalid input', details: error.issues }, { status: 400 });
+    }
+
+    // The account has nowhere to archive to: the client shows this instead of a
+    // server failure, since retrying the same request cannot help.
+    if (error instanceof ArchiveFolderUnavailableError) {
+      return NextResponse.json(
+        {
+          error: 'Archive folder unavailable',
+          message: error.message,
+          code: 'archive_folder_unavailable',
+        },
+        { status: 409 }
+      );
     }
     
     const { logger } = await import('@/lib/logger');

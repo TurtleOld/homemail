@@ -1,0 +1,79 @@
+/**
+ * Auto-sort archiving behaviour.
+ *
+ * The `autoArchive` action must move a message only into the archive folder;
+ * a trash folder — even one named like an archive — is never a substitute.
+ */
+
+import { describe, expect, it, vi } from 'vitest';
+import { applyRuleActions } from '@/lib/apply-auto-sort-rules';
+import type { AutoSortRule } from '@/lib/types';
+
+/**
+ * Builds a rule whose only action is archiving messages older than a week.
+ *
+ * Returns:
+ *   The rule handed to `applyRuleActions`.
+ */
+function archiveRule(): AutoSortRule {
+  return {
+    id: 'rule-1',
+    name: 'Archive old mail',
+    enabled: true,
+    conditions: { logic: 'AND', conditions: [] },
+    actions: [{ type: 'autoArchive', payload: { days: 7 } }],
+    priority: 1,
+    createdAt: new Date(),
+    updatedAt: new Date(),
+  };
+}
+
+/**
+ * Builds a provider mock serving one month old message and the given folders.
+ *
+ * Args:
+ *   options: Folders the account reports.
+ *
+ * Returns:
+ *   A provider mock recording the message operations.
+ */
+function provider(options: { folders: Array<{ id: string; name: string; role: string }> }) {
+  return {
+    getMessage: vi.fn().mockResolvedValue({
+      id: 'msg-1',
+      subject: 'Old newsletter',
+      date: new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString(),
+    }),
+    getFolders: vi.fn().mockResolvedValue(
+      options.folders.map((folder) => ({ ...folder, unreadCount: 0 }))
+    ),
+    bulkUpdateMessages: vi.fn().mockResolvedValue(undefined),
+  };
+}
+
+/** A trash folder whose name alone would pass for an archive folder. */
+const TRASH = { id: 'trash-1', name: 'Archived Trash', role: 'trash' };
+/** An archive folder whose name says nothing about archiving. */
+const ARCHIVE = { id: 'archive-1', name: 'Архив', role: 'archive' };
+
+describe('applyRuleActions autoArchive', () => {
+  it('moves the message into the archive folder', async () => {
+    const mailProvider = provider({ folders: [TRASH, ARCHIVE] });
+
+    await applyRuleActions('msg-1', archiveRule(), mailProvider as never, 'account-1');
+
+    expect(mailProvider.bulkUpdateMessages).toHaveBeenCalledWith('account-1', {
+      ids: ['msg-1'],
+      action: 'move',
+      payload: { folderId: 'archive-1' },
+    });
+  });
+
+  it('leaves the message alone when the account has no archive folder', async () => {
+    const mailProvider = provider({ folders: [TRASH] });
+
+    await applyRuleActions('msg-1', archiveRule(), mailProvider as never, 'account-1');
+
+    expect(mailProvider.bulkUpdateMessages).not.toHaveBeenCalled();
+  });
+});

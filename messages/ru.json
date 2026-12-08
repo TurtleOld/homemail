@@ -68,6 +68,7 @@
     "draftLoadErrorTitle": "Ошибка загрузки черновика",
     "selectMessages": "Выберите письма",
     "actionError": "Ошибка выполнения действия",
+    "archiveFolderUnavailable": "Не удалось архивировать: папка «Архив» недоступна",
     "actionSuccess": "Действие выполнено",
     "connectionError": "Ошибка соединения",
     "moveError": "Ошибка перемещения письма",

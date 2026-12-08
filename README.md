@@ -176,7 +176,7 @@ curl https://example.com/.well-known/jmap
 
 **JMAP (Stalwart):**
 - **JMAP Mailbox.id** → `Folder.id`
-- **JMAP Mailbox.role** → `Folder.role` (inbox/sent/drafts/trash/spam)
+- **JMAP Mailbox.role** → `Folder.role` (inbox/sent/drafts/trash/spam/archive)
 - **JMAP Email.id** → `MessageDetail.id`
 - **JMAP Email.keywords** → `MessageFlags` ($seen → unread, $flagged → starred)
 - **JMAP Blob.id** → `Attachment.id` (скачивание через downloadUrl)

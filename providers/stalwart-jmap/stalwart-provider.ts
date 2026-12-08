@@ -367,6 +367,141 @@ export class DraftConflictError extends Error {
   }
 }
 
+/**
+ * Raised when a bulk archive cannot reach any archive folder.
+ *
+ * Archiving into an empty mailbox set is rejected by RFC 8621 servers and any
+ * other folder loses the message, so the request is refused instead.
+ */
+export class ArchiveFolderUnavailableError extends Error {
+  constructor() {
+    super('Archive folder is missing and could not be created; no messages were archived');
+    this.name = 'ArchiveFolderUnavailableError';
+  }
+}
+
+const ARCHIVE_FOLDER_NAME = 'Archive';
+
+/**
+ * Finds the archive mailbox among the mailboxes of an account.
+ *
+ * The role wins over the name: a mailbox called "Archived Trash" still carries
+ * the trash role, and archiving into it deletes mail. Only a mailbox without a
+ * role is recognised by its name.
+ *
+ * Args:
+ *   mailboxes: Mailboxes as the server reports them.
+ *
+ * Returns:
+ *   The archive mailbox, or undefined when the account has none.
+ */
+function findArchiveMailbox<T extends { name: string; role?: string | null }>(
+  mailboxes: T[]
+): T | undefined {
+  return (
+    mailboxes.find((mailbox) => mailbox.role === 'archive') ??
+    mailboxes.find((mailbox) => !mailbox.role && mailbox.name.toLowerCase().includes('archive'))
+  );
+}
+
+/**
+ * Creates the archive mailbox and returns its id.
+ *
+ * The role is assigned first so other clients recognise the folder; servers that
+ * refuse to assign a role on create still get a plain folder, which the name
+ * lookup finds.
+ *
+ * Args:
+ *   client: JMAP client of the account.
+ *   accountId: Account to create the folder in.
+ *
+ * Returns:
+ *   The id of the created mailbox, or undefined when the server refused.
+ *
+ * Raises:
+ *   Error: The request itself failed, so the outcome is unknown.
+ */
+async function createArchiveMailbox(
+  client: JMAPClient,
+  accountId: string
+): Promise<string | undefined> {
+  // Servers may refuse to assign a role on create, so a plain folder serves as a fallback.
+  for (const role of ['archive', null]) {
+    const response = await client.request([
+      [
+        'Mailbox/set',
+        {
+          accountId,
+          create: { archive: { name: ARCHIVE_FOLDER_NAME, role } },
+        },
+        '0',
+      ],
+    ]);
+
+    const data = response.methodResponses[0]?.[1] as
+      | { created?: Record<string, { id: string }> }
+      | undefined;
+    const createdId = data?.created ? Object.values(data.created)[0]?.id : undefined;
+    if (createdId) {
+      return createdId;
+    }
+  }
+
+  return undefined;
+}
+
+/**
+ * Returns the id of the account's archive mailbox, creating it when missing.
+ *
+ * Archiving must land in a real archive folder: an empty `mailboxIds` is
+ * rejected by RFC 8621 servers and any other folder silently loses the message.
+ *
+ * Args:
+ *   client: JMAP client of the account.
+ *   accountId: Account to resolve the folder for.
+ *   mailboxes: Mailboxes the account reported.
+ *
+ * Returns:
+ *   Id of the existing or newly created archive mailbox.
+ *
+ * Raises:
+ *   ArchiveFolderUnavailableError: The folder is missing and the server refused to create it.
+ *   Error: A request failed, so the archive state of the account is unknown.
+ */
+async function resolveArchiveMailbox(
+  client: JMAPClient,
+  accountId: string,
+  mailboxes: Array<{ id: string; name: string; role?: string | null }>
+): Promise<string> {
+  const existing = findArchiveMailbox(mailboxes);
+  if (existing) {
+    return existing.id;
+  }
+
+  let creationFailure: Error | null = null;
+  try {
+    const createdId = await createArchiveMailbox(client, accountId);
+    if (createdId) {
+      return createdId;
+    }
+  } catch (error) {
+    creationFailure = error instanceof Error ? error : new Error(String(error));
+  }
+
+  // A parallel request may have created the folder after this account was listed.
+  const refreshed = findArchiveMailbox(await client.getMailboxes(accountId));
+  if (refreshed) {
+    return refreshed.id;
+  }
+
+  // A failed request means the folder may exist despite the refusal: report the failure, not the absence.
+  if (creationFailure) {
+    throw creationFailure;
+  }
+
+  throw new ArchiveFolderUnavailableError();
+}
+
 export class StalwartJMAPProvider implements MailProvider {
   private async getClient(accountId: string): Promise<JMAPClient> {
     if (getAuthMode() === 'basic') {
@@ -488,7 +623,7 @@ export class StalwartJMAPProvider implements MailProvider {
         if (mb.role) {
           if (mb.role === 'junk') {
             role = 'spam';
-          } else if (['inbox', 'sent', 'drafts', 'trash', 'spam'].includes(mb.role)) {
+          } else if (['inbox', 'sent', 'drafts', 'trash', 'spam', 'archive'].includes(mb.role)) {
             role = mb.role as Folder['role'];
           }
         }
@@ -1354,74 +1489,42 @@ export class StalwartJMAPProvider implements MailProvider {
 
       if (action.action === 'archive') {
         const mailboxes = await client.getMailboxes(actualAccountId);
-        const archiveMailbox = mailboxes.find((mb) => mb.role === 'archive');
         const inboxMailbox = mailboxes.find((mb) => mb.role === 'inbox');
 
-        if (archiveMailbox) {
-          try {
-            const emails = await client.getEmails(action.ids, {
-              accountId: actualAccountId,
-              properties: ['mailboxIds'],
-            });
-            const emailMap = new Map(emails.map((email) => [email.id, email]));
-            const updates: Record<string, { mailboxIds: Record<string, boolean> }> = {};
+        try {
+          const archiveMailboxId = await resolveArchiveMailbox(client, actualAccountId, mailboxes);
+          const emails = await client.getEmails(action.ids, {
+            accountId: actualAccountId,
+            properties: ['mailboxIds'],
+          });
+          const emailMap = new Map(emails.map((email) => [email.id, email]));
+          const updates: Record<string, { mailboxIds: Record<string, boolean> }> = {};
 
-            for (const id of action.ids) {
-              const email = emailMap.get(id);
-              if (email) {
-                const currentMailboxIds = email.mailboxIds || {};
-                const newMailboxIds: Record<string, boolean> = { ...currentMailboxIds };
+          for (const id of action.ids) {
+            const email = emailMap.get(id);
+            if (email) {
+              const currentMailboxIds = email.mailboxIds || {};
+              const newMailboxIds: Record<string, boolean> = { ...currentMailboxIds };
 
-                if (inboxMailbox && currentMailboxIds[inboxMailbox.id]) {
-                  delete newMailboxIds[inboxMailbox.id];
-                }
-
-                newMailboxIds[archiveMailbox.id] = true;
-                updates[id] = { mailboxIds: newMailboxIds };
-              }
-            }
-
-            if (Object.keys(updates).length > 0) {
-              await applyEmailUpdates(updates, actualAccountId);
-            }
-          } catch (error) {
-            const { logger } = await import('@/lib/logger');
-            logger.error(
-              `Error in bulk archive for account ${accountId}:`,
-              error instanceof Error ? error.message : error
-            );
-            throw error;
-          }
-        } else if (inboxMailbox) {
-          try {
-            const emails = await client.getEmails(action.ids, {
-              accountId: actualAccountId,
-              properties: ['mailboxIds'],
-            });
-            const emailMap = new Map(emails.map((email) => [email.id, email]));
-            const updates: Record<string, { mailboxIds: Record<string, boolean> }> = {};
-
-            for (const id of action.ids) {
-              const email = emailMap.get(id);
-              if (email) {
-                const currentMailboxIds = email.mailboxIds || {};
-                const newMailboxIds: Record<string, boolean> = { ...currentMailboxIds };
+              if (inboxMailbox && currentMailboxIds[inboxMailbox.id]) {
                 delete newMailboxIds[inboxMailbox.id];
-                updates[id] = { mailboxIds: newMailboxIds };
               }
-            }
 
-            if (Object.keys(updates).length > 0) {
-              await applyEmailUpdates(updates, actualAccountId);
+              newMailboxIds[archiveMailboxId] = true;
+              updates[id] = { mailboxIds: newMailboxIds };
             }
-          } catch (error) {
-            const { logger } = await import('@/lib/logger');
-            logger.error(
-              `Error in bulk archive for account ${accountId}:`,
-              error instanceof Error ? error.message : error
-            );
-            throw error;
           }
+
+          if (Object.keys(updates).length > 0) {
+            await applyEmailUpdates(updates, actualAccountId);
+          }
+        } catch (error) {
+          const { logger } = await import('@/lib/logger');
+          logger.error(
+            `Error in bulk archive for account ${accountId}:`,
+            error instanceof Error ? error.message : error
+          );
+          throw error;
         }
         return;
       }
@@ -1441,12 +1544,13 @@ export class StalwartJMAPProvider implements MailProvider {
         accountId: actualAccountId,
         properties: ['keywords'],
       });
+      const emailMap = new Map(emails.map((email) => [email.id, email]));
       const updates: Record<string, { keywords: Record<string, boolean> }> = {};
 
-      for (let i = 0; i < action.ids.length; i++) {
-        const id = action.ids[i];
-        const email = emails[i];
-        const currentKeywords = email?.keywords || {};
+      for (const id of action.ids) {
+        const email = emailMap.get(id);
+        if (!email) continue;
+        const currentKeywords = email.keywords || {};
         const newKeywords: Record<string, boolean> = { ...currentKeywords };
 
         switch (action.action) {
@@ -2233,7 +2337,7 @@ export class StalwartJMAPProvider implements MailProvider {
 
       if (
         folder.role &&
-        ['inbox', 'sent', 'drafts', 'trash', 'spam', 'junk'].includes(folder.role)
+        ['inbox', 'sent', 'drafts', 'trash', 'spam', 'junk', 'archive'].includes(folder.role)
       ) {
         throw new Error('Cannot delete system folder');
       }
