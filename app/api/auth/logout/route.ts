@@ -1,11 +1,18 @@
-import { NextResponse } from 'next/server';
+import { NextResponse, type NextRequest } from 'next/server';
 import { deleteSession, getSession } from '@/lib/session';
 import { loadSessions } from '@/lib/storage';
 import { OAuthTokenStore, withAccountTokenLock } from '@/lib/oauth-token-store';
 import { OAuthJMAPClient } from '@/lib/oauth-jmap-client';
+import { validateOrigin } from '@/lib/csrf';
 import { logger } from '@/lib/logger';
 
-export async function POST() {
+export async function POST(request: NextRequest) {
+  // /api/auth/* skips the CSRF middleware, so the route itself has to refuse a
+  // sign-out that another site triggered.
+  if (!validateOrigin(request)) {
+    return NextResponse.json({ error: 'Invalid origin' }, { status: 403 });
+  }
+
   const session = await getSession();
 
   if (!session) {

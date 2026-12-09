@@ -1,19 +1,28 @@
+import { firstHeaderValue, isTrustProxyEnabled, lastHeaderValue } from './proxy-headers';
+
 /**
- * Determine real client IP behind reverse proxies.
+ * Determine the client IP used for rate limiting and security logs.
  *
- * By default we DO NOT trust X-Forwarded-* headers unless TRUST_PROXY=true.
- * This prevents spoofing when the app is exposed directly.
+ * Without TRUST_PROXY the app cannot tell a real address from a header the
+ * client wrote itself, so every request is reported as 'unknown' instead of
+ * letting the caller pick its own rate-limit bucket.
+ *
+ * Args:
+ *   request: Incoming request.
+ *
+ * Returns:
+ *   The client address as seen by the nearest trusted proxy, or 'unknown'.
  */
 export function getClientIp(request: Request): string {
-  const trustProxy = (process.env.TRUST_PROXY || '').toLowerCase() === 'true';
-
-  // When not trusting proxy headers, we don't have access to the socket remoteAddress
-  // in Next.js Route Handlers, so we keep behaviour deterministic.
-  if (!trustProxy) {
-    return request.headers.get('x-real-ip') || 'unknown';
+  if (!isTrustProxyEnabled()) {
+    return 'unknown';
   }
 
-  const forwardedFor = request.headers.get('x-forwarded-for');
-  const forwarded = forwardedFor?.split(',')[0]?.trim();
-  return forwarded || request.headers.get('x-real-ip') || 'unknown';
+  // Traefik and nginx append the peer they handled, so only the last
+  // X-Forwarded-For entry is theirs; the earlier ones are client-supplied.
+  return (
+    lastHeaderValue(request.headers.get('x-forwarded-for')) ||
+    firstHeaderValue(request.headers.get('x-real-ip')) ||
+    'unknown'
+  );
 }

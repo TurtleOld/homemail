@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { NextRequest } from 'next/server';
 
 const mocks = vi.hoisted(() => {
   // Must be set before any module (in particular lib/storage) is imported,
@@ -41,6 +42,20 @@ vi.mock('@/lib/oauth-token-store', () => ({
 }));
 
 import { POST } from '@/app/api/auth/logout/route';
+
+// A same-origin sign-out as the browser sends it: without a matching origin the
+// route refuses to act at all.
+function logoutRequest(headers: Record<string, string> = {}): NextRequest {
+  return new NextRequest('https://mail.example.test/api/auth/logout', {
+    method: 'POST',
+    headers: {
+      origin: 'https://mail.example.test',
+      'x-forwarded-host': 'mail.example.test',
+      'x-forwarded-proto': 'https',
+      ...headers,
+    },
+  });
+}
 
 const ACCOUNT_ID = 'user@example.test';
 const HOUR = 60 * 60 * 1000;
@@ -108,7 +123,7 @@ describe('POST /api/auth/logout', () => {
     );
 
     mocks.getSession.mockResolvedValueOnce(sessionData('sess_first'));
-    const firstResponse = await POST();
+    const firstResponse = await POST(logoutRequest());
 
     expect(firstResponse.status).toBe(200);
     // The second device still holds a session, so the account token must survive.
@@ -116,7 +131,7 @@ describe('POST /api/auth/logout', () => {
     expect(mocks.deleteTokenIfMatches).not.toHaveBeenCalled();
     expect(Object.keys(await readSessionsFile())).toEqual(['sess_second']);
     mocks.getSession.mockResolvedValueOnce(sessionData('sess_second'));
-    const secondResponse = await POST();
+    const secondResponse = await POST(logoutRequest());
 
     expect(secondResponse.status).toBe(200);
     expect(mocks.revokeToken).toHaveBeenCalledOnce();
@@ -142,7 +157,7 @@ describe('POST /api/auth/logout', () => {
     mocks.getSession.mockResolvedValueOnce(sessionData('sess_only'));
     mocks.getToken.mockResolvedValue(null);
 
-    const response = await POST();
+    const response = await POST(logoutRequest());
 
     expect(response.status).toBe(200);
     expect(mocks.revokeToken).not.toHaveBeenCalled();
@@ -158,7 +173,7 @@ describe('POST /api/auth/logout', () => {
     mocks.getSession.mockResolvedValueOnce(sessionData('sess_only'));
     mocks.withAccountTokenLock.mockRejectedValueOnce(new Error('storage lock timeout'));
 
-    const response = await POST();
+    const response = await POST(logoutRequest());
 
     // A sign-out that could not be serialized deletes nothing, so the user can
     // retry instead of being half signed out.
@@ -191,7 +206,7 @@ describe('POST /api/auth/logout', () => {
       // the cache still lists it; it must not keep the account token alive.
       vi.setSystemTime(now + 2 * HOUR);
 
-      const response = await POST();
+      const response = await POST(logoutRequest());
 
       expect(response.status).toBe(200);
       expect(mocks.revokeToken).toHaveBeenCalledOnce();
@@ -210,7 +225,7 @@ describe('POST /api/auth/logout', () => {
     await fs.writeFile(path.join(mocks.dataDir, 'sessions.json'), '{}');
     mocks.getSession.mockResolvedValueOnce(sessionData('sess_gone'));
 
-    const response = await POST();
+    const response = await POST(logoutRequest());
 
     expect(response.status).toBe(200);
     // Another device's token must not be revoked on behalf of a record that is
@@ -229,12 +244,24 @@ describe('POST /api/auth/logout', () => {
     mocks.getSession.mockResolvedValueOnce(sessionData('sess_only'));
     mocks.deleteTokenIfMatches.mockRejectedValueOnce(new Error('token store unavailable'));
 
-    const response = await POST();
+    const response = await POST(logoutRequest());
 
     // The session is removed last, so a failure before it leaves the record in
     // place and the sign-out can simply be retried.
     expect(response.status).toBe(503);
     expect(mocks.deleteSession).not.toHaveBeenCalled();
     expect(Object.keys(await readSessionsFile())).toEqual(['sess_only']);
+  });
+
+  it('rejects a sign-out requested from another site', async () => {
+    const response = await POST(
+      logoutRequest({ origin: 'https://evil.test', 'sec-fetch-site': 'cross-site' })
+    );
+
+    // /api/auth/* is exempt from the CSRF middleware, so the route itself has to
+    // refuse a request another site could have triggered.
+    expect(response.status).toBe(403);
+    expect(mocks.getSession).not.toHaveBeenCalled();
+    expect(mocks.deleteSession).not.toHaveBeenCalled();
   });
 });
