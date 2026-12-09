@@ -312,17 +312,6 @@ export type DeliveryTracking = {
   updatedAt: Date;
 };
 
-export type PGPKey = {
-  id: string;
-  email: string;
-  name?: string;
-  publicKey: string;
-  privateKey?: string;
-  fingerprint: string;
-  createdAt: Date;
-  updatedAt: Date;
-};
-
 export type MessageFilter = {
   filterGroup?: FilterGroup;
   quickFilter?: QuickFilterType;

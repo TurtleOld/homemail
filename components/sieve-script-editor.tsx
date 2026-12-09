@@ -20,7 +20,6 @@ export function SieveScriptEditor({ open, onClose, onSave, existing }: SieveScri
   const [name, setName] = useState<string>('');
   const [content, setContent] = useState<string>('');
   const [activate, setActivate] = useState(false);
-  const [applyToExisting, setApplyToExisting] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [isValidating, setIsValidating] = useState(false);
   const [validationResult, setValidationResult] = useState<{ valid: boolean; error?: string } | null>(null);
@@ -30,13 +29,11 @@ export function SieveScriptEditor({ open, onClose, onSave, existing }: SieveScri
       setName(existing.name ?? '');
       setContent(existing.content ?? '');
       setActivate(existing.isActive);
-      setApplyToExisting(false);
       setValidationResult(null);
     } else if (open && !existing) {
       setName('');
       setContent('');
       setActivate(false);
-      setApplyToExisting(false);
       setValidationResult(null);
     }
   }, [open, existing]);
@@ -76,27 +73,6 @@ export function SieveScriptEditor({ open, onClose, onSave, existing }: SieveScri
         content,
         activate,
       });
-
-      if (applyToExisting) {
-        // The background operation is intentionally not awaited.
-        fetch('/api/mail/sieve/apply', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ content }),
-        })
-          .then(async (res) => {
-            if (!res.ok) {
-              const data = await res.json().catch(() => ({}));
-              toast.warning(t('applyError'));
-            } else {
-              const data = await res.json().catch(() => ({}));
-              toast.success(t('applySuccess', { count: data.applied ?? 0 }));
-            }
-          })
-          .catch(() => {
-            // Silently ignore network errors for background operation
-          });
-      }
 
       onClose();
     } catch {
@@ -153,22 +129,6 @@ export function SieveScriptEditor({ open, onClose, onSave, existing }: SieveScri
               className="h-4 w-4"
             />
             <span className="text-sm">{t('activate')}</span>
-          </label>
-
-          {/* Apply to existing */}
-          <label className="flex items-start gap-2 cursor-pointer select-none">
-            <input
-              type="checkbox"
-              checked={applyToExisting}
-              onChange={(e) => setApplyToExisting(e.target.checked)}
-              className="h-4 w-4 mt-0.5"
-            />
-            <span className="text-sm">
-              {t('applyExisting')}
-              <span className="block text-xs text-muted-foreground">
-                {t('applyExistingHelp')}
-              </span>
-            </span>
           </label>
         </div>
 

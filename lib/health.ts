@@ -73,15 +73,6 @@ async function checkStorageStatus(): Promise<StorageStatus> {
       };
     }
 
-    try {
-      const stats = await fs.stat(DATA_DIR);
-      return {
-        available: true,
-        writable: true,
-      };
-    } catch {
-    }
-
     return {
       available: true,
       writable: true,
@@ -199,7 +190,7 @@ async function getSecurityMetrics(): Promise<SecurityMetrics> {
       },
     };
   } catch (error) {
-    logger.error('[Monitoring] Failed to get security metrics:', error);
+    logger.error('[health] Failed to read security metrics:', error);
     return {
       recentEvents: {
         total: 0,

@@ -19,7 +19,6 @@ import {
   Clock,
   ChevronDown,
   FileText,
-  Lock,
   Mail,
   Maximize2,
   Minimize2,
@@ -240,7 +239,6 @@ export function Compose({
   const [scheduledDate, setScheduledDate] = useState('');
   const [scheduledTime, setScheduledTime] = useState('');
   const [requestReadReceipt, setRequestReadReceipt] = useState(false);
-  const [encryptMessage, setEncryptMessage] = useState(false);
   const [selectedSignatureId, setSelectedSignatureId] = useState<string | null>(() => {
     const defaultSig = signatures.find((s) => s.isDefault);
     return defaultSig?.id || (signatures.length > 0 ? signatures[0]!.id : null);
@@ -696,49 +694,6 @@ export function Compose({
           if (!html.includes(signatureDiv)) {
             html += hasContent ? `<br><br>${signatureDiv}` : signatureDiv;
           }
-        }
-      }
-
-      if (encryptMessage) {
-        try {
-          const allRecipients = [
-            ...toList,
-            ...(showCc ? parseEmailList(cc) : []),
-            ...(showBcc ? parseEmailList(bcc) : []),
-          ];
-          const res = await fetch('/api/pgp/encrypt', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              message: html.replace(/<[^>]*>/g, ''),
-              recipientEmails: allRecipients,
-            }),
-          });
-          if (res.ok) {
-            const data = await res.json();
-            html = data.encryptedMessage;
-          } else {
-            const errorData = await res.json().catch(() => ({}));
-            const missingRecipients = errorData.missingRecipients || allRecipients;
-
-            let description = '';
-
-            if (missingRecipients.length > 0) {
-              description = t('missingKeys', { recipients: missingRecipients.join(', ') });
-            }
-
-            toast.error(t('encryptFailed'), {
-              description: description,
-              duration: 12000,
-            });
-            setSending(false);
-            return;
-          }
-        } catch (error) {
-          console.error('Encryption error:', error);
-          toast.error(t('encryptError'));
-          setSending(false);
-          return;
         }
       }
 
@@ -1385,22 +1340,6 @@ export function Compose({
               >
                 <Mail className="h-4 w-4" />
                 {t('readReceipt')}
-              </label>
-            </div>
-            <div className="flex items-center gap-2">
-              <input
-                type="checkbox"
-                id="encryptMessage"
-                checked={encryptMessage}
-                onChange={(e) => setEncryptMessage(e.target.checked)}
-                className="h-4 w-4 rounded border-[hsl(var(--border-strong))] accent-primary"
-              />
-              <label
-                htmlFor="encryptMessage"
-                className="text-sm font-medium flex items-center gap-2"
-              >
-                <Lock className="h-4 w-4" />
-                {t('encryptPgp')}
               </label>
             </div>
           </div>
