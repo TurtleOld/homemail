@@ -56,40 +56,55 @@ export async function GET(request: NextRequest) {
   const provider =
     getMailProviderForAccount(session.accountId);
 
-  const stream = new ReadableStream({
-    start(controller) {
+  let isClosed = false;
+  let controller: ReadableStreamDefaultController<Uint8Array> | null = null;
+  let unsubscribe: (() => void) | null = null;
+  let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  let maxAgeTimer: ReturnType<typeof setTimeout> | null = null;
+
+  /**
+   * Releases everything a connection acquired: the account slot, the timers,
+   * the provider subscription and the abort listener. Idempotent, so every
+   * disconnect path (cancel, abort, write failure, max age) can call it.
+   */
+  const cleanup = () => {
+    if (isClosed) return;
+    isClosed = true;
+    request.signal.removeEventListener('abort', cleanup);
+    if (heartbeatTimer) clearInterval(heartbeatTimer);
+    if (maxAgeTimer) clearTimeout(maxAgeTimer);
+    if (unsubscribe) {
+      try { unsubscribe(); } catch { /* ignore */ }
+    }
+    decrementConnections(session.accountId);
+    try { controller?.close(); } catch { /* ignore */ }
+  };
+
+  const stream = new ReadableStream<Uint8Array>({
+    start(streamController) {
+      controller = streamController;
       const encoder = new TextEncoder();
-      let isClosed = false;
 
       const sendEvent = (event: string, data: unknown) => {
         if (isClosed) return;
         try {
           const message = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
-          controller.enqueue(encoder.encode(message));
+          streamController.enqueue(encoder.encode(message));
         } catch {
-          isClosed = true;
-          try { controller.close(); } catch { /* ignore */ }
+          cleanup();
         }
       };
 
-      let unsubscribe: (() => void) | null = null;
-      let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
-      let maxAgeTimer: ReturnType<typeof setTimeout> | null = null;
-
-      const cleanup = () => {
-        if (isClosed) return;
-        isClosed = true;
-        if (heartbeatTimer) clearInterval(heartbeatTimer);
-        if (maxAgeTimer) clearTimeout(maxAgeTimer);
-        if (unsubscribe) {
-          try { unsubscribe(); } catch { /* ignore */ }
-        }
-        decrementConnections(session.accountId);
-        try { controller.close(); } catch { /* ignore */ }
-      };
+      if (request.signal.aborted) {
+        cleanup();
+        return;
+      }
 
       try {
         sendEvent('connected', { accountId: session.accountId });
+        // The client is gone if even the greeting did not go through; do not
+        // touch the subscription or the timers, cleanup would never free them.
+        if (isClosed) return;
 
         unsubscribe = provider.subscribeToUpdates(session.accountId, (event) => {
           if (isClosed) return;
@@ -114,7 +129,7 @@ export async function GET(request: NextRequest) {
       }
     },
     cancel() {
-      // Disconnect is already handled via the abort signal.
+      cleanup();
     },
   });
 
