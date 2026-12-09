@@ -8,15 +8,17 @@
 import crypto from 'node:crypto';
 import { readStorage } from '../lib/storage';
 import {
+  MAX_SEND_ATTEMPTS,
   claimScheduledMessage,
+  markScheduledMessageAttemptFailed,
   markScheduledMessageNeedsReview,
-  markScheduledMessagePending,
   markScheduledMessageSent,
   readScheduledHtml,
   recoverInterruptedScheduledSends,
   removeSentScheduledMessage,
   removeSentScheduledMessages,
   type ScheduledMessage,
+  type ScheduledMessageStatus,
   type ScheduledMessages,
 } from '../lib/scheduled-messages';
 import { getMailProviderForAccount } from '../lib/get-provider';
@@ -36,6 +38,27 @@ function errorMessage(error: unknown): string {
 
 function isDue(message: ScheduledMessage, now: Date): boolean {
   return new Date(message.sendAt).getTime() <= now.getTime();
+}
+
+/**
+ * Logs the outcome of an attempt that failed before the server took the message.
+ *
+ * Args:
+ *   accountId: Account that owns the message.
+ *   messageId: Scheduled-message id.
+ *   status: Status the message was left in, or null when nothing was updated.
+ */
+function logFailedAttempt(
+  accountId: string,
+  messageId: string,
+  status: ScheduledMessageStatus | null,
+): void {
+  if (status === 'failed') {
+    logger.error(
+      `Scheduled message ${messageId} for account ${accountId} failed ${MAX_SEND_ATTEMPTS} attempt(s); ` +
+        'marked failed. Set its status to pending to try again.',
+    );
+  }
 }
 
 /**
@@ -90,14 +113,16 @@ async function processScheduledMessages() {
         const html = readScheduledHtml(message.html);
         if (html === null) {
           logger.error(
-            `Cannot decrypt scheduled message ${message.id}; keeping it queued instead of sending ciphertext`,
+            `Cannot decrypt scheduled message ${message.id}; not sending ciphertext`,
           );
-          await markScheduledMessagePending(
+          await markScheduledMessageAttemptFailed(
             accountId,
             message.id,
             owner,
             'Body cannot be decrypted with the current SESSION_SECRET',
-          ).catch((error) => logger.error(`Failed to release scheduled message ${message.id}:`, error));
+            new Date(),
+          ).then((status) => logFailedAttempt(accountId, message.id, status))
+            .catch((error) => logger.error(`Failed to release scheduled message ${message.id}:`, error));
           continue;
         }
 
@@ -134,14 +159,17 @@ async function processScheduledMessages() {
             );
           } else {
             logger.error(`Failed to send scheduled message ${message.id}:`, error);
-            await markScheduledMessagePending(
+            await markScheduledMessageAttemptFailed(
               accountId,
               message.id,
               owner,
               errorMessage(error),
-            ).catch((stateError) =>
-              logger.error(`Failed to requeue scheduled message ${message.id}:`, stateError),
-            );
+              // The backoff is measured from the failure, not from the run start.
+              new Date(),
+            ).then((status) => logFailedAttempt(accountId, message.id, status))
+              .catch((stateError) =>
+                logger.error(`Failed to record failed attempt for scheduled message ${message.id}:`, stateError),
+              );
           }
           continue;
         }

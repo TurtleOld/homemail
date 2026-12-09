@@ -2,52 +2,12 @@ import { logger } from '../lib/logger';
 import { getMailProviderForAccount } from '../lib/get-provider';
 import { checkMessageMatchesRule, applyRuleActions } from '../lib/apply-auto-sort-rules';
 import type { MessageListItem, Folder } from '../lib/types';
-import { readStorage, writeStorage } from '../lib/storage';
+import { readStorage } from '../lib/storage';
+import { flushProcessedMessages, loadProcessedMessages } from '../lib/auto-sort-processed-cache';
 import { loadRules } from '../lib/filter-rules-store';
 import { OAuthTokenStore } from '../lib/oauth-token-store';
 
-const PROCESSED_MESSAGES_KEY = 'autoSortProcessedMessages';
-const MAX_PROCESSED_MESSAGES = 10000;
-
 const EXCLUDED_FOLDER_ROLES = new Set(['sent', 'trash', 'drafts']);
-
-/**
- * Load processed messages map from disk.
- * Returns a mutable object that callers can add entries to.
- *
- * A read failure propagates to the account-level handler: falling back to an
- * empty map would let the next flush replace the unread history.
- */
-async function loadProcessedMessages(): Promise<Record<string, number>> {
-  return readStorage<Record<string, number>>(PROCESSED_MESSAGES_KEY, {});
-}
-
-/**
- * Flush the processed messages map to disk.
- * Performs cleanup (remove entries older than 30 days, cap at MAX_PROCESSED_MESSAGES).
- * Should be called infrequently — once per folder or per account, NOT per message.
- */
-async function flushProcessedMessages(processed: Record<string, number>): Promise<void> {
-  try {
-    const now = Date.now();
-    const thirtyDaysAgo = now - 30 * 24 * 60 * 60 * 1000;
-
-    // Filter and sort in a single pass
-    const entries = Object.entries(processed)
-      .filter(([, timestamp]) => timestamp > thirtyDaysAgo)
-      .sort((a, b) => b[1] - a[1])
-      .slice(0, MAX_PROCESSED_MESSAGES);
-
-    const cleaned: Record<string, number> = {};
-    for (const [id, timestamp] of entries) {
-      cleaned[id] = timestamp;
-    }
-
-    await writeStorage(PROCESSED_MESSAGES_KEY, cleaned);
-  } catch (error) {
-    logger.error(`[auto-sort] Error flushing processed messages:`, error);
-  }
-}
 
 async function processAccount(accountId: string, provider: any): Promise<void> {
   try {
@@ -59,9 +19,14 @@ async function processAccount(accountId: string, provider: any): Promise<void> {
       return;
     }
 
-    // Load once at the start — all mutations happen in memory
-    const processedMap = await loadProcessedMessages();
-    const processedSet = new Set(Object.keys(processedMap));
+    // Load once at the start — all mutations happen in memory. A read failure
+    // aborts this account: an empty map would treat every message as new and
+    // apply the rules to mail that was already sorted.
+    const processedCache = await loadProcessedMessages(accountId);
+    const processedSet = new Set(Object.keys(processedCache.ids));
+    // Only ids this run sorted are written back, so a reset that lands while the
+    // scan is running cannot be undone by the flush below.
+    const processedThisRun: Record<string, number> = {};
     const folders = await provider.getFolders(accountId);
 
     // Process all folders except system ones
@@ -129,7 +94,7 @@ async function processAccount(accountId: string, provider: any): Promise<void> {
 
             // Mark as processed in memory (NOT on disk — we flush once per folder)
             const now = Date.now();
-            processedMap[message.id] = now;
+            processedThisRun[message.id] = now;
             processedSet.add(message.id);
             dirtyCount++;
           } catch (messageError) {
@@ -147,7 +112,11 @@ async function processAccount(accountId: string, provider: any): Promise<void> {
 
       // Flush processed messages to disk after each folder (not per message)
       if (dirtyCount > 0) {
-        await flushProcessedMessages(processedMap);
+        try {
+          await flushProcessedMessages(accountId, processedThisRun);
+        } catch (error) {
+          logger.error(`[auto-sort] Error flushing processed messages:`, error);
+        }
         dirtyCount = 0;
       }
 
@@ -157,7 +126,11 @@ async function processAccount(accountId: string, provider: any): Promise<void> {
 
     // Final flush in case there are remaining dirty entries
     if (dirtyCount > 0) {
-      await flushProcessedMessages(processedMap);
+      try {
+        await flushProcessedMessages(accountId, processedThisRun);
+      } catch (error) {
+        logger.error(`[auto-sort] Error flushing processed messages:`, error);
+      }
     }
   } catch (error) {
     logger.error(`[auto-sort] Error processing account ${accountId}:`, error);

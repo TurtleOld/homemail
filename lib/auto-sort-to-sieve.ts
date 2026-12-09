@@ -36,6 +36,21 @@ function escapeString(value: string): string {
   return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
 }
 
+/**
+ * Flattens a rule name so it cannot break out of the comment line it is
+ * written to. A newline would start a new Sieve statement, and comments carry
+ * no escaping of their own.
+ *
+ * Args:
+ *   value: Rule name as entered by the user.
+ *
+ * Returns:
+ *   The name with line breaks replaced by spaces.
+ */
+function escapeComment(value: string): string {
+  return value.replace(/[\r\n]+/g, ' ');
+}
+
 function hasWildcard(value: string): boolean {
   return value.includes('*') || value.includes('?');
 }
@@ -69,7 +84,9 @@ function conditionToSieve(cond: FilterCondition): string | null {
   // Size conditions
   if (field === 'size') {
     const num = typeof value === 'number' ? value : parseInt(String(value), 10);
-    if (isNaN(num)) return null;
+    // A negative size would be emitted as `size :over -N` and fail the whole
+    // script when the server compiles it.
+    if (isNaN(num) || num < 0) return null;
 
     if (operator === 'gt' || operator === 'gte') return `size :over ${num}`;
     if (operator === 'lt' || operator === 'lte') return `size :under ${num}`;
@@ -168,7 +185,7 @@ function convertRule(
   if (actions.length === 0) return null;
 
   return {
-    name: rule.name,
+    name: escapeComment(rule.name),
     test,
     actions,
     requires: [...requires],

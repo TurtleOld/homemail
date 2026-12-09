@@ -79,6 +79,8 @@ export type MessageAuthResults = {
 export type MessageDetail = {
   id: string;
   threadId?: string;
+  /** Mailboxes the message currently sits in, as the server reports them. */
+  folderIds?: string[];
   from: { email: string; name?: string };
   to: Array<{ email: string; name?: string }>;
   cc?: Array<{ email: string; name?: string }>;

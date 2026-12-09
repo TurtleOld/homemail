@@ -44,6 +44,14 @@ export type FilterJob = {
 let legacyMigration: Promise<void> | null = null;
 
 /**
+ * How long a `processing` job is trusted without a newer result.
+ *
+ * The lease outlasts the slowest apply run, so a job another worker is still
+ * scanning keeps its claim and is not applied a second time.
+ */
+const PROCESSING_LEASE_MS = 30 * 60 * 1000;
+
+/**
  * Read the job list from the storage slot.
  *
  * Returns:
@@ -273,6 +281,48 @@ export async function claimNextPendingJob(): Promise<FilterJob | undefined> {
     jobs[index] = claimed;
     return claimed;
   });
+}
+
+/**
+ * Returns jobs abandoned in `processing` back to the queue.
+ *
+ * A process that died while scanning leaves its job `processing` for ever, and
+ * the queue only ever claims `pending` jobs. Only claims older than the lease
+ * are touched, so a job another worker is still running keeps its claim.
+ *
+ * Args:
+ *   now: Time used to age the claims.
+ *   leaseMs: How long a claim is trusted without a newer result.
+ *
+ * Returns:
+ *   Number of jobs returned to `pending`.
+ */
+export async function resetStuckProcessingJobs(
+  now: Date = new Date(),
+  leaseMs: number = PROCESSING_LEASE_MS
+): Promise<number> {
+  const reset = await mutateJobs((jobs) => {
+    let count = 0;
+
+    for (const job of jobs) {
+      if (job.status !== 'processing') {
+        continue;
+      }
+
+      const startedAt = job.startedAt ? new Date(job.startedAt).getTime() : 0;
+      if (now.getTime() - startedAt < leaseMs) {
+        continue;
+      }
+
+      job.status = 'pending';
+      delete job.startedAt;
+      count++;
+    }
+
+    return count === 0 ? undefined : count;
+  });
+
+  return reset ?? 0;
 }
 
 export async function updateJob(jobId: string, updates: Partial<FilterJob>): Promise<void> {

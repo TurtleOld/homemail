@@ -39,6 +39,7 @@ vi.mock('@/lib/logger', () => ({
 
 import { encryptData } from '@/lib/storage';
 import {
+  MAX_SEND_ATTEMPTS,
   SENDING_LEASE_MS,
   claimScheduledMessage,
   updateScheduledMessages,
@@ -285,7 +286,7 @@ describe('processScheduledMessages', () => {
     expect(stored['acc-1'][0].status).toBe('needs_review');
   });
 
-  it('retries after the server definitively rejected the send', async () => {
+  it('backs off before retrying a send the server rejected', async () => {
     storeMessage(scheduledMessage('rejected', '<p>Body</p>'));
     mocks.sendMessage.mockRejectedValueOnce(new Error('forbiddenFrom'));
 
@@ -293,13 +294,59 @@ describe('processScheduledMessages', () => {
 
     expect(mocks.sendMessage).toHaveBeenCalledTimes(1);
     expect(stored['acc-1'][0]).toEqual(
-      expect.objectContaining({ id: 'rejected', status: 'pending' }),
+      expect.objectContaining({ id: 'rejected', status: 'pending', retryCount: 1, lastError: 'forbiddenFrom' }),
     );
+    expect(Date.parse(stored['acc-1'][0].nextAttemptAt ?? '')).toBeGreaterThan(Date.now());
 
+    await processScheduledMessages();
+
+    expect(mocks.sendMessage).toHaveBeenCalledTimes(1);
+
+    stored['acc-1'][0].nextAttemptAt = new Date(Date.now() - 1_000).toISOString();
     await processScheduledMessages();
 
     expect(mocks.sendMessage).toHaveBeenCalledTimes(2);
     expect(stored).toEqual({});
+  });
+
+  it('parks a message that keeps failing instead of retrying it for ever', async () => {
+    storeMessage(scheduledMessage('broken', '<p>Body</p>'));
+    mocks.sendMessage.mockRejectedValue(new Error('forbiddenFrom'));
+
+    for (let attempt = 0; attempt < MAX_SEND_ATTEMPTS; attempt++) {
+      if (stored['acc-1']?.[0]?.nextAttemptAt) {
+        stored['acc-1'][0].nextAttemptAt = new Date(Date.now() - 1_000).toISOString();
+      }
+      await processScheduledMessages();
+    }
+
+    expect(mocks.sendMessage).toHaveBeenCalledTimes(MAX_SEND_ATTEMPTS);
+    expect(stored['acc-1'][0]).toEqual(
+      expect.objectContaining({ status: 'failed', retryCount: MAX_SEND_ATTEMPTS }),
+    );
+
+    await processScheduledMessages();
+
+    expect(mocks.sendMessage).toHaveBeenCalledTimes(MAX_SEND_ATTEMPTS);
+  });
+
+  it('gives up on a body it cannot decrypt after the attempt budget', async () => {
+    process.env.SESSION_SECRET = 'a-different-session-secret-at-least-32-chars';
+    const foreignBody = encryptData('<p>Encrypted with the old secret</p>');
+    process.env.SESSION_SECRET = 'test-session-secret-at-least-32-characters-long';
+    storeMessage(scheduledMessage('foreign', foreignBody));
+
+    for (let attempt = 0; attempt < MAX_SEND_ATTEMPTS; attempt++) {
+      if (stored['acc-1']?.[0]?.nextAttemptAt) {
+        stored['acc-1'][0].nextAttemptAt = new Date(Date.now() - 1_000).toISOString();
+      }
+      await processScheduledMessages();
+    }
+
+    expect(mocks.sendMessage).not.toHaveBeenCalled();
+    expect(stored['acc-1'][0]).toEqual(
+      expect.objectContaining({ status: 'failed', retryCount: MAX_SEND_ATTEMPTS }),
+    );
   });
 
   it('does not send when the claim cannot be saved', async () => {

@@ -133,4 +133,35 @@ describe('filter job queue storage', () => {
     await expect(getPendingJobs()).rejects.toThrow(/legacy-filter-jobs/);
     await expect(fs.readFile(jobsFile, 'utf-8')).rejects.toThrow(/ENOENT/);
   });
+
+  it('returns a job abandoned in processing to the queue once its claim expires', async () => {
+    const { addJob, claimNextPendingJob, getPendingJobs, resetStuckProcessingJobs } =
+      await import('@/lib/filter-job-queue');
+    const queued = await addJob('account-1', 'rule-1');
+    const claimed = await claimNextPendingJob();
+    const now = new Date();
+
+    const withinLease = await resetStuckProcessingJobs(now, 60_000);
+    expect(withinLease).toBe(0);
+    expect(await getPendingJobs()).toHaveLength(0);
+
+    const afterLease = await resetStuckProcessingJobs(new Date(now.getTime() + 120_000), 60_000);
+
+    expect(afterLease).toBe(1);
+    expect((await getPendingJobs()).map((job) => job.id)).toEqual([queued.id]);
+    expect(claimed?.status).toBe('processing');
+  });
+
+  it('leaves the queue file untouched when no claim has expired', async () => {
+    const { addJob, claimNextPendingJob, resetStuckProcessingJobs } = await import('@/lib/filter-job-queue');
+    await addJob('account-1', 'rule-1');
+    await claimNextPendingJob();
+    const before = await fs.stat(jobsFile);
+
+    await resetStuckProcessingJobs(new Date(), 60_000);
+
+    const after = await fs.stat(jobsFile);
+    expect(after.ino).toBe(before.ino);
+    expect(after.mtimeMs).toBe(before.mtimeMs);
+  });
 });

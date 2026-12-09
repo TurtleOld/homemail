@@ -1146,6 +1146,7 @@ export class StalwartJMAPProvider implements MailProvider {
       return {
         id: email.id,
         threadId: email.threadId,
+        folderIds: Object.keys(email.mailboxIds ?? {}),
         from: {
           email: from.email,
           name: from.name,
