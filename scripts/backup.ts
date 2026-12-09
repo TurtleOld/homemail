@@ -10,11 +10,11 @@ const execFileAsync = promisify(execFile);
 const DATA_DIR = process.env.DATA_DIR || (process.env.NODE_ENV === 'production' ? '/app/data' : path.join(process.cwd(), 'data'));
 const BACKUP_DIR = process.env.BACKUP_DIR || path.join(DATA_DIR, 'backups');
 const BACKUP_RETENTION_DAYS = parseInt(process.env.BACKUP_RETENTION_DAYS || '30', 10);
-const BACKUP_ENCRYPTION_KEY = process.env.BACKUP_ENCRYPTION_KEY || process.env.SESSION_SECRET || 'default-key-change-in-production';
 
 const ALGORITHM = 'aes-256-gcm';
 const IV_LENGTH = 16;
 const TAG_LENGTH = 16;
+const MIN_ENCRYPTION_KEY_LENGTH = 32;
 
 /**
  * Files that are rebuilt on every start or whose stale copy is harmful after a
@@ -23,11 +23,17 @@ const TAG_LENGTH = 16;
 const TRANSIENT_FILE_PATTERN = /(\.tmp\.|\.tmp$|\.lock$|^\.health-check$|^restore-temp\.tar\.gz$)/;
 
 function getEncryptionKey(): Buffer {
-  return crypto.scryptSync(BACKUP_ENCRYPTION_KEY, 'backup-salt', 32);
+  const secret = process.env.BACKUP_ENCRYPTION_KEY || process.env.SESSION_SECRET;
+  if (!secret) {
+    throw new Error('BACKUP_ENCRYPTION_KEY or SESSION_SECRET is required to encrypt backups');
+  }
+  if (secret.length < MIN_ENCRYPTION_KEY_LENGTH) {
+    throw new Error(`Backup encryption key must be at least ${MIN_ENCRYPTION_KEY_LENGTH} characters long`);
+  }
+  return crypto.scryptSync(secret, 'backup-salt', 32);
 }
 
-async function encryptBackup(data: Buffer): Promise<Buffer> {
-  const key = getEncryptionKey();
+async function encryptBackup(data: Buffer, key: Buffer): Promise<Buffer> {
   const iv = crypto.randomBytes(IV_LENGTH);
   const cipher = crypto.createCipheriv(ALGORITHM, key, iv);
 
@@ -94,6 +100,7 @@ export async function listBackupEntries(dataDir: string, backupDir: string): Pro
  *   Path of the encrypted backup, or an empty string when no data exists.
  */
 async function createBackup(): Promise<string> {
+  const key = getEncryptionKey();
   await ensureBackupDir();
 
   const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
@@ -116,7 +123,7 @@ async function createBackup(): Promise<string> {
     await execFileAsync('tar', ['-czf', tempArchivePath, '-C', DATA_DIR, ...archiveEntries]);
 
     const backupData = await fs.readFile(tempArchivePath);
-    const encryptedData = await encryptBackup(backupData);
+    const encryptedData = await encryptBackup(backupData, key);
 
     await fs.writeFile(backupPath, encryptedData);
 
