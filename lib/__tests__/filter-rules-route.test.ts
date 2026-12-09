@@ -1,0 +1,104 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { NextRequest } from 'next/server';
+
+const mocks = vi.hoisted(() => ({
+  getSession: vi.fn(),
+  syncRulesToSieve: vi.fn(),
+  addJob: vi.fn(),
+}));
+
+vi.mock('@/lib/session', () => ({ getSession: mocks.getSession }));
+vi.mock('@/lib/sync-rules-to-sieve', () => ({ syncRulesToSieve: mocks.syncRulesToSieve }));
+vi.mock('@/lib/filter-job-queue', () => ({ addJob: mocks.addJob }));
+
+const ACCOUNT_ID = 'account-1';
+
+function post(body: unknown) {
+  return new NextRequest('https://app.example.test/api/mail/filters/rules', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+}
+
+function list() {
+  return new NextRequest('https://app.example.test/api/mail/filters/rules');
+}
+
+function remove(ruleId: string) {
+  return new NextRequest(`https://app.example.test/api/mail/filters/rules?id=${ruleId}`, {
+    method: 'DELETE',
+  });
+}
+
+function rule(name: string) {
+  return {
+    name,
+    enabled: true,
+    conditions: { logic: 'AND', conditions: [] },
+    actions: [{ type: 'moveToFolder', folderId: 'archive' }],
+  };
+}
+
+describe('/api/mail/filters/rules storage', () => {
+  let root: string;
+  let rulesFile: string;
+
+  beforeEach(async () => {
+    root = await fs.mkdtemp(path.join(os.tmpdir(), 'homemail-rules-route-test-'));
+    rulesFile = path.join(root, 'storage', 'filter-rules.json');
+    process.env.DATA_DIR = path.join(root, 'storage');
+    vi.spyOn(process, 'cwd').mockReturnValue(root);
+    vi.resetModules();
+    mocks.getSession.mockResolvedValue({ accountId: ACCOUNT_ID });
+    mocks.syncRulesToSieve.mockResolvedValue(undefined);
+    mocks.addJob.mockResolvedValue({ id: 'job-1' });
+  });
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    await fs.rm(root, { recursive: true, force: true });
+    delete process.env.DATA_DIR;
+    vi.clearAllMocks();
+  });
+
+  it('keeps both rules when two requests save for one account at once', async () => {
+    const route = await import('@/app/api/mail/filters/rules/route');
+
+    const responses = await Promise.all([
+      route.POST(post(rule('First'))),
+      route.POST(post(rule('Second'))),
+    ]);
+
+    expect(responses.map((response) => response.status)).toEqual([200, 200]);
+    const stored = JSON.parse(await fs.readFile(rulesFile, 'utf-8'));
+    expect(stored[ACCOUNT_ID].map((saved: { name: string }) => saved.name).sort()).toEqual([
+      'First',
+      'Second',
+    ]);
+  });
+
+  it('deletes one rule and leaves the other', async () => {
+    const route = await import('@/app/api/mail/filters/rules/route');
+    const saved = await (await route.POST(post(rule('First')))).json();
+    await route.POST(post(rule('Second')));
+
+    const response = await route.DELETE(remove(saved.id));
+    expect(response.status).toBe(200);
+
+    const rules = await (await route.GET(list())).json();
+    expect(rules.map((current: { name: string }) => current.name)).toEqual(['Second']);
+  });
+
+  it('rejects an unknown rule id without touching the file', async () => {
+    const route = await import('@/app/api/mail/filters/rules/route');
+
+    const update = await route.POST(post({ ...rule('Nope'), id: 'missing' }));
+    expect(update.status).toBe(404);
+    expect(await route.DELETE(remove('missing'))).toHaveProperty('status', 404);
+    await expect(fs.readFile(rulesFile, 'utf-8')).rejects.toThrow(/ENOENT/);
+  });
+});

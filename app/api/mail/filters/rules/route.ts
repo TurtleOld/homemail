@@ -4,7 +4,7 @@ import { getSession } from '@/lib/session';
 import type { AutoSortRule } from '@/lib/types';
 import { addJob } from '@/lib/filter-job-queue';
 import { syncRulesToSieve } from '@/lib/sync-rules-to-sieve';
-import { loadRules, saveRules } from '@/lib/filter-rules-store';
+import { loadRules, updateRules } from '@/lib/filter-rules-store';
 
 function triggerSieveSync(accountId: string): void {
   // Fire-and-forget: call syncRulesToSieve directly (no HTTP round-trip needed).
@@ -52,28 +52,30 @@ export async function POST(request: NextRequest) {
     const body = await request.json();
     const data = autoSortRuleSchema.parse(body);
 
-    const rules = await loadRules(session.accountId);
-    const now = new Date();
+    const rule = await updateRules<AutoSortRule>(session.accountId, (rules) => {
+      const now = new Date();
 
-    let rule: AutoSortRule;
-    if (data.id) {
-      const existing = rules.find((r) => r.id === data.id);
-      if (!existing) {
-        return NextResponse.json({ error: 'Rule not found' }, { status: 404 });
+      if (data.id) {
+        const index = rules.findIndex((r) => r.id === data.id);
+        if (index === -1) {
+          return null;
+        }
+
+        const existing = rules[index];
+        const updated: AutoSortRule = {
+          ...existing,
+          name: data.name,
+          enabled: data.enabled,
+          conditions: data.conditions,
+          actions: data.actions,
+          applyToExisting: data.applyToExisting ?? existing.applyToExisting,
+          updatedAt: now,
+        };
+        rules[index] = updated;
+        return { rules, result: updated };
       }
-      rule = {
-        ...existing,
-        name: data.name,
-        enabled: data.enabled,
-        conditions: data.conditions,
-        actions: data.actions,
-        applyToExisting: data.applyToExisting ?? existing.applyToExisting,
-        updatedAt: now,
-      };
-      const index = rules.findIndex((r) => r.id === data.id);
-      rules[index] = rule;
-    } else {
-      rule = {
+
+      const created: AutoSortRule = {
         id: `rule_${Date.now()}_${Math.random().toString(36).substring(2, 11)}`,
         name: data.name,
         enabled: data.enabled,
@@ -84,10 +86,13 @@ export async function POST(request: NextRequest) {
         createdAt: now,
         updatedAt: now,
       };
-      rules.push(rule);
-    }
+      rules.push(created);
+      return { rules, result: created };
+    });
 
-    await saveRules(session.accountId, rules);
+    if (!rule) {
+      return NextResponse.json({ error: 'Rule not found' }, { status: 404 });
+    }
 
     // If applyToExisting is true, queue a background job to apply this rule to existing emails
     if (rule.applyToExisting && rule.enabled) {
@@ -131,14 +136,18 @@ export async function DELETE(request: NextRequest) {
       return NextResponse.json({ error: 'Rule ID required' }, { status: 400 });
     }
 
-    const rules = await loadRules(session.accountId);
-    const filtered = rules.filter((r) => r.id !== ruleId);
+    const removed = await updateRules<boolean>(session.accountId, (rules) => {
+      const remaining = rules.filter((r) => r.id !== ruleId);
+      if (remaining.length === rules.length) {
+        return null;
+      }
 
-    if (rules.length === filtered.length) {
+      return { rules: remaining, result: true };
+    });
+
+    if (!removed) {
       return NextResponse.json({ error: 'Rule not found' }, { status: 404 });
     }
-
-    await saveRules(session.accountId, filtered);
 
     // Sync updated rules to Sieve script on the mail server (fire-and-forget)
     triggerSieveSync(session.accountId);

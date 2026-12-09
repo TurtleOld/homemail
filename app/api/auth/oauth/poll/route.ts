@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { resolveActualAccountId } from '@/lib/jmap-account-id';
 import { DeviceFlowClient } from '@/lib/oauth-device-flow';
-import { OAuthJMAPClient } from '@/lib/oauth-jmap-client';
+import { JMAPClient } from '@/providers/stalwart-jmap/jmap-client';
 import { validateOrigin } from '@/lib/csrf';
 import { logger } from '@/lib/logger';
 import { getClientIp } from '@/lib/client-ip';
@@ -113,29 +113,23 @@ export async function POST(request: NextRequest) {
       ? Date.now() + (pollResult.token.expires_in * 1000)
       : undefined;
 
-    const { OAuthTokenStore } = await import('@/lib/oauth-token-store');
+    const { OAuthTokenStore, withAccountTokenLock } = await import('@/lib/oauth-token-store');
     const tokenStore = new OAuthTokenStore();
-    
-    await tokenStore.saveToken(accountId, {
-      accessToken: pollResult.token.access_token,
-      tokenType: pollResult.token.token_type,
-      expiresAt,
-      refreshToken: pollResult.token.refresh_token,
-      scopes: pollResult.token.scope?.split(' ') || ['urn:ietf:params:jmap:core', 'urn:ietf:params:jmap:mail', 'offline_access'],
-    });
 
-    const oauthClient = new OAuthJMAPClient({
-      discoveryUrl,
-      clientId,
-      scopes: ['urn:ietf:params:jmap:core', 'urn:ietf:params:jmap:mail', 'offline_access'],
-      baseUrl: baseUrl,
-      accountId,
-    });
-
+    // Verified with the token the flow just issued, before it is stored: a
+    // sign-out running in between then cannot revoke the token this request is
+    // about to depend on.
+    let account: Awaited<ReturnType<JMAPClient['getSession']>>['accounts'][string];
     try {
-      const jmapClient = await oauthClient.getJMAPClient();
+      const jmapClient = new JMAPClient(
+        baseUrl,
+        accountId,
+        pollResult.token.access_token,
+        accountId,
+        'bearer'
+      );
       const session = await jmapClient.getSession();
-      const account = session.accounts[resolveActualAccountId(session, accountId)];
+      account = session.accounts[resolveActualAccountId(session, accountId)];
 
       if (!account) {
         return NextResponse.json(
@@ -143,15 +137,6 @@ export async function POST(request: NextRequest) {
           { status: 500 }
         );
       }
-
-      return NextResponse.json({
-        success: true,
-        account: {
-          id: account.id || accountId,
-          email: account.name || accountId,
-          displayName: account.name || accountId.split('@')[0],
-        },
-      });
     } catch (sessionError) {
       logger.error('Error getting session after OAuth:', sessionError);
       return NextResponse.json(
@@ -159,6 +144,28 @@ export async function POST(request: NextRequest) {
         { status: 500 }
       );
     }
+
+    // Stored last and under the account lock, so a sign-out either runs fully
+    // before this write or fully after it, and the session verification above
+    // never holds the lock while talking to the mail server.
+    await withAccountTokenLock(accountId, async () => {
+      await tokenStore.saveToken(accountId, {
+        accessToken: pollResult.token.access_token,
+        tokenType: pollResult.token.token_type,
+        expiresAt,
+        refreshToken: pollResult.token.refresh_token,
+        scopes: pollResult.token.scope?.split(' ') || ['urn:ietf:params:jmap:core', 'urn:ietf:params:jmap:mail', 'offline_access'],
+      });
+    });
+
+    return NextResponse.json({
+      success: true,
+      account: {
+        id: account.id || accountId,
+        email: account.name || accountId,
+        displayName: account.name || accountId.split('@')[0],
+      },
+    });
   } catch (error) {
     logger.error('Error polling for token:', error);
     const errorMessage = error instanceof Error ? error.message : 'Unknown error';

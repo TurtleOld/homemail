@@ -1,40 +1,76 @@
 import { NextResponse } from 'next/server';
 import { deleteSession, getSession } from '@/lib/session';
-import { countAccountSessions, deleteSession as deleteStoredSession } from '@/lib/storage';
-import { OAuthTokenStore } from '@/lib/oauth-token-store';
+import { loadSessions } from '@/lib/storage';
+import { OAuthTokenStore, withAccountTokenLock } from '@/lib/oauth-token-store';
 import { OAuthJMAPClient } from '@/lib/oauth-jmap-client';
+import { logger } from '@/lib/logger';
 
 export async function POST() {
   const session = await getSession();
 
-  if (session) {
-    // Drop this session before counting: the OAuth token is shared by every
-    // session of the account, so it must stay alive while another device is
-    // still signed in.
-    await deleteStoredSession(session.sessionId);
-
-    if ((await countAccountSessions(session.accountId)) === 0) {
-      const discoveryUrl = process.env.STALWART_DISCOVERY_URL || `${process.env.STALWART_BASE_URL}/.well-known/oauth-authorization-server`;
-      const clientId = process.env.OAUTH_CLIENT_ID || 'mailclient';
-
-      // Best-effort token revocation at the authorization server
-      try {
-        const oauthClient = new OAuthJMAPClient({
-          discoveryUrl,
-          clientId,
-          baseUrl: process.env.STALWART_BASE_URL || '',
-          accountId: session.accountId,
-        });
-        await oauthClient.revokeToken();
-      } catch {
-        // Non-fatal: proceed with local cleanup regardless
-      }
-
-      const tokenStore = new OAuthTokenStore();
-      await tokenStore.deleteToken(session.accountId);
-    }
+  if (!session) {
+    // The cookie may outlive its stored session; clearing it is the whole job.
+    await deleteSession();
+    return NextResponse.json({ success: true });
   }
 
-  await deleteSession();
+  try {
+    // Serialized with sign-in and token refresh for the same account: a refresh
+    // that started before this logout must not store the token again afterwards.
+    await withAccountTokenLock(session.accountId, async () => {
+      const sessions = await loadSessions();
+
+      if (sessions.has(session.sessionId)) {
+        // Expiry is re-checked here: loadSessions filters at load time, so the
+        // cache may still hold a session that expired since.
+        const now = Date.now();
+        const otherSessions = [...sessions.values()].filter(
+          (stored) =>
+            stored.sessionId !== session.sessionId &&
+            stored.accountId === session.accountId &&
+            stored.expiresAt > now
+        ).length;
+
+        // The account token is shared, so it may only go once no other device
+        // is signed in.
+        if (otherSessions === 0) {
+          const discoveryUrl = process.env.STALWART_DISCOVERY_URL || `${process.env.STALWART_BASE_URL}/.well-known/oauth-authorization-server`;
+          const clientId = process.env.OAUTH_CLIENT_ID || 'mailclient';
+
+          const tokenStore = new OAuthTokenStore();
+          // The token this logout acts on is read once and passed along, so a
+          // fresh sign-in during the revocation keeps its own token.
+          const revokedToken = await tokenStore.getToken(session.accountId);
+
+          // Best-effort token revocation at the authorization server
+          if (revokedToken) {
+            try {
+              const oauthClient = new OAuthJMAPClient({
+                discoveryUrl,
+                clientId,
+                baseUrl: process.env.STALWART_BASE_URL || '',
+                accountId: session.accountId,
+              });
+              await oauthClient.revokeToken(revokedToken);
+            } catch {
+              // Non-fatal: proceed with local cleanup regardless
+            }
+          }
+
+          await tokenStore.deleteTokenIfMatches(session.accountId, revokedToken);
+        }
+      }
+      // Without the stored record there is no session left to compare a token
+      // against: an earlier sign-out already handled it, so only the cookie goes.
+
+      // The session goes last: a failure above leaves it in place, so the user
+      // can retry the sign-out instead of being left half signed out.
+      await deleteSession();
+    });
+  } catch (error) {
+    logger.error('[logout] Failed to complete sign-out under the account lock:', error);
+    return NextResponse.json({ error: 'Sign-out is temporarily unavailable' }, { status: 503 });
+  }
+
   return NextResponse.json({ success: true });
 }

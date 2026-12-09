@@ -19,7 +19,17 @@ export class OAuthDiscovery {
     this.discoveryUrl = discoveryUrl.replace(/\/$/, '');
   }
 
-  async discover(): Promise<OAuthDiscoveryResponse> {
+  /**
+   * Fetch and cache the authorization server metadata.
+   *
+   * Args:
+   *   signal: Cancels the request; callers that spend a shared deadline on the
+   *     request they make next pass the same signal through.
+   *
+   * Returns:
+   *   The discovery document.
+   */
+  async discover(signal?: AbortSignal): Promise<OAuthDiscoveryResponse> {
     const now = Date.now();
     
     if (this.cachedDiscovery && this.cacheExpiry > now) {
@@ -35,6 +45,7 @@ export class OAuthDiscovery {
         headers: {
           'Accept': 'application/json',
         },
+        signal,
       });
 
       if (!response.ok) {

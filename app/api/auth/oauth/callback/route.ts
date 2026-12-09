@@ -2,10 +2,11 @@ import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import { OAuthDiscovery } from '@/lib/oauth-discovery';
 import { consumeOAuthState, isStateRecentlyConsumed } from '@/lib/oauth-state-store';
-import { OAuthTokenStore } from '@/lib/oauth-token-store';
+import { OAuthTokenStore, withAccountTokenLock } from '@/lib/oauth-token-store';
 import { JMAPClient } from '@/providers/stalwart-jmap/jmap-client';
 import { resolveActualAccountId } from '@/lib/jmap-account-id';
 import { createSession, getSession } from '@/lib/session';
+import { getAccountSettings } from '@/lib/settings-store';
 import { logger } from '@/lib/logger';
 import { getClientIp } from '@/lib/client-ip';
 import { SecurityLogger } from '@/lib/security-logger';
@@ -14,15 +15,14 @@ import { buildPublicUrl } from '@/lib/public-url';
 /**
  * Read the user's preferred locale from their saved settings.
  * Falls back to 'ru' (defaultLocale) if settings don't exist yet.
+ *
+ * Settings are read through the store that owns them, so this route cannot
+ * disagree with it about where the file lives.
  */
 async function getUserLocale(accountId: string): Promise<string> {
   try {
-    const { promises: fs } = await import('fs');
-    const path = await import('path');
-    const DATA_DIR = process.env.DATA_DIR || (process.env.NODE_ENV === 'production' ? '/app/data' : process.cwd());
-    const settingsData = await fs.readFile(path.join(DATA_DIR, '.settings.json'), 'utf-8');
-    const allSettings = JSON.parse(settingsData);
-    const language = allSettings[accountId]?.locale?.language;
+    const settings = await getAccountSettings(accountId);
+    const language = settings.locale?.language;
     if (language === 'ru' || language === 'en') {
       return language;
     }
@@ -268,28 +268,33 @@ export async function GET(request: NextRequest) {
       scopes: tokenData.scope || 'default',
     });
 
-    await tokenStore.saveToken(accountId, {
-      accessToken: tokenData.access_token,
-      tokenType: tokenData.token_type || 'Bearer',
-      expiresAt,
-      refreshToken: tokenData.refresh_token,
-      scopes: tokenData.scope?.split(' ') || ['urn:ietf:params:jmap:core', 'urn:ietf:params:jmap:mail'],
-    });
-
-    // Verify token was saved correctly
-    const savedToken = await tokenStore.getToken(accountId);
-    if (savedToken) {
-      logger.info('[OAuth Callback] Token saved and verified successfully', {
-        accountId,
-        hasAccessToken: !!savedToken.accessToken,
-        hasRefreshToken: !!savedToken.refreshToken,
+    // Sign-in is serialized with refresh and logout for the account: a logout
+    // that runs while the token is being stored must not delete it afterwards,
+    // and vice versa.
+    const sessionId = await withAccountTokenLock(accountId, async () => {
+      await tokenStore.saveToken(accountId, {
+        accessToken: tokenData.access_token,
+        tokenType: tokenData.token_type || 'Bearer',
+        expiresAt,
+        refreshToken: tokenData.refresh_token,
+        scopes: tokenData.scope?.split(' ') || ['urn:ietf:params:jmap:core', 'urn:ietf:params:jmap:mail'],
       });
-    } else {
-      logger.error('[OAuth Callback] Token verification failed - token not found after save', { accountId });
-    }
 
-    // 8. Create app session (httpOnly cookie)
-    const sessionId = await createSession(accountId, email, request);
+      // Verify token was saved correctly
+      const savedToken = await tokenStore.getToken(accountId);
+      if (savedToken) {
+        logger.info('[OAuth Callback] Token saved and verified successfully', {
+          accountId,
+          hasAccessToken: !!savedToken.accessToken,
+          hasRefreshToken: !!savedToken.refreshToken,
+        });
+      } else {
+        logger.error('[OAuth Callback] Token verification failed - token not found after save', { accountId });
+      }
+
+      // 8. Create app session (httpOnly cookie)
+      return createSession(accountId, email, request);
+    });
 
     logger.info('[OAuth Callback] Session created', { sessionId, accountId, email });
 

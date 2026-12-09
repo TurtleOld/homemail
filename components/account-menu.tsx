@@ -12,6 +12,7 @@ import {
 import { Settings, LogOut, ServerCog } from 'lucide-react';
 import { useRouter } from 'next/navigation';
 import { useTranslations, useLocale } from 'next-intl';
+import { toast } from 'sonner';
 import type { Account } from '@/lib/types';
 
 interface AccountMenuProps {
@@ -24,7 +25,23 @@ export function AccountMenu({ account }: AccountMenuProps) {
   const t = useTranslations('sidebar');
 
   const handleLogout = async () => {
-    await fetch('/api/auth/logout', { method: 'POST' });
+    let response: Response;
+
+    try {
+      response = await fetch('/api/auth/logout', { method: 'POST' });
+    } catch {
+      // A request that never reached the server leaves the session intact too.
+      toast.error(t('logoutError'));
+      return;
+    }
+
+    if (!response.ok) {
+      // The session survives a failed sign-out, so staying here lets the user
+      // retry instead of landing on the login page still signed in.
+      toast.error(t('logoutError'));
+      return;
+    }
+
     router.push(`/${locale}/login`);
     router.refresh();
   };

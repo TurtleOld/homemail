@@ -2,7 +2,7 @@ import { getMailProviderForAccount } from '@/lib/get-provider';
 import { processNewMessage } from '@/lib/process-new-message';
 import { sendPushNotification } from '@/lib/ntfy';
 import { OAuthTokenStore } from '@/lib/oauth-token-store';
-import { getPendingJobs, markJobProcessing, markJobCompleted, markJobFailed, cleanupOldJobs, type FilterJob } from '@/lib/filter-job-queue';
+import { claimNextPendingJob, markJobCompleted, markJobFailed, cleanupOldJobs, type FilterJob } from '@/lib/filter-job-queue';
 import { readStorage, writeStorage, loadCredentials } from '@/lib/storage';
 import { getAuthMode } from '@/lib/auth-config';
 import { loadRules } from '@/lib/filter-rules-store';
@@ -447,18 +447,15 @@ async function processFilterJob(job: FilterJob): Promise<void> {
 
 async function processJobQueue(): Promise<void> {
   try {
-    const pendingJobs = await getPendingJobs();
+    // Claiming the job and marking it as processing share one lock, so two
+    // daemons polling the queue cannot apply the same rule twice.
+    const job = await claimNextPendingJob();
 
-    if (pendingJobs.length === 0) {
+    if (!job) {
       return;
     }
 
-    logger.debug(`[auto-sort-daemon] Found ${pendingJobs.length} pending job(s)`);
-
-    // Process one job at a time to avoid overwhelming the system
-    const job = pendingJobs[0];
-
-    await markJobProcessing(job.id);
+    logger.debug(`[auto-sort-daemon] Processing job ${job.id}`);
     await processFilterJob(job);
   } catch (error) {
     logger.error('[auto-sort-daemon] Error processing job queue:', error);
@@ -729,7 +726,9 @@ async function startAutoSortDaemon(): Promise<void> {
 
   // Cleanup old completed/failed jobs once per day
   setInterval(() => {
-    void cleanupOldJobs();
+    cleanupOldJobs().catch((error) => {
+      logger.error('[auto-sort-daemon] Error cleaning up old jobs:', error);
+    });
   }, 24 * 60 * 60 * 1000);
 }
 

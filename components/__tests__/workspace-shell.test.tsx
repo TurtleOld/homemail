@@ -7,6 +7,9 @@ import { SearchBar } from '../search-bar';
 import { AccountMenu } from '../account-menu';
 
 const push = vi.fn();
+const toastError = vi.fn();
+
+vi.mock('sonner', () => ({ toast: { error: (...args: unknown[]) => toastError(...args) } }));
 
 vi.mock('next/navigation', () => ({
   useRouter: () => ({ push, refresh: vi.fn() }),
@@ -101,5 +104,63 @@ describe('Workspace shell', () => {
 
     await user.click(await screen.findByRole('menuitem', { name: 'Manage in Stalwart' }));
     expect(push).toHaveBeenCalledWith('/en/settings/stalwart');
+  });
+
+  it('keeps the user signed in on the page when sign-out fails', async () => {
+    const user = userEvent.setup();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => ({ ok: false, status: 503 }))
+    );
+
+    renderWithQueryClient(
+      <AccountMenu
+        account={{ id: 'account-1', email: 'alexander@example.com', displayName: 'Alexander' }}
+      />
+    );
+
+    await user.click(screen.getByRole('button', { name: 'Account menu' }));
+    await user.click(await screen.findByRole('menuitem', { name: 'Sign out' }));
+
+    expect(toastError).toHaveBeenCalledWith('logoutError');
+    expect(push).not.toHaveBeenCalled();
+  });
+
+  it('reports a network failure instead of signing the user out', async () => {
+    const user = userEvent.setup();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        throw new TypeError('failed to fetch');
+      })
+    );
+
+    renderWithQueryClient(
+      <AccountMenu
+        account={{ id: 'account-1', email: 'alexander@example.com', displayName: 'Alexander' }}
+      />
+    );
+
+    await user.click(screen.getByRole('button', { name: 'Account menu' }));
+    await user.click(await screen.findByRole('menuitem', { name: 'Sign out' }));
+
+    expect(toastError).toHaveBeenCalledWith('logoutError');
+    expect(push).not.toHaveBeenCalled();
+  });
+
+  it('routes to the login page after a successful sign-out', async () => {
+    const user = userEvent.setup();
+
+    renderWithQueryClient(
+      <AccountMenu
+        account={{ id: 'account-1', email: 'alexander@example.com', displayName: 'Alexander' }}
+      />
+    );
+
+    await user.click(screen.getByRole('button', { name: 'Account menu' }));
+    await user.click(await screen.findByRole('menuitem', { name: 'Sign out' }));
+
+    expect(toastError).not.toHaveBeenCalled();
+    expect(push).toHaveBeenCalledWith('/en/login');
   });
 });
