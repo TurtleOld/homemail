@@ -2,17 +2,39 @@ import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import { getSession } from '@/lib/session';
 import { readStorage, writeStorage, withStorageLock } from '@/lib/storage';
+import { contactSchema } from '@/lib/contact-schema';
+import { isHomemailCsvRow, unescapeCsvCell } from '@/lib/contacts-csv';
+import { readBodyWithLimit } from '@/lib/request-body';
 import type { Contact } from '@/lib/types';
 import { parse } from 'csv-parse/sync';
 
+const MAX_IMPORT_BYTES = 2 * 1024 * 1024;
+const MAX_IMPORTED_CONTACTS = 5000;
+
 const importSchema = z.object({
-  content: z.string().min(1),
+  content: z.string().min(1).max(MAX_IMPORT_BYTES),
   format: z.enum(['vcard', 'csv']),
 });
 
+/**
+ * Reverses the escaping applied by the vCard exporter.
+ *
+ * Args:
+ *   value: Raw vCard property value.
+ *
+ * Returns:
+ *   The unescaped value, with `\n` restored to a line break.
+ */
+function unescapeVCardValue(value: string): string {
+  return value.replace(/\\([\\,;nN])/g, (_match, escaped: string) =>
+    escaped === 'n' || escaped === 'N' ? '\n' : escaped
+  );
+}
+
 function parseVCard(content: string): Contact[] {
   const contacts: Contact[] = [];
-  const vcards = content.split(/END:VCARD/i);
+  // A note may mention END:VCARD; only a whole line ends a card.
+  const vcards = content.split(/(?:^|\r?\n)END:VCARD(?:\r?\n|$)/i);
   
   for (const vcard of vcards) {
     if (!vcard.trim()) continue;
@@ -25,13 +47,13 @@ function parseVCard(content: string): Contact[] {
     
     for (const line of lines) {
       if (line.startsWith('EMAIL:')) {
-        email = line.substring(6).trim();
+        email = unescapeVCardValue(line.substring(6).trim());
       } else if (line.startsWith('FN:')) {
-        name = line.substring(3).trim();
+        name = unescapeVCardValue(line.substring(3).trim());
       } else if (line.startsWith('TEL:')) {
-        phone = line.substring(4).trim();
+        phone = unescapeVCardValue(line.substring(4).trim());
       } else if (line.startsWith('NOTE:')) {
-        notes = line.substring(5).trim().replace(/\\n/g, '\n');
+        notes = unescapeVCardValue(line.substring(5).trim());
       }
     }
     
@@ -54,7 +76,7 @@ function parseVCard(content: string): Contact[] {
 
 function parseCSV(content: string): Contact[] {
   const contacts: Contact[] = [];
-  
+
   try {
     const records = parse(content, {
       columns: true,
@@ -65,13 +87,19 @@ function parseCSV(content: string): Contact[] {
     for (const record of records) {
       const email = record.Email || record.email || record.EMAIL;
       if (!email) continue;
-      
+
+      const name = record.Name || record.name || record.NAME || '';
+      const phone = record.Phone || record.phone || record.PHONE || '';
+      const notes = record.Notes || record.notes || record.NOTES || '';
+      // Only HomeMail's own export carries the guard that has to be undone.
+      const cell = isHomemailCsvRow(record) ? unescapeCsvCell : (value: string) => value;
+
       contacts.push({
         id: `contact_${Date.now()}_${Math.random().toString(36).substring(2, 11)}`,
-        email: email.trim(),
-        name: (record.Name || record.name || record.NAME || '').trim() || undefined,
-        phone: (record.Phone || record.phone || record.PHONE || '').trim() || undefined,
-        notes: (record.Notes || record.notes || record.NOTES || '').trim() || undefined,
+        email: cell(email.trim()),
+        name: cell(name.trim()) || undefined,
+        phone: cell(phone.trim()) || undefined,
+        notes: cell(notes.trim()) || undefined,
         groups: [],
         createdAt: new Date(),
         updatedAt: new Date(),
@@ -92,8 +120,16 @@ export async function POST(request: NextRequest) {
   }
 
   try {
-    const body = await request.json();
-    const data = importSchema.parse(body);
+    const rawBody = await readBodyWithLimit(request, MAX_IMPORT_BYTES);
+    if (rawBody === null) {
+      return NextResponse.json({ error: 'Import file is too large' }, { status: 400 });
+    }
+
+    const data = importSchema.parse(rawBody ? JSON.parse(rawBody) : {});
+
+    if (Buffer.byteLength(data.content, 'utf8') > MAX_IMPORT_BYTES) {
+      return NextResponse.json({ error: 'Import file is too large' }, { status: 400 });
+    }
 
     let contacts: Contact[];
     
@@ -109,6 +145,17 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: 'No contacts found in file' }, { status: 400 });
     }
 
+    if (contacts.length > MAX_IMPORTED_CONTACTS) {
+      return NextResponse.json({ error: 'Too many contacts in file' }, { status: 400 });
+    }
+
+    const validContacts = contacts.filter((contact) => contactSchema.safeParse(contact).success);
+
+    if (validContacts.length === 0) {
+      return NextResponse.json({ error: 'No valid contacts found in file' }, { status: 400 });
+    }
+
+    const rejectedCount = contacts.length - validContacts.length;
     const key = `contacts:${session.accountId}`;
 
     return await withStorageLock(key, async () => {
@@ -118,7 +165,7 @@ export async function POST(request: NextRequest) {
       let importedCount = 0;
       let skippedCount = 0;
 
-      for (const contact of contacts) {
+      for (const contact of validContacts) {
         if (existingEmails.has(contact.email.toLowerCase())) {
           skippedCount++;
           continue;
@@ -135,6 +182,7 @@ export async function POST(request: NextRequest) {
         success: true,
         imported: importedCount,
         skipped: skippedCount,
+        rejected: rejectedCount,
         total: contacts.length,
       });
     });

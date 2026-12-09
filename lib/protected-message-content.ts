@@ -1,10 +1,10 @@
 import crypto from 'node:crypto';
 import type { Attachment, MessageDetail } from '@/lib/types';
-import { sanitizeHtml } from '@/lib/sanitize';
+import { isExternalImageSource, PROTECTED_IMAGE_PATH, resolveImageSource, sanitizeHtml } from '@/lib/sanitize';
 
 const TOKEN_VERSION = 1;
 const TOKEN_LIFETIME_MS = 15 * 60 * 1000;
-const RESOURCE_PATH = '/api/mail/resources/image/';
+const RESOURCE_PATH = PROTECTED_IMAGE_PATH;
 
 export type ImageResourceTokenPayload =
   | {
@@ -92,19 +92,14 @@ export function verifyImageResourceToken(
 }
 
 function normalizeContentId(value: string): string {
-  return decodeURIComponent(value).trim().replace(/^<|>$/g, '').toLowerCase();
-}
-
-function replaceImageSources(html: string, mapSource: (source: string) => string | null): string {
-  return html.replace(/<img\b[^>]*>/gi, (tag) => {
-    const source = /\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(tag);
-    if (!source) return tag;
-    const original = source[1] ?? source[2] ?? source[3] ?? '';
-    const replacement = mapSource(original);
-    if (!replacement) return tag.replace(source[0], '');
-    const escaped = replacement.replace(/&/g, '&amp;').replace(/"/g, '&quot;');
-    return tag.replace(source[0], `src="${escaped}"`);
-  });
+  // A malformed escape in a `cid:` reference must not break message rendering.
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(value);
+  } catch {
+    decoded = value;
+  }
+  return decoded.trim().replace(/^<|>$/g, '').toLowerCase();
 }
 
 function cidAttachment(source: string, attachments: Attachment[]): Attachment | undefined {
@@ -115,6 +110,13 @@ function cidAttachment(source: string, attachments: Attachment[]): Attachment | 
   );
 }
 
+function externalImageUrl(source: string): string | null {
+  const parsed = resolveImageSource(source);
+  if (!parsed || !['http:', 'https:'].includes(parsed.protocol)) return null;
+  parsed.hash = '';
+  return parsed.href;
+}
+
 export function protectMessageForDelivery(
   message: MessageDetail,
   accountId: string,
@@ -122,31 +124,25 @@ export function protectMessageForDelivery(
 ): MessageDetail {
   if (!message.body.html) return message;
 
-  const withCidResources = replaceImageSources(message.body.html, (source) => {
+  const protectedHtml = sanitizeHtml(message.body.html, options.remoteImagesEnabled, (source) => {
     const attachment = cidAttachment(source, message.attachments);
-    if (!attachment) return source;
-    const token = signImageResourceToken({
-      kind: 'cid',
-      accountId,
-      messageId: message.id,
-      attachmentId: attachment.id,
-    }, options);
-    return `${RESOURCE_PATH}${token}`;
-  });
-
-  const sanitized = sanitizeHtml(withCidResources, options.remoteImagesEnabled);
-  const protectedHtml = replaceImageSources(sanitized, (source) => {
-    if (!/^https?:\/\//i.test(source)) return source;
-    if (!options.remoteImagesEnabled) return null;
-    let normalizedUrl: string;
-    try {
-      const parsed = new URL(source);
-      parsed.hash = '';
-      normalizedUrl = parsed.href;
-    } catch {
-      return null;
+    if (attachment) {
+      const token = signImageResourceToken({
+        kind: 'cid',
+        accountId,
+        messageId: message.id,
+        attachmentId: attachment.id,
+      }, options);
+      return `${RESOURCE_PATH}${token}`;
     }
-    if (normalizedUrl.length > 4096) return null;
+
+    if (!isExternalImageSource(source)) return source;
+    // The sanitizer swaps a blocked external image for its placeholder.
+    if (!options.remoteImagesEnabled) return source;
+
+    const normalizedUrl = externalImageUrl(source);
+    // An external image the proxy cannot take must not stay in the document.
+    if (!normalizedUrl || normalizedUrl.length > 4096) return null;
     const token = signImageResourceToken({
       kind: 'external',
       accountId,

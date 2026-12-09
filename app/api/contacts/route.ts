@@ -2,15 +2,8 @@ import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import { getSession } from '@/lib/session';
 import { readStorage, writeStorage, withStorageLock } from '@/lib/storage';
+import { contactSchema } from '@/lib/contact-schema';
 import type { Contact } from '@/lib/types';
-
-const contactSchema = z.object({
-  email: z.string().email(),
-  name: z.string().max(200).optional(),
-  phone: z.string().max(50).optional(),
-  notes: z.string().max(1000).optional(),
-  groups: z.array(z.string()).optional(),
-});
 
 export async function GET() {
   try {

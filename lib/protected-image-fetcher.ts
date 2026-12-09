@@ -168,7 +168,7 @@ export function pinnedLookup(pinnedAddress: string) {
   };
 }
 
-async function defaultRequestHop(url: URL, pinnedAddress: string, deadline: number): Promise<HopResponse> {
+export async function defaultRequestHop(url: URL, pinnedAddress: string, deadline: number): Promise<HopResponse> {
   return new Promise((resolve, reject) => {
     const remaining = deadline - Date.now();
     if (remaining <= 0) return reject(new ProtectedImageError('timeout'));
@@ -191,9 +191,10 @@ async function defaultRequestHop(url: URL, pinnedAddress: string, deadline: numb
         'content-length': readHeader(response.headers['content-length']),
       };
       if ([301, 302, 303, 307, 308].includes(status)) {
-        response.resume();
-        response.once('end', () => resolve({ status, headers, data: Buffer.alloc(0) }));
-        response.once('error', reject);
+        // The redirect body is attacker-controlled and has no declared bound:
+        // close the response instead of draining it.
+        response.destroy();
+        resolve({ status, headers, data: Buffer.alloc(0) });
         return;
       }
       const declaredLength = Number(headers['content-length']);
