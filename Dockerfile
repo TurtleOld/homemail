@@ -1,4 +1,4 @@
-FROM node:20-alpine AS base
+FROM node:22-alpine AS base
 WORKDIR /app
 RUN apk add --no-cache libc6-compat
 
@@ -18,7 +18,7 @@ RUN npm run build && \
     test -f /app/.next/standalone/server.js || \
     (echo "ERROR: server.js not found after build" && ls -la /app/.next/standalone/ && exit 1)
 
-FROM node:20-alpine AS runner
+FROM node:22-alpine AS runner
 WORKDIR /app
 
 ENV NODE_ENV=production
