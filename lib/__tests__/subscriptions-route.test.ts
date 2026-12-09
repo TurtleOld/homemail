@@ -1,0 +1,190 @@
+/**
+ * Regression tests for the subscription SSRF reported in #160: the server no
+ * longer calls unsubscribe URLs itself, and `detect` bounds its input.
+ */
+
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { NextRequest } from 'next/server';
+import type { MessageDetail } from '@/lib/types';
+
+const mocks = vi.hoisted(() => ({
+  getSession: vi.fn(),
+  readStorage: vi.fn(),
+  writeStorage: vi.fn(),
+  getMessage: vi.fn(),
+}));
+
+vi.mock('@/lib/session', () => ({ getSession: mocks.getSession }));
+vi.mock('@/lib/storage', () => ({
+  readStorage: mocks.readStorage,
+  writeStorage: mocks.writeStorage,
+  withStorageLock: async (_keys: string | string[], fn: () => Promise<unknown>) => fn(),
+}));
+vi.mock('@/lib/get-provider', () => ({
+  getMailProviderForAccount: () => ({ getMessage: mocks.getMessage }),
+}));
+
+import { POST as unsubscribe, GET as listSubscriptions } from '@/app/api/subscriptions/route';
+import { POST as detect } from '@/app/api/subscriptions/detect/route';
+
+const subscription = {
+  id: 'sub-1',
+  senderEmail: 'news@example.test',
+  senderName: 'News',
+  unsubscribeUrl: 'https://example.test/unsubscribe?id=1',
+  lastMessageDate: new Date('2026-10-01T10:00:00Z'),
+  messageCount: 3,
+  isActive: true,
+  createdAt: new Date('2026-09-01T10:00:00Z'),
+  updatedAt: new Date('2026-10-01T10:00:00Z'),
+};
+
+function post(path: string, body: Record<string, unknown>): NextRequest {
+  return new NextRequest(`https://app.example.test${path}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+}
+
+function message(unsubscribeHeader: string): MessageDetail {
+  return {
+    id: 'message-1',
+    from: { email: 'news@example.test', name: 'News' },
+    to: [{ email: 'member@example.test' }],
+    subject: 'Weekly',
+    date: new Date('2026-10-01T10:00:00Z'),
+    body: { text: 'hello' },
+    attachments: [],
+    flags: { unread: true, starred: false, important: false, hasAttachments: false },
+    headers: { 'list-unsubscribe': unsubscribeHeader },
+  } as unknown as MessageDetail;
+}
+
+describe('subscriptions route', () => {
+  beforeEach(() => {
+    vi.resetAllMocks();
+    mocks.getSession.mockResolvedValue({ accountId: 'owner@example.test' });
+    mocks.readStorage.mockResolvedValue([subscription]);
+    mocks.writeStorage.mockResolvedValue(undefined);
+  });
+
+  it('does not call the unsubscribe URL from the server', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+
+    const response = await unsubscribe(post('/api/subscriptions', { subscriptionIds: ['sub-1'] }));
+    const body = await response.json();
+
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(body).toMatchObject({
+      success: true,
+      unsubscribed: 1,
+      unsubscribeUrls: ['https://example.test/unsubscribe?id=1'],
+    });
+    fetchSpy.mockRestore();
+  });
+
+  it('hands the client only https unsubscribe links', async () => {
+    mocks.readStorage.mockResolvedValue([
+      subscription,
+      { ...subscription, id: 'sub-2', unsubscribeUrl: 'http://internal.example/unsubscribe' },
+    ]);
+
+    const response = await unsubscribe(post('/api/subscriptions', { subscriptionIds: ['sub-1', 'sub-2'] }));
+    const body = await response.json();
+
+    expect(body.unsubscribeUrls).toEqual(['https://example.test/unsubscribe?id=1']);
+    // Both selected records changed status, even though only one link is usable.
+    expect(body.unsubscribed).toBe(2);
+  });
+
+  it('counts only records whose status actually changed', async () => {
+    mocks.readStorage.mockResolvedValue([
+      subscription,
+      { ...subscription, id: 'sub-2', isActive: false },
+    ]);
+
+    const response = await unsubscribe(post('/api/subscriptions', { subscriptionIds: ['sub-1', 'sub-2'] }));
+
+    expect(await response.json()).toMatchObject({ unsubscribed: 1 });
+  });
+
+  it('returns a normalized absolute link when listing', async () => {
+    mocks.readStorage.mockResolvedValue([
+      { ...subscription, unsubscribeUrl: 'https://Example.TEST/Unsubscribe?id=1' },
+    ]);
+
+    const response = await listSubscriptions();
+    const body = await response.json();
+
+    expect(body[0].unsubscribeUrl).toBe('https://example.test/Unsubscribe?id=1');
+  });
+
+  it('hides a stored link that is not https when listing', async () => {
+    mocks.readStorage.mockResolvedValue([
+      subscription,
+      { ...subscription, id: 'sub-2', unsubscribeUrl: 'http://internal.example/unsubscribe' },
+    ]);
+
+    const response = await listSubscriptions();
+    const body = await response.json();
+
+    expect(body[0].unsubscribeUrl).toBe('https://example.test/unsubscribe?id=1');
+    expect(body[1].unsubscribeUrl).toBeUndefined();
+  });
+});
+
+describe('subscription detect route', () => {
+  beforeEach(() => {
+    vi.resetAllMocks();
+    mocks.getSession.mockResolvedValue({ accountId: 'owner@example.test' });
+    mocks.readStorage.mockResolvedValue([]);
+    mocks.writeStorage.mockResolvedValue(undefined);
+    mocks.getMessage.mockResolvedValue(message('<https://example.test/unsubscribe?id=1>'));
+  });
+
+  it('rejects an oversized messageIds batch', async () => {
+    const response = await detect(post('/api/subscriptions/detect', {
+      messageIds: Array.from({ length: 1000 }, (_, index) => `message-${index}`),
+    }));
+
+    expect(response.status).toBe(400);
+    expect(mocks.getMessage).not.toHaveBeenCalled();
+  });
+
+  it('drops unsubscribe headers that are not https', async () => {
+    mocks.getMessage.mockResolvedValue(message('<http://stalwart:8080/unsubscribe?id=1>'));
+
+    await detect(post('/api/subscriptions/detect', { messageIds: ['message-1'] }));
+
+    const stored = mocks.writeStorage.mock.calls[0][1] as Array<{ unsubscribeUrl?: string }>;
+    expect(stored[0].unsubscribeUrl).toBeUndefined();
+  });
+
+  it('replaces a stored link that is not https with a freshly detected one', async () => {
+    mocks.readStorage.mockResolvedValue([
+      {
+        ...subscription,
+        unsubscribeUrl: 'http://stalwart:8080/unsubscribe?id=1',
+        lastMessageDate: new Date('2026-10-01T10:00:00Z'),
+      },
+    ]);
+
+    await detect(post('/api/subscriptions/detect', { messageIds: ['message-1'] }));
+
+    const stored = mocks.writeStorage.mock.calls[0][1] as Array<{
+      unsubscribeUrl?: string;
+      lastMessageDate: Date;
+    }>;
+    expect(stored[0].unsubscribeUrl).toBe('https://example.test/unsubscribe?id=1');
+  });
+
+  it('stores a normalized absolute link', async () => {
+    mocks.getMessage.mockResolvedValue(message('<https://Example.TEST/Unsubscribe?id=1>'));
+
+    await detect(post('/api/subscriptions/detect', { messageIds: ['message-1'] }));
+
+    const stored = mocks.writeStorage.mock.calls[0][1] as Array<{ unsubscribeUrl?: string }>;
+    expect(stored[0].unsubscribeUrl).toBe('https://example.test/Unsubscribe?id=1');
+  });
+});

@@ -128,7 +128,7 @@ async function exportContacts(format: 'vcard' | 'csv'): Promise<void> {
   window.URL.revokeObjectURL(url);
 }
 
-async function importContacts(content: string, format: 'vcard' | 'csv'): Promise<{ imported: number; skipped: number; total: number }> {
+async function importContacts(content: string, format: 'vcard' | 'csv'): Promise<{ imported: number; skipped: number; rejected: number; total: number }> {
   const res = await fetch('/api/contacts/import', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -228,6 +228,9 @@ export function ContactsManager() {
         toast.success(t('importPartial', { imported: result.imported, skipped: result.skipped }));
       } else {
         toast.success(t('importSuccess', { count: result.imported }));
+      }
+      if (result.rejected > 0) {
+        toast.warning(t('importRejected', { count: result.rejected }));
       }
       setIsImportDialogOpen(false);
       setImportFile(null);

@@ -1,7 +1,25 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSession } from '@/lib/session';
 import { readStorage } from '@/lib/storage';
+import { csvCell, HOMEMAIL_CSV_COLUMN, HOMEMAIL_CSV_VERSION } from '@/lib/contacts-csv';
 import type { Contact } from '@/lib/types';
+
+/**
+ * Escapes a value for a vCard property line.
+ *
+ * Args:
+ *   value: Raw property value.
+ *
+ * Returns:
+ *   The value with backslashes, line breaks and separators escaped, so it
+ *   cannot terminate the line it belongs to.
+ */
+function vcardValue(value: string): string {
+  return value
+    .replace(/\\/g, '\\\\')
+    .replace(/\r\n|\r|\n/g, '\\n')
+    .replace(/([;,])/g, '\\$1');
+}
 
 function contactToVCard(contact: Contact): string {
   const lines: string[] = [];
@@ -11,18 +29,18 @@ function contactToVCard(contact: Contact): string {
     const nameParts = contact.name.split(' ');
     const givenName = nameParts[0] || '';
     const familyName = nameParts.slice(1).join(' ') || '';
-    lines.push(`FN:${contact.name}`);
-    lines.push(`N:${familyName};${givenName};;;`);
+    lines.push(`FN:${vcardValue(contact.name)}`);
+    lines.push(`N:${vcardValue(familyName)};${vcardValue(givenName)};;;`);
   } else {
-    lines.push(`FN:${contact.email}`);
-    lines.push(`N:;;;${contact.email};;`);
+    lines.push(`FN:${vcardValue(contact.email)}`);
+    lines.push(`N:;;;${vcardValue(contact.email)};;`);
   }
-  lines.push(`EMAIL:${contact.email}`);
+  lines.push(`EMAIL:${vcardValue(contact.email)}`);
   if (contact.phone) {
-    lines.push(`TEL:${contact.phone}`);
+    lines.push(`TEL:${vcardValue(contact.phone)}`);
   }
   if (contact.notes) {
-    lines.push(`NOTE:${contact.notes.replace(/\n/g, '\\n')}`);
+    lines.push(`NOTE:${vcardValue(contact.notes)}`);
   }
   lines.push('END:VCARD');
   return lines.join('\r\n');
@@ -53,17 +71,19 @@ export async function GET(request: NextRequest) {
       });
     } else if (format === 'csv') {
       const csvLines: string[] = [];
-      csvLines.push('Email,Name,Phone,Notes');
-      
+      csvLines.push(['Email', 'Name', 'Phone', 'Notes', HOMEMAIL_CSV_COLUMN].join(','));
+
       for (const contact of contacts) {
-        const email = contact.email.replace(/"/g, '""');
-        const name = (contact.name || '').replace(/"/g, '""');
-        const phone = (contact.phone || '').replace(/"/g, '""');
-        const notes = (contact.notes || '').replace(/"/g, '""').replace(/\n/g, ' ');
-        csvLines.push(`"${email}","${name}","${phone}","${notes}"`);
+        csvLines.push([
+          contact.email,
+          contact.name || '',
+          contact.phone || '',
+          contact.notes || '',
+          HOMEMAIL_CSV_VERSION,
+        ].map(csvCell).join(','));
       }
 
-      const csvContent = csvLines.join('\n');
+      const csvContent = csvLines.join('\r\n');
       const filename = `contacts_${Date.now()}.csv`;
 
       return new NextResponse(csvContent, {

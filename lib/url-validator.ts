@@ -1,60 +1,69 @@
+import net from 'node:net';
 import { SecurityLogger } from './security-logger';
-import { logger } from './logger';
+import { isPublicImageAddress } from './protected-image-fetcher';
 
-const PRIVATE_IP_RANGES = [
-  { start: '10.0.0.0', end: '10.255.255.255' },
-  { start: '172.16.0.0', end: '172.31.255.255' },
-  { start: '192.168.0.0', end: '192.168.255.255' },
-  { start: '127.0.0.0', end: '127.255.255.255' },
-  { start: '169.254.0.0', end: '169.254.255.255' },
-  { start: '224.0.0.0', end: '239.255.255.255' },
-];
+/**
+ * Parses `ALLOWED_DOCKER_NETWORKS` into a checkable set.
+ *
+ * Entries are addresses or CIDR blocks. Names, empty entries and prefixes the
+ * address family cannot carry are dropped instead of being trusted: the value
+ * decides which non-public addresses the server may contact.
+ *
+ * Args:
+ *   value: Comma-separated list from the environment.
+ *
+ * Returns:
+ *   A block list holding every valid entry.
+ */
+function parseAllowedNetworks(value: string | undefined): net.BlockList {
+  const blockList = new net.BlockList();
 
-const ALLOWED_DOCKER_NETWORKS = process.env.ALLOWED_DOCKER_NETWORKS
-  ? process.env.ALLOWED_DOCKER_NETWORKS.split(',').map((n) => n.trim())
-  : [];
+  for (const rawEntry of (value ?? '').split(',')) {
+    const entry = rawEntry.trim();
+    if (!entry) continue;
 
-function ipToNumber(ip: string): number {
-  const parts = ip.split('.').map(Number);
-  return parts[0] * 256 ** 3 + parts[1] * 256 ** 2 + parts[2] * 256 + parts[3];
-}
+    const [address, prefixText, ...rest] = entry.split('/');
+    if (rest.length > 0) continue;
 
-function isPrivateIp(ip: string): boolean {
-  const ipNum = ipToNumber(ip);
+    const family = net.isIP(address);
+    if (family === 0) continue;
 
-  for (const range of PRIVATE_IP_RANGES) {
-    const startNum = ipToNumber(range.start);
-    const endNum = ipToNumber(range.end);
-    if (ipNum >= startNum && ipNum <= endNum) {
-      return true;
+    const maxPrefix = family === 4 ? 32 : 128;
+    // `/` with no digits would otherwise parse as a zero-length prefix.
+    if (prefixText !== undefined && !/^\d+$/.test(prefixText)) continue;
+    const prefix = prefixText === undefined ? maxPrefix : Number(prefixText);
+    if (prefix < 0 || prefix > maxPrefix) continue;
+
+    try {
+      blockList.addSubnet(address, prefix, family === 4 ? 'ipv4' : 'ipv6');
+    } catch {
+      // An entry the runtime rejects cannot allow anything.
     }
   }
 
-  return false;
+  return blockList;
 }
 
-function isAllowedDockerNetwork(ip: string): boolean {
-  if (ALLOWED_DOCKER_NETWORKS.length === 0) {
-    return false;
-  }
+const ALLOWED_NETWORKS = parseAllowedNetworks(process.env.ALLOWED_DOCKER_NETWORKS);
 
-  for (const network of ALLOWED_DOCKER_NETWORKS) {
-    if (network.includes('/')) {
-      const [networkIp, prefix] = network.split('/');
-      const prefixLength = parseInt(prefix, 10);
-      const networkNum = ipToNumber(networkIp);
-      const mask = (0xffffffff << (32 - prefixLength)) >>> 0;
-      const ipNum = ipToNumber(ip);
+function isAllowedDockerNetwork(address: string): boolean {
+  const family = net.isIP(address);
+  if (family === 0) return false;
+  return ALLOWED_NETWORKS.check(address, family === 4 ? 'ipv4' : 'ipv6');
+}
 
-      if ((networkNum & mask) === (ipNum & mask)) {
-        return true;
-      }
-    } else if (ip.startsWith(network)) {
-      return true;
-    }
-  }
-
-  return false;
+/**
+ * Tells whether an absolute address must be refused as an SSRF target.
+ *
+ * Args:
+ *   address: Literal IPv4 or IPv6 address.
+ *
+ * Returns:
+ *   True when the address is not publicly routable and not an explicitly
+ *   allowed Docker network.
+ */
+function isBlockedAddress(address: string): boolean {
+  return !isPublicImageAddress(address) && !isAllowedDockerNetwork(address);
 }
 
 export interface UrlValidationResult {
@@ -63,11 +72,33 @@ export interface UrlValidationResult {
   resolvedIp?: string;
 }
 
+/**
+ * Validates that a URL may be requested by the server without reaching
+ * internal services.
+ *
+ * Args:
+ *   url: URL to validate.
+ *   request: Optional request context used for security logging.
+ *   allowPrivateIps: Skip the private-address checks.
+ *
+ * Returns:
+ *   The validation result, reporting the first failing check.
+ */
 export async function validateUrl(
   url: string,
   request?: Request,
   allowPrivateIps: boolean = false
 ): Promise<UrlValidationResult> {
+  const reject = (
+    result: UrlValidationResult,
+    details: Record<string, unknown> = {}
+  ): UrlValidationResult => {
+    if (request) {
+      SecurityLogger.logSsrfAttempt(request, url, { reason: result.reason, ...details });
+    }
+    return result;
+  };
+
   try {
     const parsedUrl = new URL(url);
 
@@ -78,76 +109,49 @@ export async function validateUrl(
       };
     }
 
-    const hostname = parsedUrl.hostname;
+    // URL keeps an IPv6 literal in brackets, which the address checker cannot parse.
+    const hostname = parsedUrl.hostname.replace(/^\[|\]$/g, '');
 
-    if (hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1') {
-      if (!allowPrivateIps) {
-        if (request) {
-          SecurityLogger.logSsrfAttempt(request, url, { reason: 'localhost_blocked' });
-        }
-        return {
-          valid: false,
-          reason: 'localhost is not allowed',
-        };
+    if (!allowPrivateIps) {
+      if (hostname === 'localhost' || hostname.endsWith('.localhost')) {
+        return reject({ valid: false, reason: 'localhost is not allowed' }, { hostname });
       }
-    }
 
-    if (isPrivateIp(hostname)) {
-      if (!allowPrivateIps && !isAllowedDockerNetwork(hostname)) {
-        if (request) {
-          SecurityLogger.logSsrfAttempt(request, url, {
-            reason: 'private_ip_blocked',
-            hostname,
-          });
+      if (net.isIP(hostname) !== 0) {
+        if (isBlockedAddress(hostname)) {
+          return reject(
+            { valid: false, reason: 'Private IP addresses are not allowed' },
+            { hostname }
+          );
         }
-        return {
-          valid: false,
-          reason: 'Private IP addresses are not allowed',
-        };
-      }
-    }
-
-    try {
-      const dns = await import('node:dns/promises');
-      const resolved = await dns.lookup(hostname, { family: 4 });
-
-      if (Array.isArray(resolved)) {
-        for (const addr of resolved) {
-          if (isPrivateIp(addr.address)) {
-            if (!allowPrivateIps && !isAllowedDockerNetwork(addr.address)) {
-              if (request) {
-                SecurityLogger.logSsrfAttempt(request, url, {
-                  reason: 'dns_resolves_to_private_ip',
-                  resolvedIp: addr.address,
-                });
-              }
-              return {
-                valid: false,
-                reason: 'DNS resolves to private IP address',
-                resolvedIp: addr.address,
-              };
-            }
-          }
+      } else {
+        // Resolution is the only way to see where a hostname points, so a
+        // failure here must reject rather than fall through to a fetch.
+        let addresses: string[];
+        try {
+          const dns = await import('node:dns/promises');
+          addresses = (await dns.lookup(hostname, { all: true, verbatim: true })).map(
+            (entry) => entry.address
+          );
+        } catch (error) {
+          return reject(
+            { valid: false, reason: 'DNS lookup failed' },
+            { hostname, error: error instanceof Error ? error.message : String(error) }
+          );
         }
-      } else if (resolved.address) {
-        if (isPrivateIp(resolved.address)) {
-          if (!allowPrivateIps && !isAllowedDockerNetwork(resolved.address)) {
-            if (request) {
-              SecurityLogger.logSsrfAttempt(request, url, {
-                reason: 'dns_resolves_to_private_ip',
-                resolvedIp: resolved.address,
-              });
-            }
-            return {
-              valid: false,
-              reason: 'DNS resolves to private IP address',
-              resolvedIp: resolved.address,
-            };
-          }
+
+        if (addresses.length === 0) {
+          return reject({ valid: false, reason: 'DNS lookup failed' }, { hostname });
+        }
+
+        const resolvedIp = addresses.find((address) => isBlockedAddress(address));
+        if (resolvedIp) {
+          return reject(
+            { valid: false, reason: 'DNS resolves to private IP address', resolvedIp },
+            { hostname, resolvedIp }
+          );
         }
       }
-    } catch (dnsError) {
-      logger.warn(`[UrlValidator] DNS lookup failed for ${hostname}:`, dnsError);
     }
 
     const allowedDomains = process.env.ALLOWED_EXTERNAL_DOMAINS
@@ -163,16 +167,7 @@ export async function validateUrl(
       });
 
       if (!isAllowed) {
-        if (request) {
-          SecurityLogger.logSsrfAttempt(request, url, {
-            reason: 'domain_not_in_whitelist',
-            hostname,
-          });
-        }
-        return {
-          valid: false,
-          reason: 'Domain is not in whitelist',
-        };
+        return reject({ valid: false, reason: 'Domain is not in whitelist' }, { hostname });
       }
     }
 
@@ -180,16 +175,10 @@ export async function validateUrl(
       valid: true,
     };
   } catch (error) {
-    if (request) {
-      SecurityLogger.logSsrfAttempt(request, url, {
-        reason: 'invalid_url',
-        error: error instanceof Error ? error.message : String(error),
-      });
-    }
-    return {
-      valid: false,
-      reason: error instanceof Error ? error.message : 'Invalid URL',
-    };
+    return reject(
+      { valid: false, reason: error instanceof Error ? error.message : 'Invalid URL' },
+      { error: error instanceof Error ? error.message : String(error) }
+    );
   }
 }
 
@@ -201,4 +190,37 @@ export function isUrlSafe(url: string): boolean {
   } catch {
     return false;
   }
+}
+
+/**
+ * Normalizes a link to an absolute HTTPS URL.
+ *
+ * Args:
+ *   value: Candidate link from an email header.
+ *
+ * Returns:
+ *   The absolute `https:` URL, or null for anything a browser could resolve to
+ *   a non-HTTPS scheme.
+ */
+export function normalizeHttpsUrl(value: string): string | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    return null;
+  }
+  return parsed.protocol === 'https:' ? parsed.href : null;
+}
+
+/**
+ * Tells whether a link is an absolute HTTPS URL that a browser can open.
+ *
+ * Args:
+ *   value: Candidate link from an email header.
+ *
+ * Returns:
+ *   True for absolute `https:` URLs only.
+ */
+export function isHttpsUrl(value: string): boolean {
+  return normalizeHttpsUrl(value) !== null;
 }

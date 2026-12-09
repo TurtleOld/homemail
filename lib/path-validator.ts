@@ -43,6 +43,18 @@ export function validatePath(
     };
   }
 
+  if (path.isAbsolute(filePath)) {
+    if (request) {
+      SecurityLogger.logPathTraversalAttempt(request, filePath, {
+        reason: 'absolute_path',
+      });
+    }
+    return {
+      valid: false,
+      reason: 'Absolute paths are not allowed',
+    };
+  }
+
   for (const pattern of FORBIDDEN_PATTERNS) {
     if (filePath.includes(pattern)) {
       if (request) {
@@ -59,10 +71,14 @@ export function validatePath(
   }
 
   try {
-    const normalized = path.normalize(filePath);
-    const resolved = path.resolve(baseDir, normalized);
+    const base = path.resolve(baseDir);
+    const resolved = path.resolve(base, filePath);
 
-    if (!resolved.startsWith(path.resolve(baseDir))) {
+    // A plain prefix check would accept a sibling such as `/app/data-secret`,
+    // and a root base already ends with the separator.
+    const basePrefix = base.endsWith(path.sep) ? base : base + path.sep;
+
+    if (resolved !== base && !resolved.startsWith(basePrefix)) {
       if (request) {
         SecurityLogger.logPathTraversalAttempt(request, filePath, {
           reason: 'path_outside_base_dir',
