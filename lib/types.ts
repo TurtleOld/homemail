@@ -94,6 +94,7 @@ export type MessageDetail = {
   references?: string[];
   messageId?: string;
   authResults?: MessageAuthResults;
+  headers?: Record<string, string>;
 };
 
 export type MessageThreadDetail = {

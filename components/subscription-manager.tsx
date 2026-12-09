@@ -18,7 +18,7 @@ async function getSubscriptions(): Promise<EmailSubscription[]> {
   return res.json();
 }
 
-async function unsubscribe(subscriptionIds: string[]): Promise<{ success: boolean; unsubscribed: number }> {
+async function unsubscribe(subscriptionIds: string[]): Promise<{ success: boolean; unsubscribed: number; unsubscribeUrls: string[] }> {
   const res = await fetch('/api/subscriptions', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -47,6 +47,7 @@ export function SubscriptionManager() {
   const t = useTranslations('settings.subscriptions');
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [unsubscribeLinks, setUnsubscribeLinks] = useState<string[]>([]);
   const queryClient = useQueryClient();
 
   const { data: subscriptions = [], isLoading, error, refetch } = useQuery({
@@ -59,7 +60,10 @@ export function SubscriptionManager() {
     onSuccess: (data) => {
       queryClient.invalidateQueries({ queryKey: ['subscriptions'] });
       setSelectedIds(new Set());
-      toast.success(t('unsubscribeSuccess', { count: data.unsubscribed }));
+      // The server only marks the subscriptions; the links are offered for a
+      // deliberate click, because a browser blocks tabs opened in a loop.
+      setUnsubscribeLinks(data.unsubscribeUrls);
+      toast.success(t('unsubscribeMarked', { count: data.unsubscribed }));
     },
     onError: () => {
       toast.error(t('unsubscribeError'));
@@ -173,6 +177,26 @@ export function SubscriptionManager() {
         </div>
       )}
 
+      {unsubscribeLinks.length > 0 && (
+        <div className="rounded-lg border bg-card p-4">
+          <p className="text-sm font-medium">{t('openLinks')}</p>
+          <ul className="mt-2 space-y-1">
+            {unsubscribeLinks.map((url) => (
+              <li key={url}>
+                <a
+                  href={url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="text-sm text-primary underline break-all"
+                >
+                  {url}
+                </a>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
       {isLoading && <SettingsSectionLoading label={t('loading')} />}
 
       {!isLoading && error && (
@@ -225,7 +249,7 @@ export function SubscriptionManager() {
                       <Button
                         variant="outline"
                         size="sm"
-                        onClick={() => window.open(sub.unsubscribeUrl, '_blank')}
+                        onClick={() => window.open(sub.unsubscribeUrl, '_blank', 'noopener,noreferrer')}
                       >
                         {t('unsubscribe')}
                       </Button>

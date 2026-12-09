@@ -1,14 +1,28 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { SecurityLogger } from '@/lib/security-logger';
+import { getClientIp } from '@/lib/client-ip';
+import { checkRateLimit } from '@/lib/rate-limit';
+import { readBodyWithLimit } from '@/lib/request-body';
+
+const MAX_BODY_BYTES = 8 * 1024;
 
 // Receives Content-Security-Policy violation reports (report-uri directive).
 // Browsers POST application/csp-report or application/reports+json payloads.
 export async function POST(request: NextRequest) {
-  try {
-    const contentType = request.headers.get('content-type') || '';
-    let report: Record<string, unknown> = {};
+  // Any page can make a browser emit these, so a flood is cheap to trigger:
+  // drop it silently instead of writing one log line per report.
+  if (!checkRateLimit(getClientIp(request), 'csp_report').allowed) {
+    return new NextResponse(null, { status: 204 });
+  }
 
-    const body = await request.json().catch(() => null);
+  try {
+    const raw = await readBodyWithLimit(request, MAX_BODY_BYTES);
+    if (raw === null) {
+      return new NextResponse(null, { status: 204 });
+    }
+
+    let report: Record<string, unknown> = {};
+    const body: unknown = raw ? JSON.parse(raw) : null;
     if (body != null) {
       if (Array.isArray(body)) {
         // application/reports+json (Reporting API v1) — array of report objects
@@ -19,9 +33,8 @@ export async function POST(request: NextRequest) {
         report = (body as any)['csp-report'] ?? body;
       }
     }
-    void contentType; // consumed implicitly via body shape detection above
 
-    SecurityLogger.logSuspiciousActivity(request, 'csp_violation', {
+    SecurityLogger.logCspViolation(request, {
       blockedUri: report['blocked-uri'] ?? report.blockedURL,
       violatedDirective: report['violated-directive'] ?? report.effectiveDirective,
       documentUri: report['document-uri'] ?? report.documentURL,

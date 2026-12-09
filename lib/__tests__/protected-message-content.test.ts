@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { sanitizeHtml } from '@/lib/sanitize';
 import {
   protectMessageForDelivery,
   signImageResourceToken,
@@ -57,5 +58,38 @@ describe('protected message content', () => {
     const html = protectedMessage.body.html || '';
     expect(html).toContain('/api/mail/resources/image/');
     expect(html).not.toContain('tracker.example');
+  });
+
+  it('renders a message with a malformed percent-encoded cid instead of throwing', () => {
+    expect(() => protectMessageForDelivery(message('<img src="cid:%E0%A4%A">'), 'account-1', {
+      remoteImagesEnabled: true,
+      now: 1_000,
+      environment,
+    })).not.toThrow();
+  });
+
+  it('drops an external image the proxy cannot take instead of leaving the source', () => {
+    const longUrl = `https://tracker.example/${'a'.repeat(4200)}.png`;
+    const protectedMessage = protectMessageForDelivery(message(`<img src="${longUrl}">`), 'account-1', {
+      remoteImagesEnabled: true,
+      now: 1_000,
+      environment,
+    });
+
+    expect(protectedMessage.body.html).not.toContain('tracker.example');
+    expect(protectedMessage.body.html).not.toMatch(/<img[^>]*\ssrc=/);
+  });
+
+  it('survives the second, client-side sanitization pass', () => {
+    const protectedMessage = protectMessageForDelivery(
+      message('<img src="https://tracker.example/pixel.gif">'),
+      'account-1',
+      { remoteImagesEnabled: true, now: 1_000, environment },
+    );
+
+    const delivered = sanitizeHtml(protectedMessage.body.html || '', false);
+
+    expect(delivered).toContain('/api/mail/resources/image/');
+    expect(delivered).not.toContain('tracker.example');
   });
 });

@@ -348,6 +348,29 @@ function parseDmarcResult(authResultsHeader: string): SourceAuthResult {
 }
 
 /**
+ * Collects the `List-Unsubscribe` headers returned by a JMAP `Email/get`.
+ *
+ * Args:
+ *   email: Email object as returned by the server.
+ *
+ * Returns:
+ *   The headers keyed by their lowercase name, or undefined when the message
+ *   carries neither.
+ */
+function listUnsubscribeHeaders(email: Record<string, unknown>): Record<string, string> | undefined {
+  const headers: Record<string, string> = {};
+  const unsubscribe = email['header:List-Unsubscribe:asText'];
+  const post = email['header:List-Unsubscribe-Post:asText'];
+  if (typeof unsubscribe === 'string' && unsubscribe.trim()) {
+    headers['list-unsubscribe'] = unsubscribe.trim();
+  }
+  if (typeof post === 'string' && post.trim()) {
+    headers['list-unsubscribe-post'] = post.trim();
+  }
+  return Object.keys(headers).length > 0 ? headers : undefined;
+}
+
+/**
  * Raised when the draft a save would replace no longer exists.
  *
  * Another window replaced or deleted it, so storing this save would leave a
@@ -962,6 +985,8 @@ export class StalwartJMAPProvider implements MailProvider {
           'header:Authentication-Results:asText',
           'header:Received-SPF:asText',
           'header:DKIM-Signature:asText',
+          'header:List-Unsubscribe:asText',
+          'header:List-Unsubscribe-Post:asText',
         ],
         fetchTextBodyValues: true,
         fetchHTMLBodyValues: true,
@@ -1151,6 +1176,7 @@ export class StalwartJMAPProvider implements MailProvider {
         inReplyTo: email.inReplyTo?.[0],
         references: email.references,
         authResults,
+        headers: listUnsubscribeHeaders(email as unknown as Record<string, unknown>),
       };
     } catch (error) {
       return null;

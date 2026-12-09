@@ -109,8 +109,11 @@ const SAFE_CSS_PROPERTIES = new Set([
   'opacity',
 ]);
 
-// Patterns that are dangerous in CSS values regardless of property name
-const DANGEROUS_CSS_VALUE = /url\s*\(|expression\s*\(|import\s|javascript:|\\|@import/i;
+// Anything that can reach the network from CSS: url(), the image-set()/image()
+// functions that load a resource implicitly, and absolute or protocol-relative
+// URLs given directly as a value.
+const DANGEROUS_CSS_VALUE =
+  /url\s*\(|image-set\s*\(|-webkit-image-set\s*\(|image\s*\(|expression\s*\(|import\s|javascript:|https?:|\/\/|\\|@import/i;
 
 function sanitizeCssValue(value: string): string {
   if (DANGEROUS_CSS_VALUE.test(value)) return '';
@@ -133,7 +136,95 @@ function sanitizeInlineStyle(styleStr: string): string {
   return parts.join('; ');
 }
 
-export function sanitizeHtml(html: string, allowRemoteImages: boolean = false): string {
+export type ImageSourceTransform = (source: string) => string | null;
+
+/** Path the authenticated image proxy serves from. */
+export const PROTECTED_IMAGE_PATH = '/api/mail/resources/image/';
+
+// One token segment pair, so a crafted path cannot walk out of the route.
+const PROTECTED_IMAGE_SOURCE = /^\/api\/mail\/resources\/image\/[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/;
+
+const IMAGE_REFERENCE_ORIGIN = 'https://homemail.invalid';
+
+const BLOCKED_IMAGE_PLACEHOLDER =
+  "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg'%3E%3Ctext%3E\u0418\u0437\u043e\u0431\u0440\u0430\u0436\u0435\u043d\u0438\u0435 \u0437\u0430\u0431\u043b\u043e\u043a\u0438\u0440\u043e\u0432\u0430\u043d\u043e%3C/text%3E%3C/svg%3E";
+
+/**
+ * Resolves an `<img src>` value against a fixed reference origin.
+ *
+ * Args:
+ *   source: Raw attribute value.
+ *
+ * Returns:
+ *   The resolved URL, or null when the value is not a URL at all.
+ */
+export function resolveImageSource(source: string): URL | null {
+  try {
+    return new URL(source, IMAGE_REFERENCE_ORIGIN);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Tells whether an image source points outside HomeMail.
+ *
+ * Protocol-relative values count as external, relative ones do not, and a
+ * value that cannot be parsed is treated as external.
+ *
+ * Args:
+ *   source: Raw attribute value.
+ *
+ * Returns:
+ *   True when the browser would load the image from another origin.
+ */
+export function isExternalImageSource(source: string): boolean {
+  const parsed = resolveImageSource(source);
+  if (!parsed) return true;
+  if (!['http:', 'https:'].includes(parsed.protocol)) return false;
+  return parsed.origin !== IMAGE_REFERENCE_ORIGIN;
+}
+
+/**
+ * Picks the value an `<img src>` may keep when the transform left it alone.
+ *
+ * A relative path from the message itself is not an image the sender is
+ * allowed to make the client request, so only inline data, cid references,
+ * external images (allowed or blocked) and the already-proxied path survive.
+ *
+ * Args:
+ *   source: Attribute value the transform passed through unchanged.
+ *   allowRemoteImages: Keep an external source instead of the placeholder.
+ *
+ * Returns:
+ *   The value to keep, or null when the attribute must be dropped.
+ */
+function allowedImageSource(source: string, allowRemoteImages: boolean): string | null {
+  if (/^data:image\//i.test(source) || /^cid:/i.test(source)) return source;
+  // The client sanitizes the delivered HTML a second time, without a
+  // transform, and must keep what the server already proxied.
+  if (PROTECTED_IMAGE_SOURCE.test(source)) return source;
+  if (!isExternalImageSource(source)) return null;
+  return allowRemoteImages ? source : BLOCKED_IMAGE_PLACEHOLDER;
+}
+
+/**
+ * Sanitizes message HTML for display.
+ *
+ * Args:
+ *   html: Message body HTML.
+ *   allowRemoteImages: Keep http(s) image sources instead of a placeholder.
+ *   transformImageSource: Optional rewrite of an `<img src>` value, e.g. to
+ *     route cid: attachments through the authenticated image endpoint.
+ *
+ * Returns:
+ *   The sanitized HTML.
+ */
+export function sanitizeHtml(
+  html: string,
+  allowRemoteImages: boolean = false,
+  transformImageSource?: ImageSourceTransform
+): string {
   const config: Parameters<typeof DOMPurify.sanitize>[1] = {
     ALLOWED_TAGS,
     ALLOWED_ATTR,
@@ -149,7 +240,9 @@ export function sanitizeHtml(html: string, allowRemoteImages: boolean = false): 
     FORCE_BODY: true,
   };
 
-  // Hook: sanitize inline style values to only allow safe CSS properties
+  // Hook: sanitize inline style values to only allow safe CSS properties, and
+  // force link targets through the DOM so a message cannot keep its own (or
+  // dodge the rewrite with a value that merely looks like an attribute).
   DOMPurify.addHook('afterSanitizeAttributes', (node) => {
     if (node.hasAttribute('style')) {
       const raw = node.getAttribute('style') || '';
@@ -160,22 +253,46 @@ export function sanitizeHtml(html: string, allowRemoteImages: boolean = false): 
         node.removeAttribute('style');
       }
     }
+    if (node.tagName === 'A') {
+      node.setAttribute('target', '_blank');
+      node.setAttribute('rel', 'noopener noreferrer');
+    }
   });
 
-  let sanitized = DOMPurify.sanitize(html, config);
+  // Image sources are decided on the DOM node, before DOMPurify serializes it:
+  // matching the attributes of the final string would miss rewritten values and
+  // protocol-relative sources.
+  DOMPurify.addHook('uponSanitizeAttribute', (node, data) => {
+    if (node.tagName !== 'IMG' || data.attrName !== 'src') return;
 
-  // Remove hooks to avoid leaking into other callers
-  DOMPurify.removeAllHooks();
+    const original = data.attrValue.trim();
+    const transformed = transformImageSource ? transformImageSource(original) : original;
 
-  if (!allowRemoteImages) {
-    sanitized = sanitized.replace(
-      /<img[^>]+src=["'](https?:\/\/[^"']+)["'][^>]*>/gi,
-      (match) =>
-        match.replace(
-          /src=["'][^"']+["']/,
-          "src=\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg'%3E%3Ctext%3E\u0418\u0437\u043e\u0431\u0440\u0430\u0436\u0435\u043d\u0438\u0435 \u0437\u0430\u0431\u043b\u043e\u043a\u0438\u0440\u043e\u0432\u0430\u043d\u043e%3C/text%3E%3C/svg%3E\""
-        )
-    );
+    if (transformed === null) {
+      data.keepAttr = false;
+      return;
+    }
+
+    if (transformed !== original) {
+      // The transform is the only source of a proxied image URL.
+      data.attrValue = transformed;
+      return;
+    }
+
+    const allowed = allowedImageSource(original, allowRemoteImages);
+    if (allowed === null) {
+      data.keepAttr = false;
+      return;
+    }
+    data.attrValue = allowed;
+  });
+
+  let sanitized = '';
+  try {
+    sanitized = DOMPurify.sanitize(html, config);
+  } finally {
+    // Hooks are global to DOMPurify; a leaked hook would run for other callers.
+    DOMPurify.removeAllHooks();
   }
 
   sanitized = sanitized.replace(
@@ -192,27 +309,11 @@ export function sanitizeHtml(html: string, allowRemoteImages: boolean = false): 
       ) {
         return match.replace(/href=["'][^"']+["']/, 'href="#"');
       }
-      if (!match.includes('target=')) {
-        return match.replace(/>$/, ' target="_blank" rel="noopener noreferrer">');
-      }
-      if (!match.includes('rel=')) {
-        return match.replace(/>$/, ' rel="noopener noreferrer">');
-      }
       return match;
     }
   );
 
-  sanitized = sanitized.replace(/<a(?![^>]*\shref=)([^>]*)>/gi, (match, attrs) => {
-    const hasTarget = /target\s*=/.test(attrs);
-    const hasRel = /rel\s*=/.test(attrs);
-    if (!hasTarget && !hasRel) {
-      return `<a href="#"${attrs} target="_blank" rel="noopener noreferrer">`;
-    }
-    if (hasTarget && !hasRel) {
-      return `<a href="#"${attrs} rel="noopener noreferrer">`;
-    }
-    return `<a href="#"${attrs}>`;
-  });
+  sanitized = sanitized.replace(/<a(?![^>]*\shref=)([^>]*)>/gi, '<a href="#"$1>');
 
   return sanitized;
 }

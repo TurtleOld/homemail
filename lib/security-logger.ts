@@ -20,7 +20,8 @@ export type SecurityEventType =
   | 'ip_blocked'
   | 'file_access_denied'
   | 'ssrf_attempt'
-  | 'path_traversal_attempt';
+  | 'path_traversal_attempt'
+  | 'csp_violation';
 
 export interface SecurityEvent {
   timestamp: string;
@@ -76,39 +77,39 @@ async function rotateLogs(): Promise<void> {
 
   try {
     const files = await fs.readdir(LOG_DIR);
-    const logFiles = files
-      .filter((f) => f.startsWith('security-') && f.endsWith('.jsonl'))
-      .map((f) => ({
-        name: f,
-        path: path.join(LOG_DIR, f),
-      }));
+    const entries = await Promise.all(
+      files
+        .filter((f) => f.startsWith('security-') && f.endsWith('.jsonl'))
+        .map(async (f) => {
+          const filePath = path.join(LOG_DIR, f);
+          try {
+            const stats = await fs.stat(filePath);
+            return { name: f, path: filePath, mtime: stats.mtime.getTime(), size: stats.size };
+          } catch {
+            return null;
+          }
+        })
+    );
+    const logFiles = entries.filter(
+      (entry): entry is { name: string; path: string; mtime: number; size: number } => entry !== null
+    );
 
-    logFiles.sort((a, b) => {
-      const statA = fs.stat(a.path);
-      const statB = fs.stat(b.path);
-      return statB
-        .then((s) => s.mtime.getTime())
-        .then((tB) =>
-          statA.then((s) => s.mtime.getTime()).then((tA) => tB - tA)
-        ) as unknown as number;
-    });
+    logFiles.sort((a, b) => b.mtime - a.mtime);
 
-    if (logFiles.length > MAX_LOG_FILES) {
-      const filesToDelete = logFiles.slice(MAX_LOG_FILES);
-      for (const file of filesToDelete) {
-        try {
-          await fs.unlink(file.path);
-          logger.info(`[SecurityLogger] Deleted old log file: ${file.name}`);
-        } catch (error) {
-          logger.error(`[SecurityLogger] Failed to delete log file ${file.name}:`, error);
-        }
+    const keptFiles = logFiles.slice(0, MAX_LOG_FILES);
+
+    for (const file of logFiles.slice(MAX_LOG_FILES)) {
+      try {
+        await fs.unlink(file.path);
+        logger.info(`[SecurityLogger] Deleted old log file: ${file.name}`);
+      } catch (error) {
+        logger.error(`[SecurityLogger] Failed to delete log file ${file.name}:`, error);
       }
     }
 
-    for (const file of logFiles) {
+    for (const file of keptFiles) {
       try {
-        const stats = await fs.stat(file.path);
-        if (stats.size > MAX_LOG_FILE_SIZE) {
+        if (file.size > MAX_LOG_FILE_SIZE) {
           const archiveName = file.name.replace('.jsonl', `-${Date.now()}.jsonl`);
           await fs.rename(file.path, path.join(LOG_DIR, archiveName));
           logger.info(`[SecurityLogger] Rotated large log file: ${file.name} -> ${archiveName}`);
@@ -156,6 +157,14 @@ async function writeLogEntry(event: SecurityEvent): Promise<void> {
 
     logger.error('[SecurityLogger] Failed to write log entry:', error);
   }
+}
+
+/**
+ * Test-only helper that runs one rotation cycle regardless of the interval.
+ */
+export async function __rotateSecurityLogsForTests(): Promise<void> {
+  lastRotationTime = 0;
+  await rotateLogs();
 }
 
 function getUserAgent(request: Request): string {
@@ -230,6 +239,17 @@ export class SecurityLogger {
 
   static logCsrfViolation(request: Request, details: Record<string, unknown> = {}): void {
     this.logEvent('csrf_violation', 'high', request, details);
+  }
+
+  /**
+   * Records a Content-Security-Policy violation report.
+   *
+   * Args:
+   *   request: Request that carried the report.
+   *   details: Normalized fields of the report.
+   */
+  static logCspViolation(request: Request, details: Record<string, unknown> = {}): void {
+    this.logEvent('csp_violation', 'low', request, details);
   }
 
   static logSuspiciousActivity(
