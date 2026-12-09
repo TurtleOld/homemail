@@ -16,9 +16,7 @@ export const SETTINGS_SECTION_IDS = [
   'hotkeys',
   'contacts',
   'import',
-  'pgp',
   'sieve',
-  'monitoring',
   'statistics',
   'stalwart',
 ] as const;

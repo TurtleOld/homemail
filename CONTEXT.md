@@ -69,7 +69,7 @@ A personal HomeMail setting that follows a family member across every assigned m
 _Avoid_: Mailbox setting, system setting, browser setting
 
 **Mailbox setting**:
-A setting whose behavior or data belongs to one mailbox or sender identity, such as signatures, aliases, forwarding, auto-reply, filters, Sieve, folders, labels, subscriptions, and PGP material.
+A setting whose behavior or data belongs to one mailbox or sender identity, such as signatures, aliases, forwarding, auto-reply, filters, Sieve, folders, labels, and subscriptions.
 _Avoid_: Member preference, system setting
 
 **Instance setting**:

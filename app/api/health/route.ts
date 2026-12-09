@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getHealthStatus, checkAlerts, type HealthStatus } from '@/lib/monitoring';
+import { getHealthStatus, checkAlerts, type HealthStatus } from '@/lib/health';
 
 // Ensure long-running background tasks (like auto-sort) are started in Node runtime.
 // Health endpoint is regularly polled by Docker/K8s/systemd, so this is a reliable bootstrap.

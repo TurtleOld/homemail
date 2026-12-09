@@ -1,7 +1,15 @@
-import { DeviceFlowClient, type TokenResponse } from './oauth-device-flow';
+import { OAuthDiscovery } from './oauth-discovery';
 import { OAuthTokenStore, withAccountTokenLock, type StoredToken } from './oauth-token-store';
 import { JMAPClient } from '../providers/stalwart-jmap/jmap-client';
 import { logger } from './logger';
+
+interface TokenResponse {
+  access_token: string;
+  token_type: string;
+  expires_in?: number;
+  refresh_token?: string;
+  scope?: string;
+}
 
 // Refresh tokens rotate on redemption (RFC 6749 §6); since a new
 // OAuthJMAPClient is created per call, this dedupes concurrent refreshes
@@ -38,45 +46,20 @@ function isSameToken(left: StoredToken, right: StoredToken): boolean {
 export interface OAuthJMAPConfig {
   discoveryUrl: string;
   clientId: string;
-  scopes?: string[];
   baseUrl: string;
   accountId: string;
 }
 
 export class OAuthJMAPClient {
-  private readonly deviceFlow: DeviceFlowClient;
+  private readonly discovery: OAuthDiscovery;
   private readonly tokenStore: OAuthTokenStore;
   private readonly config: OAuthJMAPConfig;
   private jmapClient: JMAPClient | null = null;
 
   constructor(config: OAuthJMAPConfig) {
     this.config = config;
-    this.deviceFlow = new DeviceFlowClient(
-      config.discoveryUrl,
-      config.clientId,
-      config.scopes
-    );
+    this.discovery = new OAuthDiscovery(config.discoveryUrl);
     this.tokenStore = new OAuthTokenStore();
-  }
-
-  async authorize(
-    onProgress?: (status: 'pending' | 'authorized' | 'error', message?: string) => void
-  ): Promise<void> {
-    const token = await this.deviceFlow.authorizeDevice(onProgress);
-    
-    const expiresAt = token.expires_in 
-      ? Date.now() + (token.expires_in * 1000)
-      : undefined;
-
-    await this.tokenStore.saveToken(this.config.accountId, {
-      accessToken: token.access_token,
-      tokenType: token.token_type,
-      expiresAt,
-      refreshToken: token.refresh_token,
-      scopes: token.scope?.split(' ') || this.config.scopes,
-    });
-
-    this.jmapClient = null;
   }
 
   async getJMAPClient(forceRefresh: boolean = false): Promise<JMAPClient> {
@@ -217,7 +200,7 @@ export class OAuthJMAPClient {
       // One deadline covers discovery and the token request, so a slow
       // discovery cannot stretch the request past the lock's own timeout.
       const signal = AbortSignal.timeout(OAUTH_REQUEST_TIMEOUT_MS);
-      const discovery = await this.deviceFlow.getDiscovery(signal);
+      const discovery = await this.discovery.discover(signal);
 
       const body = new URLSearchParams();
       body.append('grant_type', 'refresh_token');
@@ -279,7 +262,7 @@ export class OAuthJMAPClient {
       // One deadline covers discovery and every revocation request, so the
       // calls together stay inside the account lock's own timeout.
       const signal = AbortSignal.timeout(OAUTH_REQUEST_TIMEOUT_MS);
-      const discovery = await this.deviceFlow.getDiscovery(signal);
+      const discovery = await this.discovery.discover(signal);
       // Only revoke where the server says it can: posting the token to a guessed
       // path would send it to an endpoint that does not exist (Stalwart 0.15/0.16
       // advertises no revocation endpoint at all).
@@ -356,19 +339,5 @@ export class OAuthJMAPClient {
 
   async hasValidToken(): Promise<boolean> {
     return await this.tokenStore.hasValidToken(this.config.accountId);
-  }
-
-  async ensureAuthenticated(): Promise<JMAPClient> {
-    const hasToken = await this.hasValidToken();
-    
-    if (!hasToken) {
-      throw new Error('Not authenticated. Please call authorize() first.');
-    }
-
-    return await this.getJMAPClient();
-  }
-
-  getDeviceCodeInfo(): { verificationUri?: string; userCode?: string } {
-    return {};
   }
 }

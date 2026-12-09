@@ -37,8 +37,6 @@ describe('locale message catalogs', () => {
       'components/custom-hotkeys-settings.tsx',
       'components/email-import.tsx',
       'components/email-templates-manager.tsx',
-      'components/monitoring-dashboard.tsx',
-      'components/pgp-manager.tsx',
       'components/sieve-script-editor.tsx',
       'components/statistics-dashboard.tsx',
       'components/subscription-manager.tsx',

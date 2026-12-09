@@ -79,12 +79,6 @@ export default function StalwartSettingsPage() {
             {!data.adminUrl && <p className="text-sm text-muted-foreground">{t('urlMissing')}</p>}
 
             <div className="flex flex-wrap gap-3">
-              <Link
-                href={`/${locale}/settings/monitoring`}
-                className="inline-flex min-h-10 items-center justify-center rounded-lg border border-input bg-background px-4 py-2 text-sm font-medium hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-              >
-                {t('monitoringLink')}
-              </Link>
               {data.adminUrl && (
                 <a
                   href={data.adminUrl}

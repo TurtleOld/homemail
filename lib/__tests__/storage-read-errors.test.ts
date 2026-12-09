@@ -22,7 +22,7 @@ describe('storage read failures', () => {
     const { readStorage, readEncryptedStorage } = await import('@/lib/storage');
 
     await expect(readStorage('contacts:account-1', [])).resolves.toEqual([]);
-    await expect(readEncryptedStorage('pgpKeys:account-1', [])).resolves.toEqual([]);
+    await expect(readEncryptedStorage('contacts:account-1', [])).resolves.toEqual([]);
   });
 
   it('throws instead of returning the default for corrupt JSON', async () => {
@@ -44,13 +44,13 @@ describe('storage read failures', () => {
   });
 
   it('throws for an encrypted file that no longer decrypts', async () => {
-    const file = path.join(dataDir, 'pgpKeys_account-1.json');
+    const file = path.join(dataDir, 'contacts_account-1.json');
     await fs.writeFile(file, 'not-a-valid-encrypted-payload');
 
     const { readEncryptedStorage } = await import('@/lib/storage');
 
-    await expect(readEncryptedStorage('pgpKeys:account-1', [])).rejects.toThrow(
-      /pgpKeys:account-1/,
+    await expect(readEncryptedStorage('contacts:account-1', [])).rejects.toThrow(
+      /contacts:account-1/,
     );
     expect(await fs.readFile(file, 'utf-8')).toBe('not-a-valid-encrypted-payload');
   });

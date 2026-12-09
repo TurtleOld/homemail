@@ -23,7 +23,6 @@ import {
   Printer,
   Eye,
   Languages,
-  Lock,
   MoreHorizontal,
   ChevronLeft,
   Archive,
@@ -120,7 +119,6 @@ export function MessageViewer({
     mime: string;
   } | null>(null);
   const [showTranslator, setShowTranslator] = useState(false);
-  const [decryptedBody, setDecryptedBody] = useState<{ text?: string; html?: string } | null>(null);
   const queryClient = useQueryClient();
 
   const { data: labels = [] } = useQuery({
@@ -147,7 +145,7 @@ export function MessageViewer({
     },
   });
 
-  const body = decryptedBody ?? message?.body;
+  const body = message?.body;
 
   const syncIframeHeight = useCallback(() => {
     const iframe = iframeRef.current;
@@ -771,43 +769,6 @@ export function MessageViewer({
                     )}
                   </DropdownMenuContent>
                 </DropdownMenu>
-                {message &&
-                  message.body &&
-                  message.body.text &&
-                  message.body.text.includes('-----BEGIN PGP MESSAGE-----') && (
-                    <DropdownMenuItem
-                      onClick={async () => {
-                        try {
-                          const res = await fetch('/api/pgp/decrypt', {
-                            method: 'POST',
-                            headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({
-                              encryptedMessage:
-                                message.body?.text ||
-                                message.body?.html?.replace(/<[^>]*>/g, '') ||
-                                '',
-                            }),
-                          });
-                          if (res.ok) {
-                            const data = await res.json();
-                            toast.success(t('decrypted'));
-                            setDecryptedBody({
-                              text: data.decryptedMessage,
-                              html: data.decryptedMessage.replace(/\n/g, '<br>'),
-                            });
-                          } else {
-                            toast.error(t('decryptFailed'));
-                          }
-                        } catch {
-                          toast.error(t('decryptError'));
-                        }
-                      }}
-                      className="cursor-pointer rounded-lg px-3 py-2 text-foreground focus:bg-[hsl(var(--surface-selected))]"
-                    >
-                      <Lock className="mr-2 h-4 w-4" />
-                      {t('decrypt')}
-                    </DropdownMenuItem>
-                  )}
                 <DropdownMenuItem
                   onClick={() => {
                     if (!message) return;

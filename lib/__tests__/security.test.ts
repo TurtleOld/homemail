@@ -4,7 +4,6 @@ import { validatePath, sanitizeFilename } from '../path-validator';
 import { validateUrl } from '../url-validator';
 import { timingSafeEqual, constantTimeCompare } from '../security-utils';
 import { checkBruteForce, recordFailedAttempt, recordSuccess, __resetBruteForceStoreForTests } from '../brute-force-protection';
-import { checkReplayProtection, generateNonce, generateTimestamp } from '../replay-protection';
 import { analyzeEmailSecurity } from '../email-security';
 import type { MessageDetail } from '../types';
 
@@ -116,31 +115,6 @@ describe('Brute Force Protection', () => {
 
     const result = checkBruteForce(ip, email);
     expect(result.allowed).toBe(true);
-  });
-});
-
-describe('Replay Protection', () => {
-  it('should validate valid nonce and timestamp', () => {
-    const nonce = generateNonce();
-    const timestamp = generateTimestamp();
-    const result = checkReplayProtection(nonce, timestamp);
-    expect(result.valid).toBe(true);
-  });
-
-  it('should reject reused nonces', () => {
-    const nonce = generateNonce();
-    const timestamp = generateTimestamp();
-
-    checkReplayProtection(nonce, timestamp);
-    const result = checkReplayProtection(nonce, timestamp);
-    expect(result.valid).toBe(false);
-  });
-
-  it('should reject expired timestamps', () => {
-    const nonce = generateNonce();
-    const oldTimestamp = Date.now() - 400000;
-    const result = checkReplayProtection(nonce, oldTimestamp);
-    expect(result.valid).toBe(false);
   });
 });
 

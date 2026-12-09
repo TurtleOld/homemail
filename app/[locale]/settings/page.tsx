@@ -10,7 +10,7 @@ import { Skeleton } from '@/components/ui/skeleton';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger } from '@/components/ui/dialog';
 import { toast } from 'sonner';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { ArrowLeft, Mail, FolderPlus, Trash2, Sun, Moon, Filter, Plus, Edit2, Users, Layout, Globe, Clock, Forward, AtSign, Star, Activity, Shield, AlertTriangle, CheckCircle2, XCircle, Tag, Upload, FileText, Bell, BarChart3, Database, Archive, Accessibility, Keyboard, ChevronRight, Rss, Key, HelpCircle, Code2, RotateCcw } from 'lucide-react';
+import { ArrowLeft, Mail, FolderPlus, Trash2, Sun, Moon, Filter, Plus, Edit2, Users, Layout, Globe, Clock, Forward, AtSign, Star, Shield, AlertTriangle, CheckCircle2, XCircle, Tag, Upload, FileText, Bell, BarChart3, Database, Archive, Accessibility, Keyboard, ChevronRight, Rss, HelpCircle, Code2, RotateCcw } from 'lucide-react';
 import type { Folder, SavedFilter, AutoSortRule, SieveScript } from '@/lib/types';
 import { getLocalizedFolderName } from '@/lib/folder-name';
 import type { FilterJob } from '@/lib/filter-job-queue';
@@ -18,7 +18,6 @@ import { getCsrfHeader } from '@/lib/csrf-client';
 import { AutoSortRuleEditor } from '@/components/auto-sort-rule-editor';
 import { SieveScriptEditor } from '@/components/sieve-script-editor';
 import { ContactsManager } from '@/components/contacts-manager';
-import { MonitoringDashboard } from '@/components/monitoring-dashboard';
 import { LabelsManager } from '@/components/labels-manager';
 import { EmailImport } from '@/components/email-import';
 import { EmailTemplatesManager } from '@/components/email-templates-manager';
@@ -27,7 +26,6 @@ import { AutoArchiveSettings } from '@/components/auto-archive-settings';
 import { AccessibilitySettings } from '@/components/accessibility-settings';
 import { CustomHotkeysSettings } from '@/components/custom-hotkeys-settings';
 import { SubscriptionManager } from '@/components/subscription-manager';
-import { PGPManager } from '@/components/pgp-manager';
 import {
   SETTINGS_SECTION_IDS,
   getSettingsSectionFromPathname,
@@ -162,7 +160,7 @@ interface Tab {
 }
 
 interface TabGroup {
-  id: 'mail' | 'organization' | 'interface' | 'data' | 'security' | 'system';
+  id: 'mail' | 'organization' | 'interface' | 'data' | 'system';
   label: string;
   tabs: Tab[];
 }
@@ -200,13 +198,9 @@ function getTabGroups(
       { id: 'contacts', label: tabLabels.contacts, icon: <Users className="h-4 w-4" /> },
       { id: 'import', label: tabLabels.import, icon: <Upload className="h-4 w-4" /> },
     ] },
-    { id: 'security', label: groupLabels.security, tabs: [
-      { id: 'pgp', label: tabLabels.pgp, icon: <Key className="h-4 w-4" /> },
-    ] },
     { id: 'system', label: groupLabels.system, tabs: [
       { id: 'stalwart', label: tabLabels.stalwart, icon: <Database className="h-4 w-4" /> },
       { id: 'sieve', label: tabLabels.sieve, icon: <Code2 className="h-4 w-4" /> },
-      { id: 'monitoring', label: tabLabels.monitoring, icon: <Activity className="h-4 w-4" /> },
       { id: 'statistics', label: tabLabels.statistics, icon: <BarChart3 className="h-4 w-4" /> },
     ] },
   ];
@@ -2232,7 +2226,6 @@ export default function SettingsPage() {
     organization: shell('groups.organization'),
     interface: shell('groups.interface'),
     data: shell('groups.data'),
-    security: shell('groups.security'),
     system: shell('groups.system'),
   });
   const activeTabLabel = tabGroups.flatMap((group) => group.tabs).find((tab) => tab.id === activeTab)?.label;
@@ -2338,7 +2331,6 @@ export default function SettingsPage() {
             {activeTab === 'accessibility' && <AccessibilitySettings />}
             {activeTab === 'hotkeys' && <CustomHotkeysSettings />}
             {activeTab === 'subscriptions' && <SubscriptionManager />}
-            {activeTab === 'pgp' && <PGPManager />}
             {activeTab === 'advanced' && <AdvancedTab initialSettings={settings} />}
             {activeTab === 'folders' && <FoldersTab />}
             {activeTab === 'labels' && <LabelsManager />}
@@ -2349,7 +2341,6 @@ export default function SettingsPage() {
             {activeTab === 'import' && <ImportTab />}
             {activeTab === 'statistics' && <StatisticsDashboard />}
             {activeTab === 'archive' && <AutoArchiveSettings />}
-            {activeTab === 'monitoring' && <MonitoringDashboard />}
             {activeTab === 'language' && <LanguageTab initialSettings={settings} />}
             {activeTab === 'stalwart' && (
               <section className="space-y-5">

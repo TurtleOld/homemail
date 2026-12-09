@@ -7,9 +7,9 @@ const mocks = vi.hoisted(() => ({
   saveRefreshedToken: vi.fn(),
 }));
 
-vi.mock('@/lib/oauth-device-flow', () => ({
-  DeviceFlowClient: class {
-    getDiscovery = mocks.getDiscovery;
+vi.mock('@/lib/oauth-discovery', () => ({
+  OAuthDiscovery: class {
+    discover = mocks.getDiscovery;
   },
 }));
 
