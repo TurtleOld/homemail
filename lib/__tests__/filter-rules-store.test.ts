@@ -125,6 +125,35 @@ describe('filter rules store', () => {
     expect(migrated['legacy-account']).toHaveLength(1);
   });
 
+  it('keeps rules saved while the legacy rules are migrated', async () => {
+    await fs.mkdir(path.join(root, 'data'), { recursive: true });
+    await fs.writeFile(
+      path.join(root, 'data', 'filter-rules.json'),
+      JSON.stringify({ 'legacy-account': [rule] }),
+      'utf-8'
+    );
+    await fs.mkdir(dataDir, { recursive: true });
+    const slotFile = path.join(dataDir, 'filter-rules.json');
+
+    const realReadFile = fs.readFile.bind(fs);
+    let firstSlotRead = true;
+    vi.spyOn(fs, 'readFile').mockImplementation(async (...args) => {
+      if (String(args[0]) === slotFile && firstSlotRead) {
+        firstSlotRead = false;
+        // A save lands between the migration's first read and its write.
+        await fs.writeFile(slotFile, JSON.stringify({ 'account-9': [] }), 'utf-8');
+        return '{}';
+      }
+      return (realReadFile as (...params: typeof args) => Promise<string>)(...args);
+    });
+
+    const { loadRules } = await import('@/lib/filter-rules-store');
+
+    await expect(loadRules('legacy-account')).resolves.toEqual([rule]);
+    const stored = JSON.parse(await fs.readFile(slotFile, 'utf-8'));
+    expect(Object.keys(stored).sort()).toEqual(['account-9', 'legacy-account']);
+  });
+
   it('still reads legacy rules when DATA_DIR cannot be written', async () => {
     await fs.mkdir(path.join(root, 'data'), { recursive: true });
     await fs.writeFile(
@@ -154,6 +183,26 @@ describe('filter rules store', () => {
     await saveRules('legacy-account', []);
 
     await expect(loadRules('legacy-account')).resolves.toEqual([]);
+  });
+
+  it('keeps rules saved concurrently for different accounts', async () => {
+    const { saveRules } = await import('@/lib/filter-rules-store');
+
+    await Promise.all([saveRules('account-1', [rule]), saveRules('account-2', [rule])]);
+
+    const stored = JSON.parse(await fs.readFile(path.join(dataDir, 'filter-rules.json'), 'utf-8'));
+    expect(Object.keys(stored).sort()).toEqual(['account-1', 'account-2']);
+  });
+
+  it('does not overwrite the rules file it could not read', async () => {
+    const corrupt = '{"account-1":';
+    await fs.mkdir(dataDir, { recursive: true });
+    await fs.writeFile(path.join(dataDir, 'filter-rules.json'), corrupt, 'utf-8');
+
+    const { saveRules } = await import('@/lib/filter-rules-store');
+
+    await expect(saveRules('account-1', [rule])).rejects.toThrow(/filter-rules/);
+    expect(await fs.readFile(path.join(dataDir, 'filter-rules.json'), 'utf-8')).toBe(corrupt);
   });
 
   it('leaves no private copies of the rules file behind', async () => {

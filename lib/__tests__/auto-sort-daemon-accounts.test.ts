@@ -33,11 +33,10 @@ vi.mock('@/lib/get-provider', () => ({
 vi.mock('@/lib/process-new-message', () => ({ processNewMessage: mocks.processNewMessage }));
 vi.mock('@/lib/ntfy', () => ({ sendPushNotification: mocks.sendPushNotification }));
 vi.mock('@/lib/filter-job-queue', () => ({
-  getPendingJobs: vi.fn().mockResolvedValue([]),
-  markJobProcessing: vi.fn(),
+  claimNextPendingJob: vi.fn().mockResolvedValue(undefined),
   markJobCompleted: vi.fn(),
   markJobFailed: vi.fn(),
-  cleanupOldJobs: vi.fn(),
+  cleanupOldJobs: vi.fn().mockResolvedValue(undefined),
 }));
 vi.mock('@/lib/apply-auto-sort-rules', () => ({
   checkMessageMatchesRule: vi.fn(),

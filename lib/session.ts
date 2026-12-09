@@ -4,6 +4,7 @@ import {
   getSessionByCookie,
   saveSession as saveSessionToStorage,
   deleteSession as deleteSessionFromStorage,
+  updateSessionIfPresent,
   type StoredSession,
 } from './storage';
 import { SecurityLogger } from './security-logger';
@@ -142,8 +143,11 @@ export async function regenerateSession(
  * a session by itself, because logout removes only the stored record. The
  * request argument is kept for API compatibility and is not used.
  *
- * @param _request - Unused; retained so callers do not change.
- * @returns The stored session, or null when it is missing or expired.
+ * Args:
+ *   _request: Unused; retained so callers do not change.
+ *
+ * Returns:
+ *   The stored session, or null when it is missing or expired.
  */
 export async function getSession(_request?: Request): Promise<SessionData | null> {
   const cookieStore = await cookies();
@@ -172,8 +176,19 @@ export async function getSession(_request?: Request): Promise<SessionData | null
 
   const now = Date.now();
   if (session.expiresAt - now < SESSION_DURATION - SESSION_RENEW_INTERVAL) {
-    session.expiresAt = now + SESSION_DURATION;
-    await saveSessionToStorage({ ...storedSession, expiresAt: session.expiresAt });
+    // Renewal re-checks the stored record under the lock: a logout that landed
+    // since the read above must not be undone by this request.
+    const renewed = await updateSessionIfPresent(storedSession.sessionId, (current) => ({
+      ...current,
+      expiresAt: now + SESSION_DURATION,
+    }));
+
+    if (!renewed) {
+      await deleteSession();
+      return null;
+    }
+
+    session.expiresAt = renewed.expiresAt;
 
     const isProduction = process.env.NODE_ENV === 'production';
     const secureCookie = isProduction || process.env.USE_HTTPS === 'true';

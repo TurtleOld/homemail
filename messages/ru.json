@@ -282,6 +282,7 @@
     "mailSettings": "Настройки почты",
     "manageInStalwart": "Управление в Stalwart",
     "logout": "Выйти",
+    "logoutError": "Не удалось выйти, попробуйте ещё раз",
     "statusUp": "доступен",
     "statusDown": "недоступен",
     "statusUnknown": "н/д"

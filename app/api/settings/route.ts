@@ -3,7 +3,7 @@ import { getSession } from '@/lib/session';
 import { z } from 'zod';
 import { logger } from '@/lib/logger';
 import { getMailProviderForAccount } from '@/lib/get-provider';
-import { getAccountSettings, setAccountSettings } from '@/lib/settings-store';
+import { getAccountSettings, updateAccountSettings } from '@/lib/settings-store';
 
 const settingsSchema = z.object({
   signature: z.string().optional(),
@@ -99,6 +99,48 @@ const settingsSchema = z.object({
     .optional(),
 });
 
+type SettingsPatch = z.infer<typeof settingsSchema>;
+
+/**
+ * Apply a request body to the stored settings of one account.
+ *
+ * Every field is optional in a request, so absent fields keep their stored
+ * value and nested objects are merged one level deep instead of replaced.
+ *
+ * Args:
+ *   current: Settings currently stored for the account.
+ *   patch: Fields received in the request body.
+ *
+ * Returns:
+ *   The settings to persist.
+ */
+function mergeSettings(current: Record<string, any>, patch: SettingsPatch): Record<string, any> {
+  return {
+    signature: patch.signature !== undefined ? patch.signature : current.signature,
+    signatures: patch.signatures !== undefined ? patch.signatures : current.signatures,
+    theme: patch.theme !== undefined ? patch.theme : current.theme,
+    customTheme: patch.customTheme !== undefined ? patch.customTheme : current.customTheme,
+    autoReply: patch.autoReply
+      ? {
+          ...current.autoReply,
+          ...patch.autoReply,
+          schedule: patch.autoReply.schedule
+            ? { ...current.autoReply.schedule, ...patch.autoReply.schedule }
+            : current.autoReply.schedule,
+        }
+      : current.autoReply,
+    forwarding: patch.forwarding
+      ? { ...current.forwarding, ...patch.forwarding }
+      : current.forwarding,
+    aliases: patch.aliases !== undefined ? patch.aliases : current.aliases,
+    locale: patch.locale ? { ...current.locale, ...patch.locale } : current.locale,
+    ui: patch.ui ? { ...current.ui, ...patch.ui } : current.ui,
+    notifications: patch.notifications
+      ? { ...current.notifications, ...patch.notifications }
+      : current.notifications,
+  };
+}
+
 export async function GET(request: NextRequest) {
   try {
     const session = await getSession();
@@ -132,34 +174,9 @@ export async function POST(request: NextRequest) {
     const data = settingsSchema.parse(body);
     logger.info(`[Settings] Saving theme: ${data.theme}, customTheme:`, data.customTheme);
 
-    const currentSettings = await getAccountSettings(session.accountId);
-
-    const updatedSettings = {
-      signature: data.signature !== undefined ? data.signature : currentSettings.signature,
-      signatures: data.signatures !== undefined ? data.signatures : currentSettings.signatures,
-      theme: data.theme !== undefined ? data.theme : currentSettings.theme,
-      customTheme: data.customTheme !== undefined ? data.customTheme : currentSettings.customTheme,
-      autoReply: data.autoReply
-        ? {
-            ...currentSettings.autoReply,
-            ...data.autoReply,
-            schedule: data.autoReply.schedule
-              ? { ...currentSettings.autoReply.schedule, ...data.autoReply.schedule }
-              : currentSettings.autoReply.schedule,
-          }
-        : currentSettings.autoReply,
-      forwarding: data.forwarding
-        ? { ...currentSettings.forwarding, ...data.forwarding }
-        : currentSettings.forwarding,
-      aliases: data.aliases !== undefined ? data.aliases : currentSettings.aliases,
-      locale: data.locale ? { ...currentSettings.locale, ...data.locale } : currentSettings.locale,
-      ui: data.ui ? { ...currentSettings.ui, ...data.ui } : currentSettings.ui,
-      notifications: data.notifications
-        ? { ...currentSettings.notifications, ...data.notifications }
-        : currentSettings.notifications,
-    };
-
-    await setAccountSettings(session.accountId, updatedSettings);
+    const updatedSettings = await updateAccountSettings(session.accountId, (currentSettings) =>
+      mergeSettings(currentSettings, data)
+    );
     logger.info(`[Settings] Saved for accountId ${session.accountId}:`, {
       theme: updatedSettings.theme,
       customTheme: updatedSettings.customTheme,

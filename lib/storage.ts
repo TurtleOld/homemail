@@ -10,10 +10,15 @@ const CREDENTIALS_FILE = path.join(DATA_DIR, 'credentials.enc');
 /**
  * Write data to a file atomically: write to a temp file, then rename.
  * Prevents partial-write corruption for security-critical files.
+ *
+ * The temp name carries a random UUID rather than a timestamp: two writes in
+ * the same process during the same millisecond (two requests, or two calls in
+ * one tick) would otherwise share a temp path, and one of them would rename the
+ * other's half-written content into place.
  */
 export async function atomicWriteFile(filePath: string, content: string): Promise<void> {
   await fs.mkdir(path.dirname(filePath), { recursive: true });
-  const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}`;
+  const tmp = `${filePath}.tmp.${process.pid}.${crypto.randomUUID()}`;
   try {
     await fs.writeFile(tmp, content, 'utf-8');
     await fs.rename(tmp, filePath);
@@ -123,75 +128,246 @@ export interface StoredCredentials {
   password: string;
 }
 
+/** Lock key serializing every sessions.json read-modify-write cycle. */
+const SESSIONS_LOCK_KEY = 'sessions';
+
 let sessionsCache: Map<string, StoredSession> | null = null;
-let sessionsCacheMtime: number = 0; // mtime of sessions.json when cache was last loaded
+let sessionsCacheVersion = '';
+let sessionsLoad: { version: string; promise: Promise<Map<string, StoredSession>> } | null = null;
 let credentialsCache: Map<string, StoredCredentials> | null = null;
 
 /**
- * Return the mtime (ms) of a file, or 0 if the file does not exist yet.
+ * Identify the current version of a storage file.
+ *
+ * The version combines mtime, inode and size: mtime alone misses two writes
+ * that land in the same millisecond, and an atomic rename replaces the file
+ * without changing its size, so the inode is what tells a replaced file apart
+ * from the one a cache was built from.
+ *
+ * Args:
+ *   filePath: File to identify.
+ *
+ * Returns:
+ *   Opaque version string, or '' when the file does not exist.
+ *
+ * Raises:
+ *   StorageReadError: The file exists but cannot be inspected. Reporting it as
+ *     missing would let a caller treat existing data as absent and overwrite
+ *     what it could not read.
  */
-async function fileMtime(filePath: string): Promise<number> {
+export async function fileVersion(filePath: string): Promise<string> {
   try {
     const stat = await fs.stat(filePath);
-    return stat.mtimeMs;
-  } catch {
-    return 0;
-  }
-}
-
-export async function loadSessions(): Promise<Map<string, StoredSession>> {
-  // In production Next.js runs multiple worker processes, each with its own
-  // module-level cache. To keep them consistent without Redis, we stat the
-  // sessions file on every call and reload if another worker has written a
-  // newer version (indicated by a changed mtime). The stat syscall is cheap.
-  const currentMtime = await fileMtime(SESSIONS_FILE);
-  if (sessionsCache !== null && currentMtime === sessionsCacheMtime) {
-    return sessionsCache;
-  }
-
-  await ensureDataDir();
-  sessionsCache = new Map();
-  sessionsCacheMtime = currentMtime;
-
-  try {
-    const data = await fs.readFile(SESSIONS_FILE, 'utf-8');
-    const sessions = JSON.parse(data) as Record<string, StoredSession>;
-    const now = Date.now();
-    
-    for (const [sessionId, session] of Object.entries(sessions)) {
-      if (session.expiresAt > now) {
-        sessionsCache.set(sessionId, session);
-      }
-    }
-    
-    if (sessionsCache.size !== Object.keys(sessions).length) {
-      await saveSessions();
-    }
+    return `${stat.mtimeMs}:${stat.ino}:${stat.size}`;
   } catch (error) {
+    const code = filesystemErrorCode(error);
+    if (code === 'ENOENT') {
+      return '';
+    }
+    failStorageRead(path.basename(filePath), code, error);
   }
-
-  return sessionsCache;
 }
 
-export async function saveSessions(): Promise<void> {
-  if (sessionsCache === null) {
-    return;
+/**
+ * Read the version of a file that was just written.
+ *
+ * Args:
+ *   filePath: File that was written successfully.
+ *
+ * Returns:
+ *   File version, or '' when it cannot be inspected. A failed stat here must
+ *   not turn a durable write into an error for the caller: the data is on disk,
+ *   only the cache cannot say which version it holds.
+ */
+export async function writtenFileVersion(filePath: string): Promise<string> {
+  try {
+    return await fileVersion(filePath);
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Read sessions.json, keeping only unexpired sessions.
+ *
+ * Returns:
+ *   The live sessions, plus whether expired records were found so the caller
+ *   can schedule the cleanup write.
+ *
+ * Raises:
+ *   StorageReadError: The file exists but cannot be read or parsed.
+ */
+async function readSessionsFile(): Promise<{
+  sessions: Map<string, StoredSession>;
+  expired: boolean;
+}> {
+  const sessions = new Map<string, StoredSession>();
+
+  let data: string;
+  try {
+    data = await fs.readFile(SESSIONS_FILE, 'utf-8');
+  } catch (error) {
+    if (filesystemErrorCode(error) === 'ENOENT') {
+      return { sessions, expired: false };
+    }
+    // Swallowing this would hand every caller an empty map — a 401 for a valid
+    // session — and let the next save overwrite the sessions it never read.
+    failStorageRead(SESSIONS_LOCK_KEY, filesystemErrorCode(error), error);
   }
 
+  let parsed: Record<string, StoredSession>;
+  try {
+    parsed = JSON.parse(data) as Record<string, StoredSession>;
+  } catch (error) {
+    failStorageRead(SESSIONS_LOCK_KEY, 'INVALID_JSON', error);
+  }
+
+  const now = Date.now();
+  let expired = false;
+  for (const [sessionId, session] of Object.entries(parsed)) {
+    if (session.expiresAt > now) {
+      sessions.set(sessionId, session);
+    } else {
+      expired = true;
+    }
+  }
+
+  return { sessions, expired };
+}
+
+/**
+ * Write sessions to disk.
+ *
+ * Args:
+ *   sessions: Sessions to persist; expired records are dropped on the way out.
+ *
+ * Returns:
+ *   Version of the file after the write.
+ */
+async function writeSessionsFile(sessions: Map<string, StoredSession>): Promise<string> {
   await ensureDataDir();
   const now = Date.now();
   const validSessions: Record<string, StoredSession> = {};
 
-  for (const [sessionId, session] of sessionsCache.entries()) {
+  for (const [sessionId, session] of sessions.entries()) {
     if (session.expiresAt > now) {
       validSessions[sessionId] = session;
     }
   }
 
   await atomicWriteFile(SESSIONS_FILE, JSON.stringify(validSessions, null, 2));
-  // Update cached mtime so this worker doesn't immediately re-read the file
-  // it just wrote.
-  sessionsCacheMtime = await fileMtime(SESSIONS_FILE);
+  return writtenFileVersion(SESSIONS_FILE);
+}
+
+/**
+ * Run a read-modify-write cycle on sessions.json under the storage lock.
+ *
+ * The file is re-read inside the lock instead of taking the cache: another
+ * worker may have saved a session since this process last looked, and writing
+ * the cached map would drop it.
+ *
+ * Args:
+ *   mutate: Applies the change to the freshly read sessions; the return value
+ *     is passed through to the caller.
+ *
+ * Returns:
+ *   Whatever `mutate` returned.
+ */
+async function mutateSessions<T>(
+  mutate: (sessions: Map<string, StoredSession>) => T
+): Promise<T> {
+  return withStorageLock(SESSIONS_LOCK_KEY, async () => {
+    const { sessions } = await readSessionsFile();
+    const result = mutate(sessions);
+
+    // The change is written from the local map and published to the cache only
+    // after the write succeeds: a failed write must leave every reader with
+    // what is still on disk.
+    const version = await writeSessionsFile(sessions);
+    if (version === '') {
+      // Written, but the file cannot be inspected: drop the cache so the next
+      // read reloads instead of trusting a version it cannot verify.
+      sessionsCache = null;
+      sessionsCacheVersion = '';
+    } else {
+      sessionsCache = sessions;
+      sessionsCacheVersion = version;
+    }
+    return result;
+  });
+}
+
+/**
+ * Drop expired records in place and return the same map.
+ *
+ * Args:
+ *   sessions: Sessions read from disk, possibly holding expired records.
+ *
+ * Returns:
+ *   The same map, without the expired records.
+ */
+function pruneExpiredSessions(
+  sessions: Map<string, StoredSession>
+): Map<string, StoredSession> {
+  const now = Date.now();
+  for (const [sessionId, session] of sessions.entries()) {
+    if (session.expiresAt <= now) {
+      sessions.delete(sessionId);
+    }
+  }
+  return sessions;
+}
+
+/**
+ * Fill the cache from disk and return it.
+ *
+ * Args:
+ *   version: File version observed before the read.
+ *
+ * Returns:
+ *   The sessions read from disk.
+ */
+async function readSessions(version: string): Promise<Map<string, StoredSession>> {
+  const { sessions, expired } = await readSessionsFile();
+  if (expired) {
+    // Cleaning the file is a write, so it takes the same lock as every other
+    // write and re-reads there: rewriting this map directly could drop a
+    // session another worker saved between our read and our write.
+    return mutateSessions(pruneExpiredSessions);
+  }
+
+  // Adopt the cache only if the file did not change while it was read, so a
+  // slower reader cannot publish an older version over a newer one.
+  if ((await fileVersion(SESSIONS_FILE)) === version) {
+    sessionsCache = sessions;
+    sessionsCacheVersion = version;
+  }
+  return sessions;
+}
+
+export async function loadSessions(): Promise<Map<string, StoredSession>> {
+  // In production Next.js runs multiple worker processes, each with its own
+  // module-level cache. To keep them consistent without Redis, we stat the
+  // sessions file on every call and reload if another worker has written a new
+  // version. The stat syscall is cheap.
+  const version = await fileVersion(SESSIONS_FILE);
+  if (sessionsCache !== null && version === sessionsCacheVersion) {
+    return sessionsCache;
+  }
+
+  // Callers that observed the same version share one read; a caller that saw a
+  // newer file starts its own. Publishing the cache while it was still filling
+  // handed callers an empty map, which reads as "no such session".
+  if (sessionsLoad?.version !== version) {
+    const promise = readSessions(version).finally(() => {
+      if (sessionsLoad?.promise === promise) {
+        sessionsLoad = null;
+      }
+    });
+    sessionsLoad = { version, promise };
+  }
+
+  return sessionsLoad.promise;
 }
 
 export async function getSessionByCookie(cookieValue: string): Promise<StoredSession | null> {
@@ -207,15 +383,40 @@ export async function getSessionByCookie(cookieValue: string): Promise<StoredSes
 }
 
 export async function saveSession(session: StoredSession): Promise<void> {
-  const sessions = await loadSessions();
-  sessions.set(session.sessionId, session);
-  await saveSessions();
+  await mutateSessions((sessions) => sessions.set(session.sessionId, session));
 }
 
 export async function deleteSession(sessionId: string): Promise<void> {
-  const sessions = await loadSessions();
-  sessions.delete(sessionId);
-  await saveSessions();
+  await mutateSessions((sessions) => sessions.delete(sessionId));
+}
+
+/**
+ * Replace one stored session, unless another request has deleted it.
+ *
+ * The read, the presence check and the write share one lock, so a logout that
+ * lands while a request renews its session cannot be undone by the renewal.
+ *
+ * Args:
+ *   sessionId: Id of the session to update.
+ *   update: Receives the stored record and returns its replacement.
+ *
+ * Returns:
+ *   The stored record after the update, or null when the session is gone.
+ */
+export async function updateSessionIfPresent(
+  sessionId: string,
+  update: (session: StoredSession) => StoredSession
+): Promise<StoredSession | null> {
+  return mutateSessions((sessions) => {
+    const current = sessions.get(sessionId);
+    if (!current) {
+      return null;
+    }
+
+    const next = update(current);
+    sessions.set(sessionId, next);
+    return next;
+  });
 }
 
 /**
@@ -532,6 +733,23 @@ export async function writeStorage<T>(key: string, value: T): Promise<void> {
   await ensureDataDir();
   const filePath = storageKeyToPath(key);
   await atomicWriteFile(filePath, JSON.stringify(value, null, 2));
+}
+
+/**
+ * Resolve the file a storage key is stored in.
+ *
+ * Exposed for the stores that migrate data written to a hard-coded path before
+ * they honoured DATA_DIR: they need the canonical path to compare against the
+ * legacy one and to check whether the slot already exists.
+ *
+ * Args:
+ *   key: Storage key.
+ *
+ * Returns:
+ *   Absolute path of the slot inside DATA_DIR.
+ */
+export function storageFilePath(key: string): string {
+  return storageKeyToPath(key);
 }
 
 /**

@@ -1,11 +1,26 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { readFile } from 'node:fs/promises';
+import path from 'node:path';
 import { z } from 'zod';
 import { getSession } from '@/lib/session';
-import { readFile, writeFile } from 'fs/promises';
-import { join } from 'path';
+import {
+  fileVersion,
+  readStorage,
+  storageFilePath,
+  withStorageLock,
+  writeStorage,
+  StorageReadError,
+} from '@/lib/storage';
 import type { SavedFilter } from '@/lib/types';
 
-const filtersFilePath = join(process.cwd(), 'data', 'filters.json');
+/** Storage key; resolves to `filters.json` inside DATA_DIR. */
+const FILTERS_STORAGE_KEY = 'filters';
+
+/** Canonical file the storage slot lives in. */
+const FILTERS_FILE = storageFilePath(FILTERS_STORAGE_KEY);
+
+/** Location the route wrote to before it honoured DATA_DIR. */
+const LEGACY_FILTERS_FILE = path.join(process.cwd(), 'data', 'filters.json');
 
 const savedFilterSchema = z.object({
   id: z.string().optional(),
@@ -14,32 +29,141 @@ const savedFilterSchema = z.object({
   isPinned: z.boolean().optional(),
 });
 
-async function loadFilters(accountId: string): Promise<SavedFilter[]> {
+type FiltersByAccount = Record<string, SavedFilter[]>;
+
+let legacyMigration: Promise<void> | null = null;
+
+/**
+ * Read a filters file left at the pre-DATA_DIR location.
+ *
+ * Returns:
+ *   Filters grouped by account id, or null when the file does not exist.
+ *
+ * Raises:
+ *   StorageReadError: The file exists but cannot be read or is not a filters
+ *     map. Treating either as missing would start an empty slot next to data
+ *     the migration never looked at.
+ */
+async function readLegacyFilters(): Promise<FiltersByAccount | null> {
+  let data: string;
   try {
-    const data = await readFile(filtersFilePath, 'utf-8');
-    const allFilters = JSON.parse(data) as Record<string, SavedFilter[]>;
-    return allFilters[accountId] || [];
+    data = await readFile(LEGACY_FILTERS_FILE, 'utf-8');
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') return null;
+    throw new StorageReadError('legacy-filters', code);
+  }
+
+  const parsed: unknown = parseLegacyFilters(data);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new StorageReadError('legacy-filters', 'INVALID_FORMAT');
+  }
+  return parsed as FiltersByAccount;
+}
+
+/**
+ * Parse a legacy filters file without letting its contents reach the logs.
+ *
+ * Args:
+ *   data: Raw file contents.
+ *
+ * Returns:
+ *   Parsed JSON value.
+ *
+ * Raises:
+ *   StorageReadError: The file is not valid JSON.
+ */
+function parseLegacyFilters(data: string): unknown {
+  try {
+    return JSON.parse(data);
   } catch {
-    return [];
+    throw new StorageReadError('legacy-filters', 'INVALID_JSON');
   }
 }
 
-async function saveFilters(accountId: string, filters: SavedFilter[]): Promise<void> {
-  try {
-    const { mkdir } = await import('fs/promises');
-    await mkdir(join(process.cwd(), 'data'), { recursive: true });
-  } catch {
+/**
+ * Copy filters left at the pre-DATA_DIR location into the storage slot.
+ *
+ * Returns without taking the lock when both paths are the same file or the
+ * slot already exists; the check is repeated inside the lock, so two requests
+ * starting together cannot copy the file twice or replace filters saved
+ * meanwhile.
+ */
+async function migrateLegacyFiltersFile(): Promise<void> {
+  if (path.resolve(LEGACY_FILTERS_FILE) === FILTERS_FILE) {
+    return;
   }
 
-  let allFilters: Record<string, SavedFilter[]> = {};
-  try {
-    const data = await readFile(filtersFilePath, 'utf-8');
-    allFilters = JSON.parse(data);
-  } catch {
+  if ((await fileVersion(FILTERS_FILE)) !== '') {
+    return;
   }
 
-  allFilters[accountId] = filters;
-  await writeFile(filtersFilePath, JSON.stringify(allFilters, null, 2), 'utf-8');
+  const legacy = await readLegacyFilters();
+  if (legacy === null) {
+    return;
+  }
+
+  await withStorageLock(FILTERS_STORAGE_KEY, async () => {
+    if ((await fileVersion(FILTERS_FILE)) !== '') {
+      return;
+    }
+    await writeStorage(FILTERS_STORAGE_KEY, legacy);
+  });
+}
+
+/**
+ * Run the legacy copy at most once per process.
+ *
+ * A failed attempt is retried by the next request instead of being remembered.
+ */
+async function ensureLegacyFiltersMigrated(): Promise<void> {
+  legacyMigration ??= migrateLegacyFiltersFile().catch((error) => {
+    legacyMigration = null;
+    throw error;
+  });
+  await legacyMigration;
+}
+
+async function loadFilters(accountId: string): Promise<SavedFilter[]> {
+  await ensureLegacyFiltersMigrated();
+  const allFilters = await readStorage<FiltersByAccount>(FILTERS_STORAGE_KEY, {});
+  return allFilters[accountId] || [];
+}
+
+/**
+ * Apply a change to one account's saved filters in one locked read-modify-write
+ * cycle.
+ *
+ * The file holds every account's filters, so a stale copy written back would
+ * drop the filters another request or worker added in the meantime.
+ *
+ * Args:
+ *   accountId: Account whose filters change.
+ *   mutate: Receives the account's filters and returns a result, or returns
+ *     undefined to leave the file untouched.
+ *
+ * Returns:
+ *   The mutator's result, or undefined when the file was left untouched.
+ */
+async function mutateFilters<T>(
+  accountId: string,
+  mutate: (filters: SavedFilter[]) => T | undefined
+): Promise<T | undefined> {
+  await ensureLegacyFiltersMigrated();
+
+  return withStorageLock(FILTERS_STORAGE_KEY, async () => {
+    const allFilters = await readStorage<FiltersByAccount>(FILTERS_STORAGE_KEY, {});
+    const filters = allFilters[accountId] || [];
+
+    const result = mutate(filters);
+    if (result === undefined) {
+      return undefined;
+    }
+
+    allFilters[accountId] = filters;
+    await writeStorage(FILTERS_STORAGE_KEY, allFilters);
+    return result;
+  });
 }
 
 export async function GET(request: NextRequest) {
@@ -72,26 +196,28 @@ export async function POST(request: NextRequest) {
     const body = await request.json();
     const data = savedFilterSchema.parse(body);
 
-    const filters = await loadFilters(session.accountId);
-    const now = new Date();
+    const filter = await mutateFilters<SavedFilter>(session.accountId, (filters) => {
+      const now = new Date();
 
-    let filter: SavedFilter;
-    if (data.id) {
-      const existing = filters.find((f) => f.id === data.id);
-      if (!existing) {
-        return NextResponse.json({ error: 'Filter not found' }, { status: 404 });
+      if (data.id) {
+        const index = filters.findIndex((f) => f.id === data.id);
+        if (index === -1) {
+          return undefined;
+        }
+
+        const existing = filters[index];
+        const updated: SavedFilter = {
+          ...existing,
+          name: data.name,
+          query: data.query,
+          isPinned: data.isPinned ?? existing.isPinned,
+          updatedAt: now,
+        };
+        filters[index] = updated;
+        return updated;
       }
-      filter = {
-        ...existing,
-        name: data.name,
-        query: data.query,
-        isPinned: data.isPinned ?? existing.isPinned,
-        updatedAt: now,
-      };
-      const index = filters.findIndex((f) => f.id === data.id);
-      filters[index] = filter;
-    } else {
-      filter = {
+
+      const created: SavedFilter = {
         id: `filter_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`,
         name: data.name,
         query: data.query,
@@ -99,10 +225,14 @@ export async function POST(request: NextRequest) {
         createdAt: now,
         updatedAt: now,
       };
-      filters.push(filter);
+      filters.push(created);
+      return created;
+    });
+
+    if (!filter) {
+      return NextResponse.json({ error: 'Filter not found' }, { status: 404 });
     }
 
-    await saveFilters(session.accountId, filters);
     return NextResponse.json(filter);
   } catch (error) {
     if (error instanceof z.ZodError) {
@@ -131,14 +261,20 @@ export async function DELETE(request: NextRequest) {
       return NextResponse.json({ error: 'Filter ID required' }, { status: 400 });
     }
 
-    const filters = await loadFilters(session.accountId);
-    const filtered = filters.filter((f) => f.id !== filterId);
+    const removed = await mutateFilters<boolean>(session.accountId, (filters) => {
+      const remaining = filters.filter((f) => f.id !== filterId);
+      if (remaining.length === filters.length) {
+        return undefined;
+      }
 
-    if (filters.length === filtered.length) {
+      filters.splice(0, filters.length, ...remaining);
+      return true;
+    });
+
+    if (!removed) {
       return NextResponse.json({ error: 'Filter not found' }, { status: 404 });
     }
 
-    await saveFilters(session.accountId, filtered);
     return NextResponse.json({ success: true });
   } catch (error) {
     console.error('[filters] Error deleting filter:', error);

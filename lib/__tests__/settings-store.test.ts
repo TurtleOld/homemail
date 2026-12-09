@@ -79,9 +79,11 @@ describe('settings store persistence', () => {
     await firstStarted;
     const second = store.setAccountSettings(otherAccountId, { theme: 'light' });
 
-    // Give the second save every chance to write before the first is released.
-    // A serialized implementation keeps it queued, so only the timeout wins.
-    await Promise.race([second, new Promise((resolve) => setTimeout(resolve, 50))]);
+    // Let every queued task and I/O callback run; a serialized implementation
+    // keeps the second write waiting on the first, so the count stays at one.
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(writeCalls).toBe(1);
+
     releaseFirst();
     await Promise.all([first, second]);
 
@@ -104,5 +106,72 @@ describe('settings store persistence', () => {
 
     expect(await readSettingsFile()).toEqual({ [otherAccountId]: { theme: 'light' } });
     await expect(store.getAccountSettings(otherAccountId)).resolves.toMatchObject({ theme: 'light' });
+  });
+
+  it('merges concurrent updates of the same account', async () => {
+    const store = await loadStore();
+    await store.setAccountSettings(accountId, { theme: 'light', signature: 'old' });
+
+    await Promise.all([
+      store.updateAccountSettings(accountId, (current) => ({ ...current, theme: 'dark' })),
+      store.updateAccountSettings(accountId, (current) => ({ ...current, signature: 'new' })),
+    ]);
+
+    expect(await readSettingsFile()).toMatchObject({
+      [accountId]: { theme: 'dark', signature: 'new' },
+    });
+  });
+
+  it('throws instead of overwriting settings it could not read', async () => {
+    const corrupt = `{"${accountId}": {`;
+    await fs.writeFile(settingsFile, corrupt, 'utf-8');
+
+    const store = await loadStore();
+
+    await expect(store.getAccountSettings(accountId)).rejects.toThrow(/settings/);
+    await expect(store.setAccountSettings(accountId, { theme: 'dark' })).rejects.toThrow(/settings/);
+    expect(await fs.readFile(settingsFile, 'utf-8')).toBe(corrupt);
+  });
+
+  it('sees settings another process wrote without a restart', async () => {
+    const store = await loadStore();
+    await store.setAccountSettings(accountId, { theme: 'light' });
+
+    const { atomicWriteFile } = await import('@/lib/storage');
+    await atomicWriteFile(settingsFile, JSON.stringify({ [accountId]: { theme: 'dark' } }, null, 2));
+
+    await expect(store.getAccountSettings(accountId)).resolves.toMatchObject({ theme: 'dark' });
+  });
+
+  it('moves settings left at the pre-alignment location into DATA_DIR', async () => {
+    const legacyDir = await fs.mkdtemp(path.join(process.env.TMPDIR || '/tmp', 'homemail-settings-legacy-'));
+    const legacyFile = path.join(legacyDir, '.settings.json');
+    await fs.writeFile(legacyFile, JSON.stringify({ [accountId]: { theme: 'dark' } }), 'utf-8');
+    vi.spyOn(process, 'cwd').mockReturnValue(legacyDir);
+
+    const store = await loadStore();
+
+    await expect(store.getAccountSettings(accountId)).resolves.toMatchObject({ theme: 'dark' });
+    expect(await readSettingsFile()).toMatchObject({ [accountId]: { theme: 'dark' } });
+
+    await fs.rm(legacyDir, { recursive: true, force: true });
+  });
+
+  it('keeps the data-directory file when a legacy file also exists', async () => {
+    await fs.writeFile(settingsFile, JSON.stringify({ [accountId]: { theme: 'light' } }), 'utf-8');
+    const legacyDir = await fs.mkdtemp(path.join(process.env.TMPDIR || '/tmp', 'homemail-settings-legacy-'));
+    await fs.writeFile(
+      path.join(legacyDir, '.settings.json'),
+      JSON.stringify({ [accountId]: { theme: 'dark' } }),
+      'utf-8'
+    );
+    vi.spyOn(process, 'cwd').mockReturnValue(legacyDir);
+
+    const store = await loadStore();
+
+    await expect(store.getAccountSettings(accountId)).resolves.toMatchObject({ theme: 'light' });
+    expect(await readSettingsFile()).toMatchObject({ [accountId]: { theme: 'light' } });
+
+    await fs.rm(legacyDir, { recursive: true, force: true });
   });
 });

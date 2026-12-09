@@ -282,6 +282,7 @@
     "mailSettings": "Mail settings",
     "manageInStalwart": "Manage in Stalwart",
     "logout": "Sign out",
+    "logoutError": "Could not sign out, please try again",
     "statusUp": "available",
     "statusDown": "unavailable",
     "statusUnknown": "n/a"

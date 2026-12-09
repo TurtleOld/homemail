@@ -41,8 +41,8 @@ export class DeviceFlowClient {
       : ['urn:ietf:params:jmap:core', 'urn:ietf:params:jmap:mail'];
   }
 
-  async getDiscovery(): Promise<import('./oauth-discovery').OAuthDiscoveryResponse> {
-    return await this.discovery.discover();
+  async getDiscovery(signal?: AbortSignal): Promise<import('./oauth-discovery').OAuthDiscoveryResponse> {
+    return await this.discovery.discover(signal);
   }
 
   async requestDeviceCode(): Promise<DeviceCodeResponse> {

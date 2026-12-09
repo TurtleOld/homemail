@@ -1,5 +1,5 @@
 import { DeviceFlowClient, type TokenResponse } from './oauth-device-flow';
-import { OAuthTokenStore } from './oauth-token-store';
+import { OAuthTokenStore, withAccountTokenLock, type StoredToken } from './oauth-token-store';
 import { JMAPClient } from '../providers/stalwart-jmap/jmap-client';
 
 // Refresh tokens rotate on redemption (RFC 6749 §6); since a new
@@ -16,6 +16,22 @@ const refreshFailureCache = new Map<string, { error: Error; expiresAt: number }>
 // terminal; network errors and 5xx should retry on the next tick instead.
 function isPermanentGrantFailure(error: Error): boolean {
   return /invalid_grant|invalid_client|unauthorized_client/i.test(error.message);
+}
+
+// Requests to the authorization server run inside withAccountTokenLock, whose
+// own timeout is 5s: a hung endpoint must give up first so the lock is released
+// normally instead of being reported as a lock timeout.
+const OAUTH_REQUEST_TIMEOUT_MS = 4_000;
+
+/**
+ * Tell whether two stored records describe the same token.
+ *
+ * Args:
+ *   left: First stored record.
+ *   right: Second stored record.
+ */
+function isSameToken(left: StoredToken, right: StoredToken): boolean {
+  return left.accessToken === right.accessToken && left.refreshToken === right.refreshToken;
 }
 
 export interface OAuthJMAPConfig {
@@ -169,56 +185,100 @@ export class OAuthJMAPClient {
   }
 
   private async performTokenRefresh(): Promise<void> {
-    const token = await this.tokenStore.getToken(this.config.accountId);
+    const observed = await this.tokenStore.getToken(this.config.accountId);
 
-    if (!token?.refreshToken) {
+    if (!observed?.refreshToken) {
       throw new Error('No refresh token available');
     }
 
-    const discovery = await this.deviceFlow.getDiscovery();
+    // Refresh tokens rotate on redemption, so the request has to be exclusive
+    // across processes as well: redeeming the same token twice fails and can
+    // invalidate the session. The same lock serializes logout for the account.
+    await withAccountTokenLock(this.config.accountId, async () => {
+      const token = await this.tokenStore.getToken(this.config.accountId);
 
-    const body = new URLSearchParams();
-    body.append('grant_type', 'refresh_token');
-    body.append('refresh_token', token.refreshToken);
-    body.append('client_id', this.config.clientId);
+      if (!token) {
+        throw new Error('Sign-in ended while the OAuth token was being refreshed');
+      }
 
-    const response = await fetch(discovery.token_endpoint, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded',
-        'Accept': 'application/json',
-      },
-      body: body.toString(),
+      if (!isSameToken(token, observed)) {
+        // Another process refreshed the token while this one waited for the
+        // lock; its result is newer than anything this call could fetch.
+        this.jmapClient = null;
+        return;
+      }
+
+      const refreshToken = token.refreshToken;
+      if (!refreshToken) {
+        throw new Error('No refresh token available');
+      }
+
+      // One deadline covers discovery and the token request, so a slow
+      // discovery cannot stretch the request past the lock's own timeout.
+      const signal = AbortSignal.timeout(OAUTH_REQUEST_TIMEOUT_MS);
+      const discovery = await this.deviceFlow.getDiscovery(signal);
+
+      const body = new URLSearchParams();
+      body.append('grant_type', 'refresh_token');
+      body.append('refresh_token', refreshToken);
+      body.append('client_id', this.config.clientId);
+
+      const response = await fetch(discovery.token_endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          'Accept': 'application/json',
+        },
+        body: body.toString(),
+        signal,
+      });
+
+      if (!response.ok) {
+        const errorText = await response.text().catch(() => '');
+        throw new Error(`Token refresh failed: ${response.status} ${response.statusText} - ${errorText}`);
+      }
+
+      const newToken = await response.json() as TokenResponse;
+
+      const expiresAt = newToken.expires_in
+        ? Date.now() + (newToken.expires_in * 1000)
+        : undefined;
+
+      // The refresh rotated the token that `token` holds, so the write is only
+      // valid while that record is still the stored one: a logout or a refresh
+      // from another process must win over this response.
+      const savedToken = await this.tokenStore.saveRefreshedToken(this.config.accountId, token, {
+        accessToken: newToken.access_token,
+        tokenType: newToken.token_type,
+        expiresAt,
+        refreshToken: newToken.refresh_token ?? refreshToken,
+        scopes: newToken.scope?.split(' ') ?? token.scopes,
+      });
+
+      if (!savedToken) {
+        throw new Error('Sign-in ended while the OAuth token was being refreshed');
+      }
+
+      this.jmapClient = null;
     });
-
-    if (!response.ok) {
-      const errorText = await response.text().catch(() => '');
-      throw new Error(`Token refresh failed: ${response.status} ${response.statusText} - ${errorText}`);
-    }
-
-    const newToken = await response.json() as TokenResponse;
-
-    const expiresAt = newToken.expires_in 
-      ? Date.now() + (newToken.expires_in * 1000)
-      : undefined;
-
-    await this.tokenStore.saveToken(this.config.accountId, {
-      accessToken: newToken.access_token,
-      tokenType: newToken.token_type,
-      expiresAt,
-      refreshToken: newToken.refresh_token ?? token.refreshToken,
-      scopes: newToken.scope?.split(' ') ?? token.scopes,
-    });
-
-    this.jmapClient = null;
   }
 
-  async revokeToken(): Promise<void> {
-    const token = await this.tokenStore.getToken(this.config.accountId);
+  /**
+   * Revoke a token at the authorization server.
+   *
+   * Args:
+   *   tokenOverride: Record the caller already selected. Re-reading here could
+   *     revoke the token a fresh sign-in stored while the caller was working.
+   */
+  async revokeToken(tokenOverride?: StoredToken): Promise<void> {
+    const token = tokenOverride ?? (await this.tokenStore.getToken(this.config.accountId));
     if (!token) return;
 
     try {
-      const discovery = await this.deviceFlow.getDiscovery();
+      // One deadline covers discovery and the revocation request, so the two
+      // calls together stay inside the account lock's own timeout.
+      const signal = AbortSignal.timeout(OAUTH_REQUEST_TIMEOUT_MS);
+      const discovery = await this.deviceFlow.getDiscovery(signal);
       // RFC 7009 revocation endpoint — try standard path first, fall back to token_endpoint base
       const revocationUrl = (discovery as any).revocation_endpoint
         || discovery.token_endpoint.replace(/\/token$/, '/revoke');
@@ -235,6 +295,7 @@ export class OAuthJMAPClient {
           'Accept': 'application/json',
         },
         body: body.toString(),
+        signal,
       });
     } catch {
       // Best-effort: log but don't block logout
