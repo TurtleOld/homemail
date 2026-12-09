@@ -9,14 +9,21 @@ const execFileAsync = promisify(execFile);
 
 const DATA_DIR = process.env.DATA_DIR || (process.env.NODE_ENV === 'production' ? '/app/data' : path.join(process.cwd(), 'data'));
 const BACKUP_DIR = process.env.BACKUP_DIR || path.join(DATA_DIR, 'backups');
-const BACKUP_ENCRYPTION_KEY = process.env.BACKUP_ENCRYPTION_KEY || process.env.SESSION_SECRET || 'default-key-change-in-production';
 
 const ALGORITHM = 'aes-256-gcm';
 const IV_LENGTH = 16;
 const TAG_LENGTH = 16;
+const MIN_ENCRYPTION_KEY_LENGTH = 32;
 
 function getEncryptionKey(): Buffer {
-  return crypto.scryptSync(BACKUP_ENCRYPTION_KEY, 'backup-salt', 32);
+  const secret = process.env.BACKUP_ENCRYPTION_KEY || process.env.SESSION_SECRET;
+  if (!secret) {
+    throw new Error('BACKUP_ENCRYPTION_KEY or SESSION_SECRET is required to decrypt backups');
+  }
+  if (secret.length < MIN_ENCRYPTION_KEY_LENGTH) {
+    throw new Error(`Backup encryption key must be at least ${MIN_ENCRYPTION_KEY_LENGTH} characters long`);
+  }
+  return crypto.scryptSync(secret, 'backup-salt', 32);
 }
 
 async function decryptBackup(encryptedData: Buffer): Promise<Buffer> {

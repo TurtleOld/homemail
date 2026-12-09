@@ -5,15 +5,14 @@ services:
     restart: unless-stopped
     depends_on:
       - stalwart
-    command: npm start
     environment:
       - NODE_ENV=production
       - PORT=3000
       - STALWART_BASE_URL=http://stalwart:8080
       - STALWART_SMTP_HOST=stalwart
-      - STALWART_SMTP_PORT=587
-      - STALWART_SMTP_SECURE=false
-      - STALWART_AUTH_MODE=basic
+      - STALWART_SMTP_PORT=465
+      - STALWART_SMTP_SECURE=true
+      - STALWART_AUTH_MODE=oauth
     env_file:
       - .env.production
     volumes:
@@ -28,21 +27,21 @@ services:
       start_period: 40s
 
   stalwart:
-    image: stalwartlabs/stalwart@sha256:dcf575db2d53d9ef86d6ced8abe4ba491984659a0f8862cc6079ee7b41c3c568
+    image: stalwartlabs/stalwart:v0.16.27@sha256:c429b311c93db5606598abc1c68225a85a6953183848ae01bee9c6a98885836c
     container_name: homemail-stalwart
     restart: unless-stopped
     ports:
       - '1025:25'
-      - '1143:143'
-      - '9080:8080'
-      - '1587:587'
+      - '1465:465'
       - '1993:993'
+      - '127.0.0.1:8443:443'
+      - '127.0.0.1:9080:8080'
     dns:
       - 1.1.1.1
       - 8.8.8.8
     volumes:
-      - stalwart-data:/opt/stalwart-mail
-      - ./config/stalwart/config.toml:/opt/stalwart-mail/etc/config.toml:ro
+      - stalwart-etc:/etc/stalwart
+      - stalwart-data:/var/lib/stalwart
     networks:
       - homemail-network
 
@@ -51,8 +50,7 @@ services:
     container_name: homemail-nginx
     restart: unless-stopped
     ports:
-      - '1080:80'
-      - '1443:443'
+      - '127.0.0.1:1080:80'
     volumes:
       - ./config/nginx/default.conf:/etc/nginx/conf.d/default.conf:ro
     depends_on:
@@ -67,6 +65,8 @@ services:
       retries: 3
 
 volumes:
+  stalwart-etc:
+    driver: local
   stalwart-data:
     driver: local
 
