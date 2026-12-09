@@ -13,6 +13,7 @@ let logDir: string | undefined;
 afterEach(async () => {
   vi.resetModules();
   delete process.env.SECURITY_LOG_DIR;
+  delete process.env.TRUST_PROXY;
   if (logDir) await fs.rm(logDir, { recursive: true, force: true });
   logDir = undefined;
 });
@@ -21,6 +22,8 @@ describe('SecurityLogger.logCspViolation', () => {
   it('writes a csp_violation event record', async () => {
     logDir = await fs.mkdtemp(path.join(os.tmpdir(), 'csp-logs-'));
     process.env.SECURITY_LOG_DIR = logDir;
+    // Without a trusted proxy the logger records 'unknown' instead of the header.
+    process.env.TRUST_PROXY = 'true';
     vi.resetModules();
 
     const { SecurityLogger } = await import('@/lib/security-logger');
