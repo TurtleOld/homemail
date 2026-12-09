@@ -1,61 +1,77 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "extends": [
-    "config:recommended"
-  ],
+  "extends": ["config:recommended"],
+  "timezone": "Europe/Moscow",
+  "schedule": ["before 10am on monday"],
+  "minimumReleaseAge": "3 days",
+  "osvVulnerabilityAlerts": true,
+  "vulnerabilityAlerts": {
+    "enabled": true,
+    "automerge": false,
+    "labels": ["dependencies"],
+    "commitMessagePrefix": "fix(deps):",
+    "minimumReleaseAge": null
+  },
+  "lockFileMaintenance": {
+    "enabled": true,
+    "automerge": true,
+    "schedule": ["before 10am on monday"]
+  },
   "packageRules": [
     {
+      "description": "Automerge safe minor and patch updates of dependencies that are not on 0.x",
       "matchUpdateTypes": ["minor", "patch"],
       "matchCurrentVersion": "!/^0/",
-      "automerge": true,
-      "automergeType": "pr",
-      "platformAutomerge": true
+      "automerge": true
     },
     {
+      "description": "Type definitions are safe to automerge",
+      "matchPackageNames": ["/^@types\\//"],
+      "automerge": true
+    },
+    {
+      "description": "devDependencies are safe to automerge",
+      "matchDepTypes": ["devDependencies"],
+      "automerge": true
+    },
+    {
+      "description": "Major updates always need manual review",
       "matchUpdateTypes": ["major"],
       "automerge": false
     },
     {
-      "matchPackagePatterns": ["^@types/"],
-      "automerge": true,
-      "automergeType": "pr",
-      "platformAutomerge": true
-    },
-    {
-      "matchDepTypes": ["devDependencies"],
-      "automerge": true,
-      "automergeType": "pr",
-      "platformAutomerge": true
-    },
-    {
+      "description": "Next.js and React need manual review",
       "matchPackageNames": ["next", "react", "react-dom"],
       "groupName": "Next.js and React",
       "automerge": false
     },
     {
-      "matchPackagePatterns": ["^@tanstack/"],
+      "matchPackageNames": ["/^@tanstack\\//"],
       "groupName": "TanStack packages"
     },
     {
-      "matchPackagePatterns": ["^@tiptap/"],
+      "matchPackageNames": ["/^@tiptap\\//"],
       "groupName": "TipTap packages"
     },
     {
-      "matchPackagePatterns": ["^@radix-ui/"],
+      "matchPackageNames": ["/^@radix-ui\\//"],
       "groupName": "Radix UI packages"
+    },
+    {
+      "description": "Group GitHub Actions updates",
+      "matchManagers": ["github-actions"],
+      "groupName": "GitHub Actions"
+    },
+    {
+      "description": "Group Docker image updates",
+      "matchManagers": ["dockerfile", "docker-compose"],
+      "groupName": "Docker images"
     }
   ],
   "prConcurrentLimit": 5,
   "prHourlyLimit": 2,
-  "timezone": "Europe/Moscow",
-  "schedule": ["before 10am on monday"],
-  "vulnerabilityAlerts": {
-    "enabled": true,
-    "automerge": false,
-    "labels": ["security"]
-  },
   "labels": ["dependencies"],
-  "commitMessagePrefix": "chore:",
+  "commitMessagePrefix": "chore(deps):",
   "commitMessageAction": "update",
   "commitMessageTopic": "{{depName}}",
   "commitMessageExtra": "to {{newVersion}}"
