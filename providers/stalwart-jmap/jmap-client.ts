@@ -1,19 +1,14 @@
 import * as dns from 'node:dns';
 import { promisify } from 'node:util';
 import { logger } from '@/lib/logger';
+import { resolveActualAccountId } from '@/lib/jmap-account-id';
 import { SendUnknownError } from '../mail-provider';
 
 const lookup = promisify(dns.lookup);
 const resolve4 = promisify(dns.resolve4);
 
-try {
-  dns.setServers(['127.0.0.11', '8.8.8.8']);
-} catch (error) {
-  // use system default DNS if Docker DNS is unavailable
-}
-
 // Module-level DNS resolution cache (TTL: 60 seconds)
-const dnsCache = new Map<string, { resolved: string; expiresAt: number }>();
+const dnsCache = new Map<string, { ip: string; expiresAt: number }>();
 const DNS_CACHE_TTL_MS = 60_000;
 
 interface JMAPSession {
@@ -22,8 +17,9 @@ interface JMAPSession {
   uploadUrl: string;
   eventSourceUrl?: string;
   accounts: Record<string, JMAPAccount>;
-  primaryAccounts: {
+  primaryAccounts?: {
     mail?: string;
+    'urn:ietf:params:jmap:mail'?: string;
   };
   capabilities: {
     'urn:ietf:params:jmap:mail'?: {
@@ -209,10 +205,6 @@ export class JMAPClient {
     this.authHeader = `Basic ${credentials}`;
   }
 
-  getAuthHeader(): string {
-    return this.authHeader;
-  }
-
   private isDockerInternalIp(ip: string): boolean {
     return (
       ip.startsWith('172.') ||
@@ -284,12 +276,6 @@ export class JMAPClient {
   }
 
   private async resolveUrlToIp(url: string): Promise<string> {
-    // Check cache first
-    const cached = dnsCache.get(url);
-    if (cached && cached.expiresAt > Date.now()) {
-      return cached.resolved;
-    }
-
     try {
       const urlObj = new URL(url);
       const hostname = urlObj.hostname;
@@ -318,38 +304,38 @@ export class JMAPClient {
         hostname === 'homemail-stalwart' ||
         hostname.startsWith('homemail-');
 
-      if (isContainerName) {
-        const ip = await this.resolveHostnameToIp(hostname);
-        if (ip && (this.isDockerInternalIp(ip) || this.isAllowedHostIp(ip))) {
-          urlObj.hostname = ip;
-          const resolvedUrl = urlObj.toString();
-          dnsCache.set(url, { resolved: resolvedUrl, expiresAt: Date.now() + DNS_CACHE_TTL_MS });
-          return resolvedUrl;
-        } else {
-          logger.error(
-            `[JMAPClient] ✗ CRITICAL: Container name ${hostname} resolved to external IP or failed`
-          );
-          logger.error(
-            `[JMAPClient] ✗ This means Docker DNS is not working - fetch will also fail`
-          );
-          logger.error(`[JMAPClient] ✗ Solutions:`);
-          throw new Error(
-            `Container name ${hostname} cannot be resolved to internal IP. Check Docker network configuration.`
-          );
+      // Keyed by hostname, never by URL: one server serves every blob, mailbox
+      // and script, and a per-URL key would keep one entry per downloaded file
+      // for the life of the process.
+      const cached = dnsCache.get(hostname);
+      const cacheHit = cached !== undefined && cached.expiresAt > Date.now();
+      const ip = cacheHit ? cached.ip : await this.resolveHostnameToIp(hostname);
+
+      if (ip && (this.isDockerInternalIp(ip) || this.isAllowedHostIp(ip))) {
+        // The TTL counts from the DNS query, not from the last hit: a hit must
+        // not push expiry forward, or a container that changed address keeps
+        // answering with the old one for as long as traffic keeps coming.
+        if (!cacheHit) {
+          dnsCache.set(hostname, { ip, expiresAt: Date.now() + DNS_CACHE_TTL_MS });
         }
-      } else {
-        const ip = await this.resolveHostnameToIp(hostname);
-        if (ip && (this.isDockerInternalIp(ip) || this.isAllowedHostIp(ip))) {
-          urlObj.hostname = ip;
-          const resolvedUrl = urlObj.toString();
-          dnsCache.set(url, { resolved: resolvedUrl, expiresAt: Date.now() + DNS_CACHE_TTL_MS });
-          return resolvedUrl;
-        } else {
-          throw new Error(
-            `Failed to resolve ${hostname} to Docker internal or allowed host IP. DNS is resolving to external IP (${ip || 'unknown'}), which indicates Docker DNS is not working or IP is not in ALLOWED_DOCKER_NETWORKS. Please use container name (e.g., 'stalwart' or 'homemail-stalwart') in STALWART_BASE_URL instead of domain name, or add IP to ALLOWED_DOCKER_NETWORKS.`
-          );
-        }
+        urlObj.hostname = ip;
+        return urlObj.toString();
       }
+
+      if (isContainerName) {
+        logger.error(
+          `[JMAPClient] ✗ CRITICAL: Container name ${hostname} resolved to external IP or failed`
+        );
+        logger.error(`[JMAPClient] ✗ This means Docker DNS is not working - fetch will also fail`);
+        logger.error(`[JMAPClient] ✗ Solutions:`);
+        throw new Error(
+          `Container name ${hostname} cannot be resolved to internal IP. Check Docker network configuration.`
+        );
+      }
+
+      throw new Error(
+        `Failed to resolve ${hostname} to Docker internal or allowed host IP. DNS is resolving to external IP (${ip || 'unknown'}), which indicates Docker DNS is not working or IP is not in ALLOWED_DOCKER_NETWORKS. Please use container name (e.g., 'stalwart' or 'homemail-stalwart') in STALWART_BASE_URL instead of domain name, or add IP to ALLOWED_DOCKER_NETWORKS.`
+      );
     } catch (error) {
       logger.error(`[JMAPClient] Error resolving URL ${url}:`, error);
       throw error;
@@ -517,104 +503,15 @@ export class JMAPClient {
         throw new Error(`JMAP discovery failed: ${discoveryRes.status} ${discoveryRes.statusText}`);
       }
 
-      let discovery;
+      // RFC 8620 (section 2.2): the well-known endpoint answers with the
+      // Session object itself, so no second request is made for it.
+      let session: JMAPSession;
       try {
-        discovery = await discoveryRes.json();
+        session = this.normalizeSessionUrls((await discoveryRes.json()) as JMAPSession);
       } catch (e) {
-        const { logger } = await import('@/lib/logger');
-        logger.warn('Failed to parse discovery JSON, using default path:', e);
-        discovery = { apiUrl: `${this.baseUrl}/jmap` };
+        logger.error('[JMAPClient] Discovery response is not a JMAP session:', e);
+        throw new Error('JMAP discovery returned an unreadable session');
       }
-
-      let sessionUrl = discovery.apiUrl || `${this.baseUrl}/jmap`;
-
-      const baseUrlObj = new URL(this.baseUrl);
-      const baseHostname = baseUrlObj.hostname;
-
-      try {
-        const discoveryUrlObj = new URL(sessionUrl);
-        const discoveryHostname = discoveryUrlObj.hostname;
-        const baseProtocol = baseUrlObj.protocol;
-
-        if (discoveryUrlObj.protocol !== baseProtocol) {
-          logger.warn(
-            `[JMAPClient] ⚠ Discovery returned URL with ${discoveryUrlObj.protocol} but baseUrl uses ${baseProtocol}`
-          );
-          logger.warn(
-            `[JMAPClient] ⚠ Replacing protocol to match baseUrl for Docker container communication`
-          );
-          discoveryUrlObj.protocol = baseProtocol;
-        }
-
-        if (
-          discoveryHostname !== baseHostname &&
-          (discoveryHostname.includes('.') ||
-            discoveryHostname === 'localhost' ||
-            discoveryHostname === '127.0.0.1')
-        ) {
-          logger.warn(
-            `[JMAPClient] ⚠ Discovery returned URL with different hostname: ${discoveryHostname} (expected: ${baseHostname})`
-          );
-          logger.warn(
-            `[JMAPClient] ⚠ Stalwart server.hostname (${discoveryHostname}) differs from STALWART_BASE_URL hostname (${baseHostname})`
-          );
-          logger.warn(
-            `[JMAPClient] ⚠ Replacing discovery hostname with baseUrl hostname for Docker container communication`
-          );
-          discoveryUrlObj.hostname = baseHostname;
-          discoveryUrlObj.port = baseUrlObj.port || discoveryUrlObj.port;
-          sessionUrl = discoveryUrlObj.toString();
-          logger.debug(`[JMAPClient] ✓ Normalized sessionUrl: ${sessionUrl}`);
-        } else if (discoveryUrlObj.protocol !== baseProtocol) {
-          sessionUrl = discoveryUrlObj.toString();
-          logger.debug(`[JMAPClient] ✓ Normalized sessionUrl protocol: ${sessionUrl}`);
-        }
-      } catch (urlError) {
-        logger.warn(
-          `[JMAPClient] Could not parse discovery URL ${sessionUrl}, using as-is:`,
-          urlError
-        );
-      }
-
-      if (sessionUrl.endsWith('/')) {
-        sessionUrl = sessionUrl.slice(0, -1);
-      }
-
-      logger.debug(`[JMAPClient] Attempting session request to: ${sessionUrl}`);
-      const resolvedSessionUrl = await this.resolveUrlToIp(sessionUrl);
-      const sessionRes = await fetch(resolvedSessionUrl, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: this.authHeader,
-        },
-        body: JSON.stringify({
-          using: ['urn:ietf:params:jmap:core', 'urn:ietf:params:jmap:mail'],
-          methodCalls: [['Session/get', {}, '0']],
-        }),
-      });
-
-      if (!sessionRes.ok) {
-        throw new Error(`JMAP session failed: ${sessionRes.status} ${sessionRes.statusText}`);
-      }
-
-      const sessionData: JMAPResponse = await sessionRes.json();
-
-      if (!sessionData.methodResponses || sessionData.methodResponses.length === 0) {
-        throw new Error('Empty JMAP session response');
-      }
-
-      throwIfMethodError(sessionData);
-
-      const sessionResponse = sessionData.methodResponses[0];
-
-      if (sessionResponse[0] !== 'Session/get') {
-        throw new Error(
-          `Invalid session response: expected Session/get, got ${sessionResponse[0]}`
-        );
-      }
-
-      const session = this.normalizeSessionUrls(sessionResponse[1] as JMAPSession);
 
       if (!session.accounts || Object.keys(session.accounts).length === 0) {
         throw new Error('No accounts found in JMAP session. User may need mail access configured.');
@@ -832,21 +729,7 @@ export class JMAPClient {
   async getIdentities(accountId?: string): Promise<JMAPIdentity[]> {
     const session = await this.getSession();
 
-    let targetAccountId: string;
-    if (accountId) {
-      targetAccountId = accountId;
-    } else {
-      if (session.primaryAccounts?.mail) {
-        targetAccountId = session.primaryAccounts.mail;
-      } else {
-        const accountKeys = Object.keys(session.accounts);
-        if (accountKeys.length > 0) {
-          targetAccountId = accountKeys[0];
-        } else {
-          throw new Error('No account found in session');
-        }
-      }
-    }
+    const targetAccountId = accountId || resolveActualAccountId(session, this.accountId);
 
     if (!targetAccountId || typeof targetAccountId !== 'string') {
       throw new Error(`Invalid accountId: ${targetAccountId}`);
@@ -1243,18 +1126,73 @@ export class JMAPClient {
     throwIfEmailsRejected(setResponse[1], 'notDestroyed');
   }
 
-  async getBlobDownloadUrl(blobId: string, accountId: string, name?: string): Promise<string> {
+  /**
+   * Builds the URL that downloads one blob.
+   *
+   * Args:
+   *   blobId: Blob to download.
+   *   accountId: Account the blob belongs to.
+   *   name: File name the server reports back.
+   *   type: MIME type the server sets on the response.
+   *
+   * Returns:
+   *   The download URL with every template variable substituted.
+   */
+  async getBlobDownloadUrl(
+    blobId: string,
+    accountId: string,
+    name?: string,
+    type?: string
+  ): Promise<string> {
     const session = await this.getSession();
     const downloadUrl =
       session.downloadUrl || `${this.baseUrl}/jmap/download/{accountId}/{blobId}/{name}`;
-    // Stalwart may return URL-encoded placeholders (%7BaccountId%7D etc.) — decode before replacing
-    return downloadUrl
-      .replace(/%7BaccountId%7D/gi, accountId)
-      .replace('{accountId}', accountId)
-      .replace(/%7BblobId%7D/gi, blobId)
-      .replace('{blobId}', blobId)
-      .replace(/%7Bname%7D/gi, name || 'attachment')
-      .replace('{name}', name || 'attachment');
+    const variables: Record<string, string> = {
+      accountId,
+      blobId,
+      name: name || 'attachment',
+      type: type || 'application/octet-stream',
+    };
+
+    // Stalwart may hand the template back percent-encoded (%7BaccountId%7D etc.),
+    // and RFC 8620 (section 6.2) leaves the encoding of the values to the client.
+    // One pass over the template: a substituted value that looks like a variable
+    // (a file named report-{type}.pdf) must never be substituted again.
+    return downloadUrl.replace(
+      /\{(\w+)\}|%7B(\w+)%7D/gi,
+      (match, plain: string, encoded: string) => {
+        const variable = plain ?? encoded;
+        if (!Object.prototype.hasOwnProperty.call(variables, variable)) {
+          return match;
+        }
+        return encodeURIComponent(variables[variable]);
+      }
+    );
+  }
+
+  /**
+   * Downloads a blob through the session download endpoint.
+   *
+   * The URL goes through the same address resolution as every other request:
+   * the session may name the server by a container name this process cannot
+   * reach directly.
+   *
+   * Args:
+   *   blobId: Blob to download.
+   *   accountId: Account the blob belongs to.
+   *   options: File name and MIME type the server reports back.
+   *
+   * Returns:
+   *   The server response, whose body is the blob content.
+   */
+  async downloadBlob(
+    blobId: string,
+    accountId: string,
+    options?: { name?: string; type?: string }
+  ): Promise<Response> {
+    const url = await this.getBlobDownloadUrl(blobId, accountId, options?.name, options?.type);
+    const resolvedUrl = await this.resolveUrlToIp(url);
+    return fetch(resolvedUrl, { headers: { Authorization: this.authHeader } });
   }
 
   async uploadBlob(blob: Buffer, accountId?: string, contentType?: string): Promise<string> {
@@ -1453,10 +1391,9 @@ export class JMAPClient {
 
   async getSieveScriptContent(blobId: string, accountId?: string): Promise<string> {
     const targetAccountId = accountId || this.accountId;
-    const url = await this.getBlobDownloadUrl(blobId, targetAccountId, 'script.sieve');
-    const resolvedUrl = await this.resolveUrlToIp(url);
-    const res = await fetch(resolvedUrl, {
-      headers: { Authorization: this.authHeader },
+    const res = await this.downloadBlob(blobId, targetAccountId, {
+      name: 'script.sieve',
+      type: 'application/sieve',
     });
     if (!res.ok) {
       throw new Error(`Failed to download Sieve script blob: ${res.statusText}`);

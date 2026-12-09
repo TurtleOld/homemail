@@ -4,6 +4,7 @@ import { OAuthDiscovery } from '@/lib/oauth-discovery';
 import { consumeOAuthState, isStateRecentlyConsumed } from '@/lib/oauth-state-store';
 import { OAuthTokenStore } from '@/lib/oauth-token-store';
 import { JMAPClient } from '@/providers/stalwart-jmap/jmap-client';
+import { resolveActualAccountId } from '@/lib/jmap-account-id';
 import { createSession, getSession } from '@/lib/session';
 import { logger } from '@/lib/logger';
 import { getClientIp } from '@/lib/client-ip';
@@ -243,20 +244,11 @@ export async function GET(request: NextRequest) {
 
     const jmapSession = await jmapClient.getSession();
 
-    let account: any;
-    let accountId: string;
+    const accountId = resolveActualAccountId(jmapSession, '');
+    const account = jmapSession.accounts[accountId];
 
-    if (jmapSession.primaryAccounts?.mail) {
-      const primaryAccountId = jmapSession.primaryAccounts.mail;
-      account = jmapSession.accounts[primaryAccountId];
-      accountId = primaryAccountId;
-    } else {
-      const accountKeys = Object.keys(jmapSession.accounts);
-      if (accountKeys.length === 0) {
-        throw new Error('No accounts found in JMAP session');
-      }
-      accountId = accountKeys[0];
-      account = jmapSession.accounts[accountId];
+    if (!account) {
+      throw new Error('No accounts found in JMAP session');
     }
 
     const email = account.name || accountId;

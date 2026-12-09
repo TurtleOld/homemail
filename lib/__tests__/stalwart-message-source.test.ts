@@ -22,8 +22,7 @@ function mockClient(overrides: Partial<Record<string, unknown>> = {}) {
         'header:DKIM-Signature:asText': 'v=1; d=example.test; s=selector',
       },
     ]),
-    getBlobDownloadUrl: vi.fn().mockResolvedValue('https://stalwart.example.test/jmap/download/jmap-account/server-blob-42/message-1.eml'),
-    getAuthHeader: vi.fn().mockReturnValue('Bearer token'),
+    downloadBlob: vi.fn().mockResolvedValue(new Response('raw rfc822 bytes', { status: 200 })),
     ...overrides,
   };
 }
@@ -37,24 +36,16 @@ describe('StalwartJMAPProvider.getMessageSource', () => {
     const provider = new StalwartJMAPProvider();
     const client = mockClient();
     withMockedClient(provider, client);
-    const originalFetch = globalThis.fetch;
-    globalThis.fetch = vi.fn().mockResolvedValue(
-      new Response('raw rfc822 bytes', { status: 200 })
-    );
 
-    try {
-      const handle = await provider.getMessageSource('account-1', 'message-1');
-      expect(handle).not.toBeNull();
-      await handle!.openStream();
+    const handle = await provider.getMessageSource('account-1', 'message-1');
+    expect(handle).not.toBeNull();
+    const stream = await handle!.openStream();
+    expect(await new Response(stream).text()).toBe('raw rfc822 bytes');
 
-      expect(client.getBlobDownloadUrl).toHaveBeenCalledWith('server-blob-42', 'jmap-account', 'message-1.eml');
-      expect(globalThis.fetch).toHaveBeenCalledWith(
-        'https://stalwart.example.test/jmap/download/jmap-account/server-blob-42/message-1.eml',
-        expect.objectContaining({ headers: { Authorization: 'Bearer token' } })
-      );
-    } finally {
-      globalThis.fetch = originalFetch;
-    }
+    expect(client.downloadBlob).toHaveBeenCalledWith('server-blob-42', 'jmap-account', {
+      name: 'message-1.eml',
+      type: 'message/rfc822',
+    });
   });
 
   it('reports diagnostics with server-provided domains, defaulting missing checks to unavailable', async () => {

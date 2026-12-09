@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { resolveActualAccountId } from '@/lib/jmap-account-id';
 import { DeviceFlowClient } from '@/lib/oauth-device-flow';
 import { OAuthJMAPClient } from '@/lib/oauth-jmap-client';
 import { validateOrigin } from '@/lib/csrf';
@@ -134,16 +135,7 @@ export async function POST(request: NextRequest) {
     try {
       const jmapClient = await oauthClient.getJMAPClient();
       const session = await jmapClient.getSession();
-
-      let account: any;
-      if (session.primaryAccounts?.mail) {
-        account = session.accounts[session.primaryAccounts.mail];
-      } else {
-        const accountKeys = Object.keys(session.accounts);
-        if (accountKeys.length > 0) {
-          account = session.accounts[accountKeys[0]];
-        }
-      }
+      const account = session.accounts[resolveActualAccountId(session, accountId)];
 
       if (!account) {
         return NextResponse.json(
