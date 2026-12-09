@@ -2,8 +2,8 @@ import { getMailProviderForAccount } from '@/lib/get-provider';
 import { processNewMessage } from '@/lib/process-new-message';
 import { sendPushNotification } from '@/lib/ntfy';
 import { OAuthTokenStore } from '@/lib/oauth-token-store';
-import { claimNextPendingJob, markJobCompleted, markJobFailed, cleanupOldJobs, type FilterJob } from '@/lib/filter-job-queue';
-import { readStorage, writeStorage, loadCredentials } from '@/lib/storage';
+import { claimNextPendingJob, markJobCompleted, markJobFailed, cleanupOldJobs, resetStuckProcessingJobs, type FilterJob } from '@/lib/filter-job-queue';
+import { readStorage, writeStorage, withStorageLock, loadCredentials } from '@/lib/storage';
 import { getAuthMode } from '@/lib/auth-config';
 import { loadRules } from '@/lib/filter-rules-store';
 import type { AutoSortRule, FilterGroup } from '@/lib/types';
@@ -34,42 +34,223 @@ const EXCLUDED_FOLDER_ROLES = new Set(['sent', 'trash', 'drafts']);
 const PUSH_SENT_KEY = 'pushSentMessages_v2';
 const PUSH_SENT_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 const PUSH_SENT_MAX = 20_000;
-const PUSH_SENT_CACHE_TTL_MS = 30_000;
 const PUSH_INFLIGHT_KEY = 'pushInFlightMessages_v2';
 const PUSH_INFLIGHT_TTL_MS = 2 * 60 * 1000; // 2 minutes
 
-let pushSentCache:
-  | {
-    loadedAt: number;
-    map: Record<string, number>;
-  }
-  | null = null;
+// A burst of new messages must not grow the in-memory queue without bound.
+// Events that do not fit are deferred, and spilled to disk once those are full.
+const MAX_QUEUED_TASKS_PER_ACCOUNT = 200;
 
-let pushInFlightCache:
-  | {
-    loadedAt: number;
-    map: Record<string, number>;
-  }
-  | null = null;
+// Folders change rarely, but they do change: a folder created after the watcher
+// started would otherwise keep its old role forever.
+const FOLDER_CACHE_TTL_MS = 5 * 60 * 1000;
 
-async function loadPushSentMap(): Promise<Record<string, number>> {
-  const now = Date.now();
-  if (pushSentCache && now - pushSentCache.loadedAt < PUSH_SENT_CACHE_TTL_MS) {
-    return pushSentCache.map;
-  }
-  const map = await readStorage<Record<string, number>>(PUSH_SENT_KEY, {});
-  pushSentCache = { loadedAt: now, map };
-  return map;
+interface FolderCache {
+  rolesById: Map<string, string>;
+  namesById: Map<string, string>;
+  fetchedAt: number;
 }
 
-async function loadPushInFlightMap(): Promise<Record<string, number>> {
-  const now = Date.now();
-  if (pushInFlightCache && now - pushInFlightCache.loadedAt < PUSH_SENT_CACHE_TTL_MS) {
-    return pushInFlightCache.map;
+interface IncomingMessageEvent {
+  messageId: string;
+  folderId: string;
+  /** Set once the message has been sorted, so a push retry does not sort again. */
+  sorted?: boolean;
+}
+
+/**
+ * Processes one incoming message.
+ *
+ * The extra flag is set only for events recovered from the disk spill slot: they
+ * were received before the current daemon start, never got their push, and
+ * record their progress in the slot.
+ */
+type NewMessageHandler = (
+  event: IncomingMessageEvent,
+  options?: { spilled?: boolean }
+) => Promise<void>;
+
+// Messages that arrived while the queue was full. They are replayed once the
+// queue drains, so a burst costs neither sorting nor push notifications.
+const MAX_DEFERRED_EVENTS_PER_ACCOUNT = 2_000;
+
+// Slot holding the events that overflowed even the deferred buffer, so memory
+// stays bounded while no message is lost.
+const SPILLED_EVENTS_KEY_PREFIX = 'autoSortOverflowEvents';
+
+declare global {
+  var __autoSortDaemonFolderCache: Map<string, FolderCache> | undefined;
+  var __autoSortDaemonDeferredEvents: Map<string, IncomingMessageEvent[]> | undefined;
+  var __autoSortDaemonMessageHandlers: Map<string, NewMessageHandler> | undefined;
+  var __autoSortDaemonSpilledBacklog: Set<string> | undefined;
+}
+
+function deferredEventsStore(): Map<string, IncomingMessageEvent[]> {
+  if (!globalThis.__autoSortDaemonDeferredEvents) {
+    globalThis.__autoSortDaemonDeferredEvents = new Map();
   }
-  const map = await readStorage<Record<string, number>>(PUSH_INFLIGHT_KEY, {});
-  pushInFlightCache = { loadedAt: now, map };
-  return map;
+  return globalThis.__autoSortDaemonDeferredEvents;
+}
+
+function messageHandlerStore(): Map<string, NewMessageHandler> {
+  if (!globalThis.__autoSortDaemonMessageHandlers) {
+    globalThis.__autoSortDaemonMessageHandlers = new Map();
+  }
+  return globalThis.__autoSortDaemonMessageHandlers;
+}
+
+function spilledBacklogStore(): Set<string> {
+  if (!globalThis.__autoSortDaemonSpilledBacklog) {
+    globalThis.__autoSortDaemonSpilledBacklog = new Set();
+  }
+  return globalThis.__autoSortDaemonSpilledBacklog;
+}
+
+function spilledEventsKey(accountId: string): string {
+  return `${SPILLED_EVENTS_KEY_PREFIX}:${accountId}`;
+}
+
+/**
+ * Reads the spill slot of one account.
+ *
+ * The slot is JSON on disk, so a hand-edited or truncated file is treated as
+ * empty instead of crashing the drain.
+ *
+ * Args:
+ *   accountId: Account whose slot is read.
+ *
+ * Returns:
+ *   The spilled events in arrival order.
+ */
+async function readSpilledSlot(accountId: string): Promise<IncomingMessageEvent[]> {
+  const stored = await readStorage<IncomingMessageEvent[]>(spilledEventsKey(accountId), []);
+  return Array.isArray(stored) ? stored : [];
+}
+
+/**
+ * Writes one overflowing event to the account's spill slot.
+ *
+ * The slot is read and written under the storage lock, and an event is kept
+ * once per message id, so a redelivered event is not stored twice.
+ *
+ * Args:
+ *   accountId: Account the event belongs to.
+ *   event: Message and the folder it was seen in.
+ */
+async function spillEvent(accountId: string, event: IncomingMessageEvent): Promise<void> {
+  const key = spilledEventsKey(accountId);
+
+  await withStorageLock(key, async () => {
+    const stored = await readSpilledSlot(accountId);
+    if (stored.some((item) => item.messageId === event.messageId)) {
+      return;
+    }
+
+    stored.push({ messageId: event.messageId, folderId: event.folderId });
+    await writeStorage(key, stored);
+  });
+
+  spilledBacklogStore().add(accountId);
+}
+
+/**
+ * Reads the next spilled batch without removing it.
+ *
+ * An event leaves the slot only once it has been handled, so a crash in the
+ * middle keeps it for the next drain.
+ *
+ * Args:
+ *   accountId: Account whose spilled events are read.
+ *
+ * Returns:
+ *   The events in arrival order; empty when nothing is spilled.
+ */
+async function readSpilledEvents(accountId: string): Promise<IncomingMessageEvent[]> {
+  const key = spilledEventsKey(accountId);
+
+  return withStorageLock(key, async () => {
+    const stored = await readSpilledSlot(accountId);
+    if (stored.length === 0) {
+      spilledBacklogStore().delete(accountId);
+      return [];
+    }
+
+    return stored.slice(0, MAX_QUEUED_TASKS_PER_ACCOUNT);
+  });
+}
+
+/**
+ * Drops one handled event from the account's spill slot.
+ *
+ * Args:
+ *   accountId: Account the event belongs to.
+ *   messageId: Id of the event that has been handled.
+ */
+async function removeSpilledEvent(accountId: string, messageId: string): Promise<void> {
+  const key = spilledEventsKey(accountId);
+
+  await withStorageLock(key, async () => {
+    const stored = await readSpilledSlot(accountId);
+    const remaining = stored.filter((item) => item.messageId !== messageId);
+    if (remaining.length === stored.length) {
+      return;
+    }
+
+    await writeStorage(key, remaining);
+    if (remaining.length === 0) {
+      spilledBacklogStore().delete(accountId);
+    }
+  });
+}
+
+/**
+ * Records that a spilled event has been sorted.
+ *
+ * The push may fail after the sorting succeeded; without this marker the retry
+ * would apply the rules to the message a second time.
+ *
+ * Args:
+ *   accountId: Account the event belongs to.
+ *   messageId: Id of the event that was sorted.
+ */
+async function markSpilledEventSorted(accountId: string, messageId: string): Promise<void> {
+  const key = spilledEventsKey(accountId);
+
+  await withStorageLock(key, async () => {
+    const stored = await readSpilledSlot(accountId);
+    const event = stored.find((item) => item.messageId === messageId);
+    if (!event || event.sorted) {
+      return;
+    }
+
+    event.sorted = true;
+    await writeStorage(key, stored);
+  });
+}
+
+/**
+ * Tells whether a message now sits in a folder auto-sort must never touch.
+ *
+ * An event queued minutes ago may have been moved into trash, sent or drafts by
+ * the user meanwhile, so the folder list from the event is not enough.
+ *
+ * Args:
+ *   accountId: Account the message belongs to.
+ *   folderIds: Mailboxes the provider reports for the message.
+ *
+ * Returns:
+ *   True when any of those mailboxes has a system role.
+ */
+function sitsInSystemFolder(accountId: string, folderIds: string[] | undefined): boolean {
+  const roles = folderCacheStore().get(accountId)?.rolesById;
+  if (!roles || !folderIds?.length) {
+    return false;
+  }
+
+  return folderIds.some((folderId) => {
+    const role = roles.get(folderId);
+    return role !== undefined && EXCLUDED_FOLDER_ROLES.has(role);
+  });
 }
 
 function cleanupPushSentMap(map: Record<string, number>): Record<string, number> {
@@ -96,52 +277,127 @@ function cleanupInFlightMap(map: Record<string, number>): Record<string, number>
 }
 
 async function acquirePushLock(key: string): Promise<boolean> {
-  // 1) If already sent → never send again.
-  const sent = await loadPushSentMap();
-  const sentTs = sent[key];
-  if (typeof sentTs === 'number' && Date.now() - sentTs < PUSH_SENT_TTL_MS) {
-    return false;
-  }
+  // Both maps are read inside the lock: a copy cached outside it could predate
+  // another worker's claim and let the same message be pushed twice.
+  return withStorageLock([PUSH_SENT_KEY, PUSH_INFLIGHT_KEY], async () => {
+    const sent = await readStorage<Record<string, number>>(PUSH_SENT_KEY, {});
+    const sentTs = sent[key];
+    if (typeof sentTs === 'number' && Date.now() - sentTs < PUSH_SENT_TTL_MS) {
+      return false;
+    }
 
-  // 2) If someone is sending right now → skip.
-  const inFlight = await loadPushInFlightMap();
-  const lockTs = inFlight[key];
-  if (typeof lockTs === 'number' && Date.now() - lockTs < PUSH_INFLIGHT_TTL_MS) {
-    return false;
-  }
+    const inFlight = cleanupInFlightMap(await readStorage<Record<string, number>>(PUSH_INFLIGHT_KEY, {}));
+    const lockTs = inFlight[key];
+    if (typeof lockTs === 'number' && Date.now() - lockTs < PUSH_INFLIGHT_TTL_MS) {
+      return false;
+    }
 
-  // 3) Claim lock (best-effort).
-  inFlight[key] = Date.now();
-  const cleaned = cleanupInFlightMap(inFlight);
-  await writeStorage(PUSH_INFLIGHT_KEY, cleaned);
-  pushInFlightCache = { loadedAt: Date.now(), map: cleaned };
-  return true;
+    inFlight[key] = Date.now();
+    await writeStorage(PUSH_INFLIGHT_KEY, inFlight);
+    return true;
+  });
 }
 
 async function markPushSent(key: string): Promise<void> {
-  const sent = await loadPushSentMap();
-  sent[key] = Date.now();
-  const cleaned = cleanupPushSentMap(sent);
-  await writeStorage(PUSH_SENT_KEY, cleaned);
-  pushSentCache = { loadedAt: Date.now(), map: cleaned };
+  await withStorageLock([PUSH_SENT_KEY, PUSH_INFLIGHT_KEY], async () => {
+    const sent = await readStorage<Record<string, number>>(PUSH_SENT_KEY, {});
+    sent[key] = Date.now();
+    await writeStorage(PUSH_SENT_KEY, cleanupPushSentMap(sent));
 
-  // Release lock if present.
-  const inFlight = await loadPushInFlightMap();
-  if (key in inFlight) {
-    delete inFlight[key];
-    const cleanedInFlight = cleanupInFlightMap(inFlight);
-    await writeStorage(PUSH_INFLIGHT_KEY, cleanedInFlight);
-    pushInFlightCache = { loadedAt: Date.now(), map: cleanedInFlight };
-  }
+    const inFlight = cleanupInFlightMap(await readStorage<Record<string, number>>(PUSH_INFLIGHT_KEY, {}));
+    if (key in inFlight) {
+      delete inFlight[key];
+      await writeStorage(PUSH_INFLIGHT_KEY, inFlight);
+    }
+  });
 }
 
 async function releasePushLock(key: string): Promise<void> {
-  const inFlight = await loadPushInFlightMap();
-  if (!(key in inFlight)) return;
-  delete inFlight[key];
-  const cleaned = cleanupInFlightMap(inFlight);
-  await writeStorage(PUSH_INFLIGHT_KEY, cleaned);
-  pushInFlightCache = { loadedAt: Date.now(), map: cleaned };
+  await withStorageLock(PUSH_INFLIGHT_KEY, async () => {
+    const inFlight = cleanupInFlightMap(await readStorage<Record<string, number>>(PUSH_INFLIGHT_KEY, {}));
+    if (!(key in inFlight)) {
+      return;
+    }
+    delete inFlight[key];
+    await writeStorage(PUSH_INFLIGHT_KEY, inFlight);
+  });
+}
+
+function folderCacheStore(): Map<string, FolderCache> {
+  if (!globalThis.__autoSortDaemonFolderCache) {
+    globalThis.__autoSortDaemonFolderCache = new Map();
+  }
+  return globalThis.__autoSortDaemonFolderCache;
+}
+
+/**
+ * Loads the folder list of one account into the shared cache.
+ *
+ * A failed load is not fatal: events are still processed, only without role
+ * and name filtering, and the next refresh tries again. An account with no
+ * entry at all gets an empty one so that the refresh does not skip it.
+ *
+ * Args:
+ *   accountId: Account whose folders are loaded.
+ *   provider: Provider of that account.
+ */
+async function loadFolderCache(accountId: string, provider: MailProvider): Promise<void> {
+  try {
+    await fetchFolderCache(accountId, provider);
+  } catch (e) {
+    logger.error('[auto-sort-daemon] Failed to load folders for account:', accountId, e);
+    if (!folderCacheStore().has(accountId)) {
+      folderCacheStore().set(accountId, { rolesById: new Map(), namesById: new Map(), fetchedAt: 0 });
+    }
+  }
+}
+
+/**
+ * Fetches the folder list of one account and stores it in the shared cache.
+ *
+ * Unlike `loadFolderCache` this lets a failure through, so a caller that cannot
+ * proceed without the roles knows the cache is still unknown.
+ *
+ * Args:
+ *   accountId: Account whose folders are loaded.
+ *   provider: Provider of that account.
+ */
+async function fetchFolderCache(accountId: string, provider: MailProvider): Promise<void> {
+  const folders = await provider.getFolders(accountId);
+  folderCacheStore().set(accountId, {
+    rolesById: new Map(folders.map((f) => [f.id, f.role])),
+    namesById: new Map(folders.map((f) => [f.id, f.name])),
+    fetchedAt: Date.now(),
+  });
+}
+
+/**
+ * Makes the folder roles of an account known before they are used as a filter.
+ *
+ * A failed start leaves the cache empty; deciding without the roles would sort
+ * a message the user has moved into trash or drafts. The error is therefore
+ * passed on, and a spilled event stays on disk for a later attempt.
+ *
+ * Args:
+ *   accountId: Account the message belongs to.
+ *   provider: Provider of that account.
+ */
+async function ensureFolderRoles(accountId: string, provider: MailProvider): Promise<void> {
+  if ((folderCacheStore().get(accountId)?.rolesById.size ?? 0) > 0) {
+    return;
+  }
+
+  await fetchFolderCache(accountId, provider);
+}
+
+/** Reloads the folder cache of every watched account whose entry has expired. */
+async function refreshFolderCaches(): Promise<void> {
+  for (const [accountId, cache] of folderCacheStore()) {
+    if (Date.now() - cache.fetchedAt < FOLDER_CACHE_TTL_MS) {
+      continue;
+    }
+    await loadFolderCache(accountId, getMailProviderForAccount(accountId));
+  }
 }
 
 // Backwards-compatible name (used below): kept as wrapper.
@@ -447,6 +703,14 @@ async function processFilterJob(job: FilterJob): Promise<void> {
 
 async function processJobQueue(): Promise<void> {
   try {
+    // A worker can die between claiming a job and finishing it, and the claim
+    // only expires with the lease. Checking on every poll returns such a job to
+    // the queue without waiting for the next process start.
+    const returned = await resetStuckProcessingJobs();
+    if (returned > 0) {
+      logger.warn(`[auto-sort-daemon] Returned ${returned} abandoned filter job(s) to the queue`);
+    }
+
     // Claiming the job and marking it as processing share one lock, so two
     // daemons polling the queue cannot apply the same rule twice.
     const job = await claimNextPendingJob();
@@ -480,27 +744,91 @@ async function processQueue(accountId: string): Promise<void> {
   const queue = globalThis.__autoSortDaemonQueues.get(accountId) || [];
   globalThis.__autoSortDaemonQueues.set(accountId, queue);
 
-  while (queue.length > 0) {
-    const task = queue.shift();
-    if (task) {
+  try {
+    for (;;) {
+      let task = queue.shift();
+      if (!task) {
+        try {
+          task = await takeDeferredTask(accountId, queue);
+        } catch (error) {
+          // A failing backlog read must not take the processor down with it, but
+          // the disk backlog would otherwise wait for the next new message.
+          logger.error('[auto-sort-daemon] Failed to read the deferred backlog:', error);
+          setTimeout(() => void processQueue(accountId), 5_000).unref?.();
+          break;
+        }
+      }
+      if (!task) {
+        break;
+      }
+
       try {
         await task();
         // Rate limiting: wait between processing messages
         await new Promise((r) => setTimeout(r, 500));
       } catch (e) {
+        // Pause on any failure, not only a rate limit: retrying at once against
+        // a failing endpoint (ntfy 503, a broken provider) spins a tight loop.
         logger.error('[auto-sort-daemon] Queue task failed:', e);
-        // If rate limited, wait longer
-        if (isRateLimitError(e)) {
-          await new Promise((r) => setTimeout(r, 5000));
-        }
+        await new Promise((r) => setTimeout(r, 5000));
       }
     }
+  } finally {
+    globalThis.__autoSortDaemonProcessing.set(accountId, false);
   }
 
-  globalThis.__autoSortDaemonProcessing.set(accountId, false);
+  // An event can slip into the queue between the last shift and the release of
+  // the processor above; nothing else would wake it.
+  if (queue.length > 0) {
+    void processQueue(accountId);
+  }
 }
 
-function enqueueTask(accountId: string, task: () => Promise<void>): void {
+/**
+ * Moves backlog back into the queue once it has drained.
+ *
+ * The in-memory deferred buffer is replayed first and the next batch from the
+ * disk spill slot after it, so arrival order is kept and memory stays bounded.
+ * Each call takes at most one queue worth of events.
+ *
+ * Args:
+ *   accountId: Account whose backlog is replayed.
+ *   queue: Queue the tasks are pushed into.
+ *
+ * Returns:
+ *   The task to run next, or undefined when no backlog is left.
+ */
+async function takeDeferredTask(
+  accountId: string,
+  queue: Array<() => Promise<void>>
+): Promise<(() => Promise<void>) | undefined> {
+  const handle = messageHandlerStore().get(accountId);
+  if (!handle) {
+    return undefined;
+  }
+
+  const deferred = deferredEventsStore().get(accountId);
+  if (deferred?.length) {
+    for (const event of deferred.splice(0, MAX_QUEUED_TASKS_PER_ACCOUNT)) {
+      queue.push(() => handle(event));
+    }
+    return queue.shift();
+  }
+
+  for (const event of await readSpilledEvents(accountId)) {
+    queue.push(async () => {
+      await handle(event, { spilled: true });
+      // Only a handled event leaves the slot: a temporary failure keeps it for
+      // the next drain.
+      await removeSpilledEvent(accountId, event.messageId).catch((error) =>
+        logger.error('[auto-sort-daemon] Failed to drop a handled spilled event:', error)
+      );
+    });
+  }
+  return queue.shift();
+}
+
+function enqueueTask(accountId: string, task: () => Promise<void>): boolean {
   if (!globalThis.__autoSortDaemonQueues) {
     globalThis.__autoSortDaemonQueues = new Map();
   }
@@ -511,9 +839,76 @@ function enqueueTask(accountId: string, task: () => Promise<void>): void {
     globalThis.__autoSortDaemonQueues.set(accountId, queue);
   }
 
+  if (queue.length >= MAX_QUEUED_TASKS_PER_ACCOUNT) {
+    logger.warn('[auto-sort-daemon] Event queue is full, deferring the message:', {
+      accountId,
+      queued: queue.length,
+    });
+    return false;
+  }
+
   queue.push(task);
 
   // Start processing if not already processing
+  void processQueue(accountId);
+  return true;
+}
+
+/**
+ * Keeps an event that did not fit into the queue for a later replay.
+ *
+ * Args:
+ *   accountId: Account the event belongs to.
+ *   event: Message and the folder it was seen in.
+ *
+ * Returns:
+ *   False when the deferred buffer is full and the event has to be spilled.
+ */
+function deferEvent(accountId: string, event: IncomingMessageEvent): boolean {
+  const deferred = deferredEventsStore().get(accountId) ?? [];
+
+  if (deferred.length >= MAX_DEFERRED_EVENTS_PER_ACCOUNT) {
+    logger.warn('[auto-sort-daemon] Deferred events are full, spilling the message:', {
+      accountId,
+      messageId: event.messageId,
+      deferred: deferred.length,
+    });
+    return false;
+  }
+
+  deferred.push(event);
+  deferredEventsStore().set(accountId, deferred);
+  return true;
+}
+
+/**
+ * Hands a new-message event to the queue without letting it overtake an older
+ * one.
+ *
+ * While a backlog is pending, an arriving event joins the tail of the backlog
+ * instead of taking a free slot ahead of messages that arrived earlier.
+ *
+ * Args:
+ *   accountId: Account the event belongs to.
+ *   event: Message and the folder it was seen in.
+ */
+async function dispatchEvent(accountId: string, event: IncomingMessageEvent): Promise<void> {
+  const handle = messageHandlerStore().get(accountId);
+  if (!handle) {
+    return;
+  }
+
+  const hasBacklog =
+    (deferredEventsStore().get(accountId)?.length ?? 0) > 0 || spilledBacklogStore().has(accountId);
+  if (!hasBacklog && enqueueTask(accountId, () => handle(event))) {
+    return;
+  }
+
+  // Behind a backlog the event joins its tail; once memory is full it goes to
+  // the disk spill slot, which is replayed in turn.
+  if (spilledBacklogStore().has(accountId) || !deferEvent(accountId, event)) {
+    await spillEvent(accountId, event);
+  }
   void processQueue(accountId);
 }
 
@@ -533,16 +928,7 @@ async function startWatchingAccount(accountId: string): Promise<void> {
 
   const provider = getMailProviderForAccount(accountId);
 
-  let folderRoleById = new Map<string, string>();
-  let folderNameById = new Map<string, string>();
-  try {
-    const folders = await provider.getFolders(accountId);
-    folderRoleById = new Map(folders.map((f) => [f.id, f.role]));
-    folderNameById = new Map(folders.map((f) => [f.id, f.name]));
-  } catch (e) {
-    // Not fatal; we'll process events without role filtering.
-    logger.error('[auto-sort-daemon] Failed to load folders for account:', accountId, e);
-  }
+  await loadFolderCache(accountId, provider);
 
   let accountEmail = accountId;
   try {
@@ -552,6 +938,84 @@ async function startWatchingAccount(accountId: string): Promise<void> {
     logger.error('[auto-sort-daemon] Failed to load account email for:', accountId, e);
   }
   logger.debug('[auto-sort-daemon] Push target accountId:', accountId, 'email:', accountEmail);
+
+  const handleNewMessage: NewMessageHandler = async (event, options) => {
+    const { messageId, folderId } = event;
+    let pushFailed = false;
+
+    try {
+      // Small delay to let Stalwart finish indexing the message.
+      await new Promise((r) => setTimeout(r, 250));
+      const message = await provider.getMessage(accountId, messageId);
+      if (!message) {
+        return;
+      }
+      if (!event.sorted) {
+        if (message.folderIds?.length) {
+          // Without the roles the check below cannot tell a draft from a mailbox,
+          // so a failed fetch must not be treated as "safe to sort".
+          await ensureFolderRoles(accountId, provider);
+        }
+
+        if (!sitsInSystemFolder(accountId, message.folderIds)) {
+          await processNewMessage(message, accountId, folderId, provider);
+          if (options?.spilled) {
+            // Remember the sorting, so a failed push below is retried on its own.
+            await markSpilledEventSorted(accountId, messageId);
+          }
+        }
+      }
+
+      // Skip push for messages received before daemon startup (catch-up after
+      // restart), unless the event came back from the spill slot: that message
+      // arrived before the restart without getting its push.
+      const messageTs = new Date(message.date).getTime();
+      if (messageTs < daemonStartedAt && !options?.spilled) {
+        return;
+      }
+
+      const pushKey = `${accountId}:${message.id}`;
+      const reserved = await reservePushOnce(pushKey);
+      if (reserved) {
+        try {
+          logger.debug('[auto-sort-daemon] Sending push to:', accountEmail, 'subject:', message.subject);
+          await sendPushNotification({
+            accountId,
+            messageId: message.id,
+            subject: message.subject,
+            fromName: message.from.name || message.from.email,
+          });
+          await markPushSent(pushKey);
+          logger.debug('[auto-sort-daemon] Push sent OK:', message.id);
+        } catch (pushError) {
+          logger.error('[auto-sort-daemon] Push send FAILED:', pushError);
+          await releasePushLock(pushKey);
+          pushFailed = true;
+          throw pushError;
+        }
+      }
+    } catch (e) {
+      logger.error('[auto-sort-daemon] Failed to process new message:', {
+        accountId,
+        messageId,
+        folderId,
+        error: e instanceof Error ? e.message : String(e),
+      });
+
+      // A spilled event is dropped from disk only after the whole handler
+      // succeeded, so any failure is passed on and retried later; an in-memory
+      // event is given up on after a push or rate-limit failure.
+      if (pushFailed || isRateLimitError(e) || options?.spilled) {
+        throw e; // Re-throw to let queue processor handle it
+      }
+    }
+  };
+
+  messageHandlerStore().set(accountId, handleNewMessage);
+
+  // A previous process may have left spilled events behind; drain them now
+  // instead of waiting for the next new message.
+  void processQueue(accountId);
 
   const unsubscribe = provider.subscribeToUpdates(accountId, async (event) => {
     if (event.type !== 'message.new') {
@@ -566,65 +1030,22 @@ async function startWatchingAccount(accountId: string): Promise<void> {
       return;
     }
 
-    const role = folderRoleById.get(folderId);
+    const folders = folderCacheStore().get(accountId);
+    const role = folders?.rolesById.get(folderId);
     if (role && EXCLUDED_FOLDER_ROLES.has(role)) {
       return;
     }
 
-    const name = folderNameById.get(folderId);
+    const name = folders?.namesById.get(folderId);
     if (isDeletedFolderName(name)) {
       return;
     }
 
-    // Add to queue instead of processing immediately to avoid rate limiting
-    enqueueTask(accountId, async () => {
-      try {
-        // Small delay to let Stalwart finish indexing the message.
-        await new Promise((r) => setTimeout(r, 250));
-        const message = await provider.getMessage(accountId, messageId);
-        if (!message) {
-          return;
-        }
-        await processNewMessage(message, accountId, folderId, provider);
-
-        // Skip push for messages received before daemon startup (catch-up after restart).
-        const messageTs = new Date(message.date).getTime();
-        if (messageTs < daemonStartedAt) {
-          return;
-        }
-
-        const pushKey = `${accountId}:${message.id}`;
-        const reserved = await reservePushOnce(pushKey);
-        if (reserved) {
-          try {
-            logger.debug('[auto-sort-daemon] Sending push to:', accountEmail, 'subject:', message.subject);
-            await sendPushNotification({
-              accountId,
-              messageId: message.id,
-              subject: message.subject,
-              fromName: message.from.name || message.from.email,
-            });
-            await markPushSent(pushKey);
-            logger.debug('[auto-sort-daemon] Push sent OK:', message.id);
-          } catch (pushError) {
-            logger.error('[auto-sort-daemon] Push send FAILED:', pushError);
-            await releasePushLock(pushKey);
-            throw pushError;
-          }
-        }
-      } catch (e) {
-        logger.error('[auto-sort-daemon] Failed to process new message:', {
-          accountId,
-          messageId,
-          folderId,
-          error: e instanceof Error ? e.message : String(e),
-        });
-
-        // If we are rate-limited, the queue processor will handle the delay
-        if (isRateLimitError(e)) {
-          throw e; // Re-throw to let queue processor handle it
-        }
-      }
+    // Add to queue instead of processing immediately to avoid rate limiting.
+    // An event that does not fit is replayed once the queue drains, in order.
+    // A failure here must not surface as an unhandled rejection.
+    dispatchEvent(accountId, { messageId, folderId }).catch((error) => {
+      logger.error('[auto-sort-daemon] Failed to dispatch a new message event:', error);
     });
   });
 
@@ -640,7 +1061,25 @@ async function startAutoSortDaemon(): Promise<void> {
 
   logger.debug('[auto-sort-daemon] Starting auto-sort daemon...');
 
+  try {
+    const returned = await resetStuckProcessingJobs();
+    if (returned > 0) {
+      logger.warn(`[auto-sort-daemon] Returned ${returned} abandoned filter job(s) to the queue`);
+    }
+  } catch (error) {
+    logger.error('[auto-sort-daemon] Failed to reset abandoned filter jobs:', error);
+  }
+
+  // Each periodic task is guarded: a run that outlives its interval must not be
+  // started again on top of itself.
+  let refreshRunning = false;
   const refreshAccounts = async () => {
+    if (refreshRunning) {
+      logger.debug('[auto-sort-daemon] Skipping account refresh: previous run is still in progress');
+      return;
+    }
+    refreshRunning = true;
+
     try {
       const accountIds = new Set<string>();
 
@@ -683,8 +1122,12 @@ async function startAutoSortDaemon(): Promise<void> {
           logger.error('[auto-sort-daemon] Failed to start watcher for account:', accountId, e);
         }
       }
+
+      await refreshFolderCaches();
     } catch (e) {
       logger.error('[auto-sort-daemon] Failed to refresh accounts:', e);
+    } finally {
+      refreshRunning = false;
     }
   };
 
@@ -693,11 +1136,20 @@ async function startAutoSortDaemon(): Promise<void> {
   setInterval(refreshAccounts, 60_000);
 
   // Process pending filter jobs every 10 seconds
+  let jobsRunning = false;
   const processJobs = async () => {
+    if (jobsRunning) {
+      logger.debug('[auto-sort-daemon] Skipping job polling: previous run is still in progress');
+      return;
+    }
+    jobsRunning = true;
+
     try {
       await processJobQueue();
     } catch (error) {
       logger.error('[auto-sort-daemon] Error in job processing:', error);
+    } finally {
+      jobsRunning = false;
     }
   };
 
@@ -708,12 +1160,21 @@ async function startAutoSortDaemon(): Promise<void> {
   // Periodic full-scan fallback: every 10 minutes run rules over all folders
   // for all accounts. This catches messages that slipped through the real-time
   // subscription (e.g. messages delivered during a polling gap or timeout).
+  let fullScanRunning = false;
   const runFullScan = async () => {
+    if (fullScanRunning) {
+      logger.debug('[auto-sort-daemon] Skipping full scan: previous run is still in progress');
+      return;
+    }
+    fullScanRunning = true;
+
     try {
       const { processAutoSortRules } = await import('@/scripts/process-auto-sort-rules');
       await processAutoSortRules();
     } catch (error) {
       logger.error('[auto-sort-daemon] Error in periodic full-scan:', error);
+    } finally {
+      fullScanRunning = false;
     }
   };
 

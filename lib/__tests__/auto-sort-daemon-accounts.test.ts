@@ -25,6 +25,7 @@ vi.mock('@/lib/oauth-token-store', () => ({
 vi.mock('@/lib/storage', () => ({
   readStorage: mocks.readStorage,
   writeStorage: mocks.writeStorage,
+  withStorageLock: async (_keys: string[], fn: () => Promise<unknown>) => fn(),
   loadCredentials: mocks.loadCredentials,
 }));
 vi.mock('@/lib/get-provider', () => ({
@@ -37,6 +38,7 @@ vi.mock('@/lib/filter-job-queue', () => ({
   markJobCompleted: vi.fn(),
   markJobFailed: vi.fn(),
   cleanupOldJobs: vi.fn().mockResolvedValue(undefined),
+  resetStuckProcessingJobs: vi.fn().mockResolvedValue(0),
 }));
 vi.mock('@/lib/apply-auto-sort-rules', () => ({
   checkMessageMatchesRule: vi.fn(),

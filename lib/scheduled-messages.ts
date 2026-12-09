@@ -16,8 +16,12 @@ import { decryptData, readStorage, withStorageLock, writeStorage } from '@/lib/s
  * lost: the runner never retries it automatically. To resolve one, check the
  * Sent folder for the message, then set `status` back to `pending` to retry or
  * delete the entry to give up.
+ *
+ * `failed` means every automatic attempt was used up by errors that provably
+ * happened before the server saw the message. Setting its status back to
+ * `pending` retries it again.
  */
-export type ScheduledMessageStatus = 'pending' | 'sending' | 'sent' | 'needs_review';
+export type ScheduledMessageStatus = 'pending' | 'sending' | 'sent' | 'needs_review' | 'failed';
 
 export interface ScheduledMessage {
   id: string;
@@ -43,6 +47,10 @@ export interface ScheduledMessage {
     owner: string;
     startedAt: string;
   };
+  /** Attempts that failed before the server accepted the message. */
+  retryCount?: number;
+  /** Earliest time the next attempt may run; absent means right away. */
+  nextAttemptAt?: string;
   sentAt?: string;
   sentMessageId?: string;
   lastError?: string;
@@ -55,6 +63,30 @@ export type ScheduledMessages = Record<string, ScheduledMessage[]>;
  * interrupted send whose result is unknown.
  */
 export const SENDING_LEASE_MS = 10 * 60_000;
+
+/**
+ * Attempts a message gets before it is parked as `failed`.
+ *
+ * Without a limit, a message the server keeps rejecting is retried on every
+ * run for ever and floods the logs.
+ */
+export const MAX_SEND_ATTEMPTS = 5;
+
+/** Longest delay between two attempts of the same message. */
+const MAX_RETRY_DELAY_MS = 30 * 60_000;
+
+/**
+ * Delay before the next attempt, doubling with each failed one.
+ *
+ * Args:
+ *   retryCount: Number of attempts that already failed.
+ *
+ * Returns:
+ *   Milliseconds to wait before the next attempt.
+ */
+function retryDelayMs(retryCount: number): number {
+  return Math.min(60_000 * 2 ** Math.max(retryCount - 1, 0), MAX_RETRY_DELAY_MS);
+}
 
 function messageStatus(message: ScheduledMessage): ScheduledMessageStatus {
   return message.status ?? 'pending';
@@ -106,9 +138,12 @@ export async function claimScheduledMessage(
 
   await updateScheduledMessages((current) => {
     const message = current[accountId]?.find((item) => item.id === messageId);
+    const nextAttemptAt = message?.nextAttemptAt ? Date.parse(message.nextAttemptAt) : Number.NaN;
+    const backoffPending = Number.isFinite(nextAttemptAt) && nextAttemptAt > now.getTime();
     if (
       !message ||
       messageStatus(message) !== 'pending' ||
+      backoffPending ||
       new Date(message.sendAt).getTime() > now.getTime()
     ) {
       return current;
@@ -157,31 +192,55 @@ export async function markScheduledMessageSent(
 }
 
 /**
- * Returns a message to the queue after a failure that provably happened
- * before the server accepted it.
+ * Records an attempt that failed before the server accepted the message.
+ *
+ * The message is queued again with a growing delay while attempts remain, and
+ * parked as `failed` once they are used up.
  *
  * Args:
  *   accountId: Account that owns the message.
  *   messageId: Scheduled-message id.
  *   owner: Unique id of the run that held the claim.
  *   error: Short description stored for diagnostics.
+ *   now: Time the attempt failed, used for the next-attempt deadline.
+ *
+ * Returns:
+ *   Status the message was left in, or null when no row was updated.
  */
-export async function markScheduledMessagePending(
+export async function markScheduledMessageAttemptFailed(
   accountId: string,
   messageId: string,
   owner: string,
   error: string,
-): Promise<void> {
+  now: Date,
+): Promise<ScheduledMessageStatus | null> {
+  let status: ScheduledMessageStatus | null = null;
+
   await updateScheduledMessages((current) => {
     const message = current[accountId]?.find((item) => item.id === messageId);
     if (!message || message.status === 'sent' || message.attempt?.owner !== owner) {
       return current;
     }
-    message.status = 'pending';
+
+    const retryCount = (message.retryCount ?? 0) + 1;
+    message.retryCount = retryCount;
     message.lastError = error;
     delete message.attempt;
+
+    if (retryCount >= MAX_SEND_ATTEMPTS) {
+      message.status = 'failed';
+      delete message.nextAttemptAt;
+      status = 'failed';
+      return current;
+    }
+
+    message.status = 'pending';
+    message.nextAttemptAt = new Date(now.getTime() + retryDelayMs(retryCount)).toISOString();
+    status = 'pending';
     return current;
   });
+
+  return status;
 }
 
 /**

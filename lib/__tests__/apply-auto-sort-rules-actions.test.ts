@@ -1,0 +1,170 @@
+/**
+ * Rule matching and rule actions: the wildcard matcher must stay linear on
+ * hostile patterns, and the message operations must cover every action the
+ * editor offers.
+ */
+
+import { describe, expect, it, vi } from 'vitest';
+import { applyRuleActions, checkMessageMatchesRule } from '@/lib/apply-auto-sort-rules';
+import type { AutoSortRule, MessageListItem } from '@/lib/types';
+
+/**
+ * Builds a message list item with the given subject.
+ *
+ * Args:
+ *   subject: Subject line the conditions are tested against.
+ *
+ * Returns:
+ *   The message handed to the matcher.
+ */
+function message(subject: string): MessageListItem {
+  return {
+    id: 'msg-1',
+    from: { email: 'sender@example.test', name: 'Sender' },
+    to: [{ email: 'me@example.test' }],
+    subject,
+    snippet: '',
+    date: new Date('2026-01-01T00:00:00.000Z'),
+    flags: { unread: false, starred: false, important: false, hasAttachments: false },
+    size: 1024,
+  };
+}
+
+/**
+ * Builds an enabled rule with one condition and no actions.
+ *
+ * Args:
+ *   condition: Condition the matcher evaluates.
+ *
+ * Returns:
+ *   The rule handed to the matcher.
+ */
+function matchingRule(condition: AutoSortRule['conditions']['conditions'][number]): AutoSortRule {
+  return {
+    id: 'rule-1',
+    name: 'Rule',
+    enabled: true,
+    conditions: { logic: 'AND', conditions: [condition] },
+    actions: [],
+    priority: 1,
+    createdAt: new Date(),
+    updatedAt: new Date(),
+  };
+}
+
+/**
+ * Builds a rule whose actions are applied to a message.
+ *
+ * Args:
+ *   actions: Actions of the rule.
+ *
+ * Returns:
+ *   The rule handed to `applyRuleActions`.
+ */
+function actionRule(actions: AutoSortRule['actions']): AutoSortRule {
+  return {
+    id: 'rule-1',
+    name: 'Rule',
+    enabled: true,
+    conditions: { logic: 'AND', conditions: [] },
+    actions,
+    priority: 1,
+    createdAt: new Date(),
+    updatedAt: new Date(),
+  };
+}
+
+describe('checkMessageMatchesRule wildcard matching', () => {
+  const provider = {} as never;
+
+  it('matches case-insensitively across the whole subject', async () => {
+    const rule = matchingRule({ field: 'subject', operator: 'matches', value: 'invoice-*-2026?' });
+
+    await expect(checkMessageMatchesRule(message('Invoice-0042-2026a'), rule, provider, 'acc', 'inbox')).resolves.toBe(true);
+    await expect(checkMessageMatchesRule(message('Invoice-0042-2025a'), rule, provider, 'acc', 'inbox')).resolves.toBe(false);
+  });
+
+  it('treats an asterisk in the text as text, not as the pattern star', async () => {
+    const suffixRule = matchingRule({ field: 'subject', operator: 'matches', value: '*a' });
+    await expect(checkMessageMatchesRule(message('*ba'), suffixRule, provider, 'acc', 'inbox')).resolves.toBe(true);
+    await expect(checkMessageMatchesRule(message('ba'), suffixRule, provider, 'acc', 'inbox')).resolves.toBe(true);
+
+    const starOnlyRule = matchingRule({ field: 'subject', operator: 'matches', value: '*' });
+    await expect(checkMessageMatchesRule(message('*more'), starOnlyRule, provider, 'acc', 'inbox')).resolves.toBe(true);
+  });
+
+  it('treats regex metacharacters as literal text', async () => {
+    const rule = matchingRule({ field: 'subject', operator: 'matches', value: 'a.b(c)' });
+
+    await expect(checkMessageMatchesRule(message('a.b(c)'), rule, provider, 'acc', 'inbox')).resolves.toBe(true);
+    await expect(checkMessageMatchesRule(message('axb(c)'), rule, provider, 'acc', 'inbox')).resolves.toBe(false);
+  });
+
+  it('stays fast on a pattern built from repeated stars', async () => {
+    const rule = matchingRule({
+      field: 'subject',
+      operator: 'matches',
+      value: `${'*a'.repeat(60)}*b`,
+    });
+    const hostile = 'a'.repeat(5000);
+
+    const startedAt = performance.now();
+    const matched = await checkMessageMatchesRule(message(hostile), rule, provider, 'acc', 'inbox');
+    const elapsed = performance.now() - startedAt;
+
+    expect(matched).toBe(false);
+    expect(elapsed).toBeLessThan(1000);
+  });
+});
+
+describe('applyRuleActions', () => {
+  it('deletes the message through the provider', async () => {
+    const provider = {
+      bulkUpdateMessages: vi.fn().mockResolvedValue(undefined),
+      getFolders: vi.fn(),
+    };
+
+    await applyRuleActions('msg-1', actionRule([{ type: 'delete' }]), provider as never, 'acc');
+
+    expect(provider.bulkUpdateMessages).toHaveBeenCalledWith('acc', {
+      ids: ['msg-1'],
+      action: 'delete',
+    });
+  });
+
+  it('resolves a system folder role to the real folder id', async () => {
+    const provider = {
+      bulkUpdateMessages: vi.fn().mockResolvedValue(undefined),
+      getFolders: vi.fn().mockResolvedValue([{ id: 'folder-spam', name: 'Spam', role: 'spam', unreadCount: 0 }]),
+    };
+
+    await applyRuleActions('msg-1', actionRule([{ type: 'move', folderId: 'spam' }]), provider as never, 'acc');
+
+    expect(provider.bulkUpdateMessages).toHaveBeenCalledWith('acc', {
+      ids: ['msg-1'],
+      action: 'move',
+      payload: { folderId: 'folder-spam' },
+    });
+  });
+
+  it('does not look folders up for a concrete folder id', async () => {
+    const provider = {
+      bulkUpdateMessages: vi.fn().mockResolvedValue(undefined),
+      getFolders: vi.fn().mockResolvedValue([]),
+    };
+
+    await applyRuleActions(
+      'msg-1',
+      actionRule([{ type: 'moveToFolder', folderId: 'folder-invoices' }]),
+      provider as never,
+      'acc'
+    );
+
+    expect(provider.getFolders).not.toHaveBeenCalled();
+    expect(provider.bulkUpdateMessages).toHaveBeenCalledWith('acc', {
+      ids: ['msg-1'],
+      action: 'move',
+      payload: { folderId: 'folder-invoices' },
+    });
+  });
+});

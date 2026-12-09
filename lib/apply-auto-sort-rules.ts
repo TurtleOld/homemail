@@ -184,6 +184,54 @@ async function checkMessageMatchesCondition(
   }
 }
 
+/**
+ * Matches `text` against a wildcard pattern where `*` stands for any run of
+ * characters and `?` for exactly one.
+ *
+ * The loop keeps a single backtrack point, so a pattern made of many `*`
+ * cannot drive exponential backtracking the way a translated regexp can.
+ * `*` is taken as a wildcard before anything else: a text that itself
+ * contains an asterisk must not be matched against the star literally.
+ *
+ * Args:
+ *   text: Text to test, compared case-insensitively.
+ *   pattern: Wildcard pattern from the rule condition.
+ *
+ * Returns:
+ *   True when the pattern matches the whole text.
+ */
+function matchesWildcard(text: string, pattern: string): boolean {
+  const lowerText = text.toLowerCase();
+  const lowerPattern = pattern.toLowerCase();
+
+  let textIndex = 0;
+  let patternIndex = 0;
+  let starIndex = -1;
+  let starTextIndex = 0;
+
+  while (textIndex < lowerText.length) {
+    const patternChar = patternIndex < lowerPattern.length ? lowerPattern[patternIndex] : undefined;
+
+    if (patternChar === '*') {
+      starIndex = patternIndex++;
+      starTextIndex = textIndex;
+    } else if (patternChar !== undefined && (patternChar === '?' || patternChar === lowerText[textIndex])) {
+      textIndex++;
+      patternIndex++;
+    } else if (starIndex !== -1) {
+      patternIndex = starIndex + 1;
+      textIndex = ++starTextIndex;
+    } else {
+      return false;
+    }
+  }
+
+  while (patternIndex < lowerPattern.length && lowerPattern[patternIndex] === '*') {
+    patternIndex++;
+  }
+  return patternIndex === lowerPattern.length;
+}
+
 function checkStringMatch(text: string, operator: string, value: string | string[]): boolean {
   const searchText = Array.isArray(value) ? value.join(' ') : value;
   const lowerText = text.toLowerCase();
@@ -199,16 +247,7 @@ function checkStringMatch(text: string, operator: string, value: string | string
     case 'endsWith':
       return lowerText.endsWith(lowerValue);
     case 'matches':
-      try {
-        // Escape all regex special chars first, then restore * as .* and ? as .
-        const escaped = searchText.replace(/[.+^${}()|[\]\\]/g, '\\$&');
-        const pattern = escaped.replace(/\*/g, '.*').replace(/\?/g, '.');
-        const regex = new RegExp(`^${pattern}$`, 'i');
-        return regex.test(text);
-      } catch (error) {
-        console.error('[apply-auto-sort-rules] Regex error:', error, { pattern: searchText, text });
-        return false;
-      }
+      return matchesWildcard(text, searchText);
     case 'in':
       if (Array.isArray(value)) {
         return value.some((v) => lowerText.includes(v.toLowerCase()));
@@ -224,6 +263,43 @@ function checkStringMatch(text: string, operator: string, value: string | string
   }
 }
 
+const SYSTEM_FOLDER_ROLE_IDS = new Set(['inbox', 'sent', 'drafts', 'trash', 'spam', 'archive']);
+
+/**
+ * Resolves a folder id that may be the role of a system folder.
+ *
+ * Rules saved from the UI can carry `inbox`/`trash`/… instead of a mailbox id.
+ * Only role-like ids cost a folder lookup, so the common case stays free.
+ *
+ * Args:
+ *   provider: Provider of the account the message belongs to.
+ *   accountId: Account whose folders are looked up.
+ *   folderId: Folder id or system folder role.
+ *
+ * Returns:
+ *   The real folder id, or the input when nothing matches.
+ */
+async function resolveFolderId(
+  provider: MailProvider,
+  accountId: string,
+  folderId: string
+): Promise<string> {
+  if (!SYSTEM_FOLDER_ROLE_IDS.has(folderId)) {
+    return folderId;
+  }
+  const folders = await provider.getFolders(accountId);
+  return folders.find((f) => f.role === folderId)?.id ?? folderId;
+}
+
+/**
+ * Applies every action of a rule to one message, in order.
+ *
+ * Args:
+ *   messageId: Message the rule matched.
+ *   rule: Rule whose actions are applied.
+ *   provider: Provider of the account the message belongs to.
+ *   accountId: Account that owns the message.
+ */
 export async function applyRuleActions(
   messageId: string,
   rule: AutoSortRule,
@@ -239,11 +315,20 @@ export async function applyRuleActions(
 
       switch (action.type) {
         case 'moveToFolder':
+        case 'move': {
+          const folderId = action.folderId ?? action.payload?.folderId;
+          if (!folderId) {
+            break;
+          }
           await provider.bulkUpdateMessages(accountId, {
             ids: [messageId],
             action: 'move',
-            payload: { folderId: action.folderId },
+            payload: { folderId: await resolveFolderId(provider, accountId, folderId) },
           });
+          break;
+        }
+        case 'delete':
+          await provider.bulkUpdateMessages(accountId, { ids: [messageId], action: 'delete' });
           break;
         case 'markRead':
           await provider.updateMessageFlags(accountId, messageId, { unread: false });

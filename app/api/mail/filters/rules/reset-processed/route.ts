@@ -1,8 +1,6 @@
 import { NextResponse } from 'next/server';
 import { getSession } from '@/lib/session';
-import { writeStorage } from '@/lib/storage';
-
-const PROCESSED_MESSAGES_KEY = 'autoSortProcessedMessages';
+import { clearProcessedMessages } from '@/lib/auto-sort-processed-cache';
 
 export async function POST() {
   try {
@@ -11,7 +9,7 @@ export async function POST() {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
 
-    await writeStorage(PROCESSED_MESSAGES_KEY, {});
+    await clearProcessedMessages(session.accountId);
     console.log(`[filter-rules/reset-processed] Cache cleared for account ${session.accountId}`);
 
     return NextResponse.json({ success: true });

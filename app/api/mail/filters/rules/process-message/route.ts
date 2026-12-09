@@ -1,8 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSession } from '@/lib/session';
 import { getMailProviderForAccount } from '@/lib/get-provider';
-import { checkMessageMatchesRule, applyRuleActions } from '@/lib/apply-auto-sort-rules';
-import { loadRules } from '@/lib/filter-rules-store';
+import { processNewMessage } from '@/lib/process-new-message';
+
+const EXCLUDED_FOLDER_ROLES = new Set(['sent', 'trash', 'drafts']);
 
 export async function POST(request: NextRequest) {
   try {
@@ -13,7 +14,7 @@ export async function POST(request: NextRequest) {
     }
 
     const body = await request.json();
-    const { messageId, folderId } = body;
+    const { messageId } = body;
 
     if (!messageId) {
       return NextResponse.json({ error: 'Message ID required' }, { status: 400 });
@@ -21,55 +22,32 @@ export async function POST(request: NextRequest) {
 
     const provider = getMailProviderForAccount(session.accountId);
 
-    await new Promise((resolve) => setTimeout(resolve, 100));
-    
     const message = await provider.getMessage(session.accountId, messageId);
     if (!message) {
       return NextResponse.json({ error: 'Message not found' }, { status: 404 });
     }
 
-    const rules = (await loadRules(session.accountId)).filter((r) => r.enabled);
-    const targetFolderId = folderId || 'inbox';
-
-    let appliedCount = 0;
-    for (let i = 0; i < rules.length; i++) {
-      const rule = rules[i];
-      try {
-        if (i > 0) {
-          await new Promise((resolve) => setTimeout(resolve, 100));
-        }
-        
-        const matches = await checkMessageMatchesRule(
-          message,
-          rule,
-          provider,
-          session.accountId,
-          targetFolderId
-        );
-
-        if (matches) {
-          console.error(`[process-message] Message ${messageId} matches rule ${rule.name}, applying actions...`);
-          await applyRuleActions(messageId, rule, provider, session.accountId);
-          appliedCount++;
-          break;
-        }
-      } catch (error) {
-        console.error(`[process-message] Error processing rule ${rule.name} for message ${messageId}:`, error);
-        if (error instanceof Error && error.message.includes('Too Many Requests')) {
-          await new Promise((resolve) => setTimeout(resolve, 2000));
-        }
-      }
+    // Only the mailboxes the server reports are trusted. A folder supplied by
+    // the caller could hide the fact that the message is a draft or a sent
+    // copy, and a delete rule would then remove it.
+    const folderIds = message.folderIds ?? [];
+    if (folderIds.length === 0) {
+      return NextResponse.json({ error: 'Message folder unknown' }, { status: 400 });
     }
-    
-    console.error('[process-message] Processed message:', {
-      messageId,
-      folderId: targetFolderId,
-      rulesCount: rules.length,
-      appliedCount,
-      from: message.from.email,
+
+    const folders = await provider.getFolders(session.accountId);
+    const isExcluded = folderIds.some((folderId) => {
+      const role = folders.find((folder) => folder.id === folderId)?.role;
+      return role !== undefined && EXCLUDED_FOLDER_ROLES.has(role);
     });
 
-    return NextResponse.json({ applied: appliedCount });
+    if (isExcluded) {
+      return NextResponse.json({ success: true, skipped: true });
+    }
+
+    await processNewMessage(message, session.accountId, folderIds[0], provider);
+
+    return NextResponse.json({ success: true });
   } catch (error) {
     console.error('[process-message] Error processing message:', error);
     return NextResponse.json(
