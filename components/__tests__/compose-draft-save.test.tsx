@@ -7,7 +7,7 @@
  */
 
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import type { Draft } from '@/lib/types';
 
 const editorState = vi.hoisted(() => ({ html: '<p>Hello</p>' }));
@@ -129,11 +129,17 @@ async function attachFile(name: string, content = 'hello') {
   const file = new File([content], name, { type: 'text/plain' });
   Object.defineProperty(input, 'files', { value: [file], configurable: true });
 
-  await act(async () => {
-    fireEvent.change(input);
-    // FileReader settles in a task, not in a microtask.
-    await new Promise((resolve) => setTimeout(resolve, 0));
+  fireEvent.change(input);
+  // jsdom's FileReader reports `load` from the inner of two `setImmediate`s, which
+  // runs in a different event-loop phase than a zero-delay timer, so no fixed number
+  // of turns is safe. Wait for the chip the composer renders once the read settles.
+  await waitFor(() => {
+    expect(screen.getByText(name)).toBeInTheDocument();
   });
+  // The composer publishes its attachments to `draftStateRef` in a passive effect,
+  // which flushes after the commit that rendered that chip. A save starting now would
+  // read the ref without the file, so drain the pending effects before interacting.
+  await act(async () => {});
 }
 
 async function flush() {
