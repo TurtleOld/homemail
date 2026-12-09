@@ -1,6 +1,7 @@
 import { DeviceFlowClient, type TokenResponse } from './oauth-device-flow';
 import { OAuthTokenStore, withAccountTokenLock, type StoredToken } from './oauth-token-store';
 import { JMAPClient } from '../providers/stalwart-jmap/jmap-client';
+import { logger } from './logger';
 
 // Refresh tokens rotate on redemption (RFC 6749 §6); since a new
 // OAuthJMAPClient is created per call, this dedupes concurrent refreshes
@@ -275,20 +276,58 @@ export class OAuthJMAPClient {
     if (!token) return;
 
     try {
-      // One deadline covers discovery and the revocation request, so the two
+      // One deadline covers discovery and every revocation request, so the
       // calls together stay inside the account lock's own timeout.
       const signal = AbortSignal.timeout(OAUTH_REQUEST_TIMEOUT_MS);
       const discovery = await this.deviceFlow.getDiscovery(signal);
-      // RFC 7009 revocation endpoint — try standard path first, fall back to token_endpoint base
-      const revocationUrl = (discovery as any).revocation_endpoint
-        || discovery.token_endpoint.replace(/\/token$/, '/revoke');
+      // Only revoke where the server says it can: posting the token to a guessed
+      // path would send it to an endpoint that does not exist (Stalwart 0.15/0.16
+      // advertises no revocation endpoint at all).
+      const revocationUrl = discovery.revocation_endpoint;
+      if (!revocationUrl) {
+        logger.info('[OAuth] Server advertises no revocation endpoint, skipping token revocation');
+        return;
+      }
 
+      // RFC 7009 revokes one token per request, and revoking the access token
+      // leaves the refresh token — and so the mailbox — usable at the server.
+      const revocations: Array<[string, string]> = [[token.accessToken, 'access_token']];
+      if (token.refreshToken) {
+        revocations.push([token.refreshToken, 'refresh_token']);
+      }
+
+      // Each revocation stands on its own: a network error or a 4xx on one must
+      // not skip the other, so both are awaited to completion.
+      await Promise.allSettled(
+        revocations.map(([value, hint]) => this.revokeSingleToken(revocationUrl, value, hint, signal))
+      );
+    } catch {
+      // Best-effort: log but don't block logout
+    }
+  }
+
+  /**
+   * Send one token to the revocation endpoint and report a failed attempt.
+   *
+   * Args:
+   *   revocationUrl: RFC 7009 endpoint of the authorization server.
+   *   token: Token value to revoke.
+   *   hint: RFC 7009 token_type_hint for that value.
+   *   signal: Deadline shared with the caller.
+   */
+  private async revokeSingleToken(
+    revocationUrl: string,
+    token: string,
+    hint: string,
+    signal: AbortSignal
+  ): Promise<void> {
+    try {
       const body = new URLSearchParams();
-      body.append('token', token.accessToken);
-      body.append('token_type_hint', 'access_token');
+      body.append('token', token);
+      body.append('token_type_hint', hint);
       body.append('client_id', this.config.clientId);
 
-      await fetch(revocationUrl, {
+      const response = await fetch(revocationUrl, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/x-www-form-urlencoded',
@@ -297,8 +336,16 @@ export class OAuthJMAPClient {
         body: body.toString(),
         signal,
       });
-    } catch {
-      // Best-effort: log but don't block logout
+
+      if (!response.ok) {
+        // The token stays valid at the server, which is worth knowing.
+        logger.warn('[OAuth] Token revocation rejected', { hint, status: response.status });
+      }
+    } catch (error) {
+      logger.warn('[OAuth] Token revocation failed', {
+        hint,
+        message: error instanceof Error ? error.message : String(error),
+      });
     }
   }
 

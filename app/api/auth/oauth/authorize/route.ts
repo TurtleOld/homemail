@@ -1,7 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { OAuthDiscovery } from '@/lib/oauth-discovery';
 import { generateCodeVerifier, generateCodeChallenge, generateState, buildAuthorizationUrl } from '@/lib/oauth-pkce';
-import { storeOAuthState, findRecentStateByIp } from '@/lib/oauth-state-store';
+import { storeOAuthState } from '@/lib/oauth-state-store';
+import { setOAuthStateCookie } from '@/lib/oauth-state-cookie';
 import { logger } from '@/lib/logger';
 import { getClientIp } from '@/lib/client-ip';
 import { checkRateLimit } from '@/lib/rate-limit';
@@ -13,12 +14,12 @@ function uniqueUrls(urls: Array<string | undefined | null>): string[] {
 
 /**
  * GET /api/auth/oauth/authorize
- * 
+ *
  * Initiates OAuth 2.1 Authorization Code Flow with PKCE
  * Redirects user to Stalwart authorization endpoint
- * 
- * Note: No CSRF validation needed for GET requests.
- * Security is ensured through PKCE (code_challenge/code_verifier) and state parameter.
+ *
+ * The state is also stored in a browser cookie: the callback can then tell that
+ * the flow was started by the same browser that finishes it.
  */
 export async function GET(request: NextRequest) {
   const ip = getClientIp(request);
@@ -35,13 +36,6 @@ export async function GET(request: NextRequest) {
   }
 
   try {
-    // 0. Deduplication: check if this IP already has a recent authorize request
-    const existingUrl = await findRecentStateByIp(ip);
-    if (existingUrl) {
-      logger.info('[OAuth Authorize] Reusing recent authorization URL for same IP (duplicate request)', { ip });
-      return NextResponse.redirect(existingUrl);
-    }
-
     // 1. Get configuration from environment (NEVER hardcode!)
     const baseUrl = process.env.STALWART_BASE_URL || 'http://stalwart:8080';
     const publicUrl = process.env.STALWART_PUBLIC_URL;
@@ -118,7 +112,6 @@ export async function GET(request: NextRequest) {
     const state = generateState();
 
     logger.info('[OAuth Authorize] Generated PKCE parameters', {
-      state: state.substring(0, 8) + '...',
       verifierLength: codeVerifier.length,
       challengeLength: codeChallenge.length,
     });
@@ -137,11 +130,10 @@ export async function GET(request: NextRequest) {
       codeChallenge,
     });
 
-    // 6. Store state + verifier (encrypted, temporary) with IP and URL for deduplication
-    await storeOAuthState(state, codeVerifier, {
-      clientIp: ip,
-      authorizationUrl: authorizationUrl.toString(),
-    });
+    // 6. Store state + verifier (encrypted, temporary) and bind the state to
+    // this browser, so only it can complete the flow.
+    await storeOAuthState(state, codeVerifier);
+    await setOAuthStateCookie(state);
 
     logger.info('[OAuth Authorize] Authorization URL generated', {
       endpoint: endpoints.authorization_endpoint,

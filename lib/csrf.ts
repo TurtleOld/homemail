@@ -1,4 +1,5 @@
 import { logger } from './logger';
+import { getPublicBaseUrl } from './public-url';
 
 const CSRF_COOKIE_NAME = 'csrf_token';
 const CSRF_HEADER_NAME = 'x-csrf-token';
@@ -38,6 +39,73 @@ function constantTimeEqual(a: string, b: string): boolean {
   return mismatch === 0;
 }
 
+/**
+ * Origin of an absolute URL.
+ *
+ * Args:
+ *   value: URL to read the origin from.
+ *
+ * Returns:
+ *   Its scheme, host and port, or null when the value does not parse.
+ */
+function originOf(value: string): string | null {
+  try {
+    return new URL(value).origin;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Origins this deployment accepts as its own.
+ *
+ * The public base URL already accounts for TRUST_PROXY and rejects a broken
+ * host, so comparing whole origins keeps a lookalike scheme or port out without
+ * trusting a header the client can set.
+ *
+ * Args:
+ *   request: Request being validated.
+ *
+ * Returns:
+ *   The public origin of this deployment plus every configured extra origin.
+ */
+function allowedOrigins(request: Request): Set<string> {
+  const allowed = new Set<string>();
+
+  const publicOrigin = originOf(getPublicBaseUrl(request));
+  if (publicOrigin) {
+    allowed.add(publicOrigin);
+  }
+
+  // Extra hosts are configured without a scheme, so both have to be accepted.
+  const extraHosts = (process.env.ALLOWED_ORIGIN_HOSTS || '')
+    .split(',')
+    .map((value) => value.trim())
+    .filter(Boolean);
+
+  for (const host of extraHosts) {
+    const origins = host.includes('://')
+      ? [originOf(host)]
+      : [originOf(`https://${host}`), originOf(`http://${host}`)];
+    for (const origin of origins) {
+      if (origin) {
+        allowed.add(origin);
+      }
+    }
+  }
+
+  return allowed;
+}
+
+/**
+ * Validate that a request comes from this application.
+ *
+ * Args:
+ *   request: Request to validate.
+ *
+ * Returns:
+ *   True when the request carries no origin/referer of a foreign site.
+ */
 export function validateOrigin(request: Request): boolean {
   if (process.env.NODE_ENV === 'development') {
     return true;
@@ -57,58 +125,16 @@ export function validateOrigin(request: Request): boolean {
 
   const origin = request.headers.get('origin');
   const referer = request.headers.get('referer');
-  const hostHeader = request.headers.get('host');
-  const forwardedHost = request.headers.get('x-forwarded-host');
-  const forwardedProto = request.headers.get('x-forwarded-proto');
-
-  const requestHost = (forwardedHost || hostHeader || '').split(',')[0]?.trim().split(':')[0] || '';
-
-  const appUrlHost = (() => {
-    const appUrl = process.env.NEXT_PUBLIC_APP_URL;
-    if (!appUrl) {
-      return null;
-    }
-    try {
-      return new URL(appUrl).hostname;
-    } catch {
-      return null;
-    }
-  })();
-
-  const allowedHosts = new Set<string>();
-  if (requestHost) {
-    allowedHosts.add(requestHost);
-  }
-  if (appUrlHost) {
-    allowedHosts.add(appUrlHost);
-  }
-  const allowedExtra = (process.env.ALLOWED_ORIGIN_HOSTS || '')
-    .split(',')
-    .map((v) => v.trim())
-    .filter(Boolean);
-  for (const h of allowedExtra) {
-    allowedHosts.add(h);
-  }
 
   if (!origin && !referer) {
     return false;
   }
-  if (allowedHosts.size === 0) {
-    return false;
-  }
 
-  const proto = (forwardedProto || '').split(',')[0]?.trim();
+  const allowed = allowedOrigins(request);
 
   const isAllowedUrl = (value: string) => {
-    try {
-      const url = new URL(value);
-      if (proto && url.protocol.replace(':', '') !== proto) {
-        return false;
-      }
-      return allowedHosts.has(url.hostname);
-    } catch {
-      return false;
-    }
+    const candidate = originOf(value);
+    return candidate !== null && allowed.has(candidate);
   };
 
   if (origin && !isAllowedUrl(origin)) {

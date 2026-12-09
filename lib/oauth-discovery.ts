@@ -2,6 +2,7 @@ export interface OAuthDiscoveryResponse {
   issuer: string;
   device_authorization_endpoint?: string;
   token_endpoint: string;
+  revocation_endpoint?: string;
   authorization_endpoint?: string;
   introspection_endpoint?: string;
   grant_types_supported?: string[];

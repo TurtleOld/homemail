@@ -11,6 +11,7 @@
 import { describe, it, expect, vi, beforeAll } from 'vitest';
 import path from 'node:path';
 import os from 'node:os';
+import { isSafeRedirectPath } from '../safe-redirect';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // P0-1: Storage key path traversal
@@ -253,14 +254,6 @@ describe('P0-8: safeMime', () => {
 // P0-9: Open-redirect guard
 // ─────────────────────────────────────────────────────────────────────────────
 
-// Same logic as middleware.ts isSafeRedirectPath — inline for fast unit test.
-function isSafeRedirectPath(value: string): boolean {
-  if (!value) return false;
-  if (!value.startsWith('/') || value.startsWith('//')) return false;
-  if (/^[a-zA-Z][a-zA-Z0-9+\-.]*:/.test(value)) return false;
-  return true;
-}
-
 describe('P0-9: isSafeRedirectPath', () => {
   it('allows safe relative paths', () => {
     expect(isSafeRedirectPath('/ru/mail')).toBe(true);
@@ -288,5 +281,17 @@ describe('P0-9: isSafeRedirectPath', () => {
 
   it('rejects empty string', () => {
     expect(isSafeRedirectPath('')).toBe(false);
+  });
+
+  it('rejects a backslash path a URL parser would turn into //host', () => {
+    expect(isSafeRedirectPath('/\\evil.com')).toBe(false);
+    expect(isSafeRedirectPath('/\\evil.test/mail')).toBe(false);
+  });
+
+  it('rejects control characters a URL parser would strip into //host', () => {
+    expect(isSafeRedirectPath('/\t/evil.test')).toBe(false);
+    expect(isSafeRedirectPath('/\n/evil.test')).toBe(false);
+    expect(isSafeRedirectPath('/ru/mail\u0000')).toBe(false);
+    expect(isSafeRedirectPath('/ru/mail\u007f')).toBe(false);
   });
 });

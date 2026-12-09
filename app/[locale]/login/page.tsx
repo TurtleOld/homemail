@@ -7,6 +7,7 @@ import { Input } from '@/components/ui/input';
 import { toast } from 'sonner';
 import { useTranslations } from 'next-intl';
 import { LoaderCircle, Mail, ShieldCheck } from 'lucide-react';
+import { isSafeRedirectPath } from '@/lib/safe-redirect';
 
 function LoginForm() {
   const router = useRouter();
@@ -17,7 +18,11 @@ function LoginForm() {
   const [authMode, setAuthMode] = useState<'basic' | 'oauth'>('oauth');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
-  const redirect = searchParams.get('redirect') || `/${locale}/mail`;
+  const requestedRedirect = searchParams.get('redirect');
+  const redirect =
+    requestedRedirect && isSafeRedirectPath(requestedRedirect)
+      ? requestedRedirect
+      : `/${locale}/mail`;
   const t = useTranslations('login');
 
   useEffect(() => {

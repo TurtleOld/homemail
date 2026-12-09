@@ -198,7 +198,21 @@ OAUTH_CLIENT_ID=your-oauth-client-id
 NODE_ENV=production
 PORT=3000
 NEXT_PUBLIC_APP_URL=https://your-domain.com
+
+# Reverse proxy (nginx/Traefik) выставляет X-Forwarded-*
+TRUST_PROXY=true
 ```
+
+`TRUST_PROXY=true` нужен, когда перед приложением стоит reverse proxy: только
+тогда `X-Forwarded-For` / `X-Real-Ip` используются для определения IP клиента
+(rate limit, журнал безопасности), а `X-Forwarded-Host` / `X-Forwarded-Proto` —
+для публичных ссылок. Если приложение доступно напрямую, переменную надо
+оставить незаданной: заголовки прокси игнорируются, а все запросы попадают в
+одну корзину rate limit с адресом `unknown`.
+
+`NEXT_PUBLIC_APP_URL` задаёт публичный базовый адрес и имеет приоритет над
+заголовками прокси: без него редиректы после входа могут указывать на
+внутренний адрес контейнера.
 
 ## Мониторинг
 

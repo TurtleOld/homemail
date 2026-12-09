@@ -8,9 +8,13 @@ import { resolveActualAccountId } from '@/lib/jmap-account-id';
 import { createSession, getSession } from '@/lib/session';
 import { getAccountSettings } from '@/lib/settings-store';
 import { logger } from '@/lib/logger';
-import { getClientIp } from '@/lib/client-ip';
 import { SecurityLogger } from '@/lib/security-logger';
 import { buildPublicUrl } from '@/lib/public-url';
+import {
+  clearOAuthStateCookie,
+  getOAuthStateCookie,
+  isOAuthStateCookieMatch,
+} from '@/lib/oauth-state-cookie';
 
 /**
  * Read the user's preferred locale from their saved settings.
@@ -36,8 +40,55 @@ const callbackSchema = z.object({
   code: z.string().min(1),
   state: z.string().min(1),
   error: z.string().nullish(),
-  error_description: z.string().nullish(),
 });
+
+// RFC 6749 §4.1.2.1 and §5.2 error codes. Anything else is provider noise that
+// must not reach the logs verbatim.
+const KNOWN_OAUTH_ERRORS = new Set([
+  'invalid_request',
+  'unauthorized_client',
+  'access_denied',
+  'unsupported_response_type',
+  'invalid_scope',
+  'server_error',
+  'temporarily_unavailable',
+  'invalid_grant',
+  'invalid_client',
+]);
+
+const UNKNOWN_OAUTH_ERROR = 'unknown_oauth_error';
+
+/**
+ * Map a provider-supplied error code onto the fixed allowlist.
+ *
+ * Args:
+ *   value: Error code from the query string or the token response body.
+ *
+ * Returns:
+ *   The code itself when it is a standard one, `unknown_oauth_error` otherwise.
+ */
+function normalizeOAuthErrorCode(value: unknown): string {
+  return typeof value === 'string' && KNOWN_OAUTH_ERRORS.has(value)
+    ? value
+    : UNKNOWN_OAUTH_ERROR;
+}
+
+/**
+ * Read the error code from a failed token response.
+ *
+ * Only the allowlisted code is kept: the rest of the body can echo the request
+ * back with the code and the PKCE verifier in it.
+ *
+ * Args:
+ *   response: Failed response from the token endpoint.
+ *
+ * Returns:
+ *   A standard OAuth error code, or `unknown_oauth_error`.
+ */
+async function readTokenErrorCode(response: Response): Promise<string> {
+  const body = (await response.json().catch(() => null)) as { error?: unknown } | null;
+  return normalizeOAuthErrorCode(body?.error);
+}
 
 /**
  * GET /api/auth/oauth/callback
@@ -54,14 +105,13 @@ const callbackSchema = z.object({
  * 6. Backend responds with 302 redirect to /mail
  */
 export async function GET(request: NextRequest) {
-  const ip = getClientIp(request);
   const searchParams = request.nextUrl.searchParams;
 
   try {
-    // 1. Log full callback request for debugging
+    // 1. Log the request for debugging without the query string: it carries the
+    // authorization code and the state, which must never reach the logs.
     logger.info('[OAuth Callback] Received callback request', {
-      url: request.url,
-      searchString: request.nextUrl.search,
+      pathname: request.nextUrl.pathname,
     });
 
     // 2. Parse and validate query parameters
@@ -69,7 +119,6 @@ export async function GET(request: NextRequest) {
       code: searchParams.get('code'),
       state: searchParams.get('state'),
       error: searchParams.get('error'),
-      error_description: searchParams.get('error_description'),
     };
 
     logger.info('[OAuth Callback] Parsed parameters', {
@@ -80,13 +129,25 @@ export async function GET(request: NextRequest) {
       stateLength: rawParams.state?.length || 0,
     });
 
+    // The cookie proves this browser started the flow: a state that arrived
+    // without it was produced for someone else. It is read, never consumed
+    // here, so a foreign callback cannot cancel a flow running in another tab.
+    const cookieState = await getOAuthStateCookie();
+    const stateMatches = isOAuthStateCookieMatch(cookieState, rawParams.state ?? '');
+
     // Handle OAuth errors from Stalwart
     if (rawParams.error) {
+      const providerError = normalizeOAuthErrorCode(rawParams.error);
       logger.error('[OAuth Callback] Authorization error from provider', {
-        error: rawParams.error,
-        description: rawParams.error_description,
+        pathname: request.nextUrl.pathname,
+        error: providerError,
       });
-      SecurityLogger.logLoginFailed(request, 'unknown', `OAuth provider error: ${rawParams.error}`);
+      SecurityLogger.logLoginFailed(request, 'unknown', `OAuth provider error: ${providerError}`);
+
+      // The flow is over for this browser: nothing else can consume the state.
+      if (stateMatches) {
+        await clearOAuthStateCookie();
+      }
 
       // Only expose a fixed, safe error code in the URL — never provider details.
       const loginUrl = buildPublicUrl('/login', request);
@@ -113,11 +174,22 @@ export async function GET(request: NextRequest) {
     const { code, state } = callbackSchema.parse(rawParams);
 
     logger.info('[OAuth Callback] Processing callback', {
-      state: state.substring(0, 8) + '...',
       codeLength: code.length,
     });
 
     // 2. Validate and consume state (one-time use, CSRF protection)
+    if (!stateMatches) {
+      logger.error('[OAuth Callback] State cookie missing or mismatched');
+      SecurityLogger.logLoginFailed(request, 'unknown', 'OAuth state cookie mismatch (CSRF)');
+
+      const loginUrl = buildPublicUrl('/login', request);
+      loginUrl.searchParams.set('error_code', 'oauth_state_invalid');
+      return NextResponse.redirect(loginUrl);
+    }
+
+    // This browser owned the flow, so the state is spent here.
+    await clearOAuthStateCookie();
+
     const codeVerifier = await consumeOAuthState(state);
 
     if (!codeVerifier) {
@@ -146,7 +218,7 @@ export async function GET(request: NextRequest) {
         return NextResponse.redirect(mailUrl);
       }
 
-      logger.error('[OAuth Callback] Invalid or expired state', { state: state.substring(0, 8) + '...' });
+      logger.error('[OAuth Callback] Invalid or expired state');
       SecurityLogger.logLoginFailed(request, 'unknown', 'Invalid OAuth state (CSRF or expired)');
 
       const loginUrl = buildPublicUrl('/login', request);
@@ -208,10 +280,10 @@ export async function GET(request: NextRequest) {
     });
 
     if (!tokenResponse.ok) {
-      const errorText = await tokenResponse.text().catch(() => '');
       logger.error('[OAuth Callback] Token exchange failed', {
+        pathname: request.nextUrl.pathname,
         status: tokenResponse.status,
-        error: errorText.substring(0, 200),
+        error: await readTokenErrorCode(tokenResponse),
       });
 
       SecurityLogger.logLoginFailed(request, 'unknown', `Token exchange failed: ${tokenResponse.status}`);

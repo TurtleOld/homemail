@@ -81,6 +81,10 @@ function pollRequest() {
   });
 }
 
+function logoutRequest() {
+  return new NextRequest('https://app.example.test/api/auth/logout', { method: 'POST' });
+}
+
 function storedSession(sessionId: string) {
   return {
     sessionId,
@@ -138,7 +142,7 @@ describe('device flow completion and sign-out', () => {
 
     // Sign-out serializes on the account lock the poll used, so it sees the
     // token the poll just stored instead of racing with it.
-    const logoutResponse = await logout();
+    const logoutResponse = await logout(logoutRequest());
 
     expect(logoutResponse.status).toBe(200);
     expect(mocks.revokeToken).toHaveBeenCalledOnce();
@@ -182,7 +186,7 @@ describe('device flow completion and sign-out', () => {
     );
     signOutOf('sess_device');
 
-    const logoutResponse = await logout();
+    const logoutResponse = await logout(logoutRequest());
 
     expect(logoutResponse.status).toBe(200);
     expect(mocks.revokeToken).not.toHaveBeenCalled();
@@ -223,7 +227,7 @@ describe('device flow completion and sign-out', () => {
 
     // Sign-out begins before the poll has answered, and finishes its locked
     // section while the poll is still talking to the mail server.
-    const logoutPromise = logout();
+    const logoutPromise = logout(logoutRequest());
     await signOutStarted;
     releaseVerify();
 

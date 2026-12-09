@@ -1,25 +1,12 @@
 import { NextResponse } from 'next/server';
 import type { NextRequest } from 'next/server';
 import { buildPublicUrl } from '@/lib/public-url';
+import { isSafeRedirectPath } from '@/lib/safe-redirect';
 import { validateCsrf } from '@/lib/csrf';
 import createMiddleware from 'next-intl/middleware';
 import { routing } from '@/i18n/routing';
 
 const intlMiddleware = createMiddleware(routing);
-
-/**
- * Validate that a redirect target is a safe relative path within this app.
- * Rejects absolute URLs, protocol-relative URLs (//) and scheme-bearing values.
- * Prevents open-redirect attacks via the ?redirect= query parameter.
- */
-function isSafeRedirectPath(value: string): boolean {
-  if (!value) return false;
-  // Must start with single /  (not // which is protocol-relative)
-  if (!value.startsWith('/') || value.startsWith('//')) return false;
-  // Reject anything that looks like a scheme
-  if (/^[a-zA-Z][a-zA-Z0-9+\-.]*:/.test(value)) return false;
-  return true;
-}
 
 function generateToken(): string {
   const bytes = new Uint8Array(32);

@@ -228,12 +228,17 @@ export async function deleteSession(): Promise<void> {
 
   const isProduction = process.env.NODE_ENV === 'production';
   const secureCookie = isProduction || process.env.USE_HTTPS === 'true';
-  cookieStore.set(SESSION_COOKIE_NAME, '', {
-    httpOnly: true,
-    secure: secureCookie,
-    sameSite: 'lax',
-    path: '/',
-    maxAge: 0,
-    expires: new Date(0),
-  });
+  try {
+    cookieStore.set(SESSION_COOKIE_NAME, '', {
+      httpOnly: true,
+      secure: secureCookie,
+      sameSite: 'lax',
+      path: '/',
+      maxAge: 0,
+      expires: new Date(0),
+    });
+  } catch {
+    // Cookies are read-only in Server Components; the stored record removed
+    // above is authoritative, so a leftover cookie is rejected when it is read.
+  }
 }
