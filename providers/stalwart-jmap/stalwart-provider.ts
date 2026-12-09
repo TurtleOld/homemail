@@ -19,6 +19,7 @@ import type {
 import { draftAttachmentsFromMessage } from '@/lib/draft-attachments';
 import { logger } from '@/lib/logger';
 import { JMAPClient } from './jmap-client';
+import { resolveActualAccountId } from '@/lib/jmap-account-id';
 import { convertFilterToJMAP } from '@/lib/filter-to-jmap';
 import { OAuthJMAPClient } from '@/lib/oauth-jmap-client';
 import { getCredentials, readStorage, writeStorage } from '@/lib/storage';
@@ -29,14 +30,6 @@ interface JMAPStateSnapshot {
   mailboxState: string;
   emailObjectState: string;
   savedAt: number;
-}
-
-interface JMAPAccount {
-  id: string;
-  name: string;
-  isPersonal: boolean;
-  isReadOnly: boolean;
-  accountCapabilities: Record<string, any>;
 }
 
 interface StalwartConfig {
@@ -566,7 +559,8 @@ export class StalwartJMAPProvider implements MailProvider {
     aliases: Array<{ email: string; name?: string }>
   ): Promise<void> {
     const client = await this.getClient(accountId);
-    await client.setIdentities(aliases, accountId);
+    const session = await client.getSession();
+    await client.setIdentities(aliases, resolveActualAccountId(session, accountId));
   }
 
   async getAccount(accountId: string): Promise<Account | null> {
@@ -574,16 +568,7 @@ export class StalwartJMAPProvider implements MailProvider {
       const client = await this.getClient(accountId);
       const session = await client.getSession();
 
-      let account: JMAPAccount | undefined;
-
-      if (session.primaryAccounts?.mail) {
-        account = session.accounts[session.primaryAccounts.mail];
-      } else {
-        const accountKeys = Object.keys(session.accounts);
-        if (accountKeys.length > 0) {
-          account = session.accounts[accountKeys[0]];
-        }
-      }
+      const account = session.accounts[resolveActualAccountId(session, accountId)];
 
       if (!account) {
         const { logger } = await import('@/lib/logger');
@@ -607,8 +592,7 @@ export class StalwartJMAPProvider implements MailProvider {
     try {
       const client = await this.getClient(accountId);
       const session = await client.getSession();
-      const actualAccountId =
-        session.primaryAccounts?.mail || Object.keys(session.accounts)[0] || accountId;
+      const actualAccountId = resolveActualAccountId(session, accountId);
       const mailboxes = await client.getMailboxes(actualAccountId);
 
       if (!mailboxes || mailboxes.length === 0) {
@@ -666,8 +650,7 @@ export class StalwartJMAPProvider implements MailProvider {
     try {
       const client = await this.getClient(accountId);
       const session = await client.getSession();
-      const actualAccountId =
-        session.primaryAccounts?.mail || Object.keys(session.accounts)[0] || accountId;
+      const actualAccountId = resolveActualAccountId(session, accountId);
 
       let position = 0;
       let queryState: string | undefined;
@@ -952,8 +935,7 @@ export class StalwartJMAPProvider implements MailProvider {
     try {
       const client = await this.getClient(accountId);
       const session = await client.getSession();
-      const actualAccountId =
-        session.primaryAccounts?.mail || Object.keys(session.accounts)[0] || accountId;
+      const actualAccountId = resolveActualAccountId(session, accountId);
 
       const emails = await client.getEmails([messageId], {
         accountId: actualAccountId,
@@ -1083,11 +1065,8 @@ export class StalwartJMAPProvider implements MailProvider {
           const textBlobId = extractBodyFromStructure(email.bodyStructure, 'text');
           if (textBlobId && typeof textBlobId === 'string') {
             try {
-              const downloadUrl = await client.getBlobDownloadUrl(textBlobId, actualAccountId);
-              const response = await fetch(downloadUrl, {
-                headers: {
-                  Authorization: client.getAuthHeader(),
-                },
+              const response = await client.downloadBlob(textBlobId, actualAccountId, {
+                type: 'text/plain',
               });
               if (response.ok) {
                 textBody = await response.text();
@@ -1100,11 +1079,8 @@ export class StalwartJMAPProvider implements MailProvider {
           const htmlBlobId = extractBodyFromStructure(email.bodyStructure, 'html');
           if (htmlBlobId && typeof htmlBlobId === 'string') {
             try {
-              const downloadUrl = await client.getBlobDownloadUrl(htmlBlobId, actualAccountId);
-              const response = await fetch(downloadUrl, {
-                headers: {
-                  Authorization: client.getAuthHeader(),
-                },
+              const response = await client.downloadBlob(htmlBlobId, actualAccountId, {
+                type: 'text/html',
               });
               if (response.ok) {
                 htmlBody = await response.text();
@@ -1185,8 +1161,7 @@ export class StalwartJMAPProvider implements MailProvider {
   async getMessageSource(accountId: string, messageId: string): Promise<MessageSourceHandle | null> {
     const client = await this.getClient(accountId);
     const session = await client.getSession();
-    const actualAccountId =
-      session.primaryAccounts?.mail || Object.keys(session.accounts)[0] || accountId;
+    const actualAccountId = resolveActualAccountId(session, accountId);
 
     const emails = await client.getEmails([messageId], {
       accountId: actualAccountId,
@@ -1242,9 +1217,9 @@ export class StalwartJMAPProvider implements MailProvider {
       size,
       diagnostics,
       openStream: async () => {
-        const downloadUrl = await client.getBlobDownloadUrl(blobId, actualAccountId, `${messageId}.eml`);
-        const response = await fetch(downloadUrl, {
-          headers: { Authorization: client.getAuthHeader() },
+        const response = await client.downloadBlob(blobId, actualAccountId, {
+          name: `${messageId}.eml`,
+          type: 'message/rfc822',
         });
         if (!response.ok || !response.body) {
           throw new Error(`Failed to download message source: ${response.statusText}`);
@@ -1261,8 +1236,7 @@ export class StalwartJMAPProvider implements MailProvider {
   ): Promise<MessageThreadDetail | null> {
     const client = await this.getClient(accountId);
     const session = await client.getSession();
-    const actualAccountId =
-      session.primaryAccounts?.mail || Object.keys(session.accounts)[0] || accountId;
+    const actualAccountId = resolveActualAccountId(session, accountId);
     const emailIds = await client.getThreadEmailIds(threadId, actualAccountId);
 
     if (!emailIds) return null;
@@ -1298,8 +1272,7 @@ export class StalwartJMAPProvider implements MailProvider {
     try {
       const client = await this.getClient(accountId);
       const session = await client.getSession();
-      const actualAccountId =
-        session.primaryAccounts?.mail || Object.keys(session.accounts)[0] || accountId;
+      const actualAccountId = resolveActualAccountId(session, accountId);
       const email = await client.getEmails([messageId], {
         accountId: actualAccountId,
         properties: ['keywords'],
@@ -1393,8 +1366,7 @@ export class StalwartJMAPProvider implements MailProvider {
       const client = await this.getClient(accountId);
 
       const session = await client.getSession();
-      const actualAccountId =
-        session.primaryAccounts?.mail || Object.keys(session.accounts)[0] || accountId;
+      const actualAccountId = resolveActualAccountId(session, accountId);
 
       if (action.action === 'delete') {
         const mailboxes = await client.getMailboxes(actualAccountId);
@@ -1599,8 +1571,7 @@ export class StalwartJMAPProvider implements MailProvider {
   ): Promise<string> {
     const client = await this.getClient(accountId);
     const session = await client.getSession();
-    const actualAccountId =
-      session.primaryAccounts?.mail || Object.keys(session.accounts)[0] || accountId;
+    const actualAccountId = resolveActualAccountId(session, accountId);
 
     const mailboxes = await client.getMailboxes(actualAccountId);
     const sentMailbox = mailboxes.find((mb) => mb.role === 'sent');
@@ -1759,8 +1730,7 @@ export class StalwartJMAPProvider implements MailProvider {
     try {
       const client = await this.getClient(accountId);
       const session = await client.getSession();
-      const actualAccountId =
-        session.primaryAccounts?.mail || Object.keys(session.accounts)[0] || accountId;
+      const actualAccountId = resolveActualAccountId(session, accountId);
 
       const mailboxes = await client.getMailboxes(actualAccountId);
       const targetFolderId = message.folderId || 'inbox';
@@ -1772,20 +1742,11 @@ export class StalwartJMAPProvider implements MailProvider {
         throw new Error(`Target folder ${targetFolderId} not found`);
       }
 
-      const emailAttachments: Array<{ blobId: string; type: string; name: string; size: number }> =
-        [];
-
-      if (message.attachments && message.attachments.length > 0) {
-        for (const att of message.attachments) {
-          const blobId = await client.uploadBlob(att.data, actualAccountId, att.mime);
-          emailAttachments.push({
-            blobId,
-            type: att.mime,
-            name: att.filename,
-            size: att.data.length,
-          });
-        }
-      }
+      const emailAttachments = await uploadAttachmentParts(
+        client,
+        actualAccountId,
+        message.attachments ?? []
+      );
 
       const emailBody: any = {
         mailboxIds: { [targetMailbox.id]: true },
@@ -1793,13 +1754,8 @@ export class StalwartJMAPProvider implements MailProvider {
         to: message.to,
         subject: message.subject,
         receivedAt: message.date.toISOString(),
-        keywords: {
-          $seen: false,
-        },
-        bodyStructure: {
-          partId: 'body',
-          type: 'text/html',
-        },
+        keywords: {},
+        bodyStructure: buildBodyStructure({ partId: 'body', type: 'text/html' }, emailAttachments),
         bodyValues: {
           body: {
             value: message.html,
@@ -1812,10 +1768,6 @@ export class StalwartJMAPProvider implements MailProvider {
       }
       if (message.bcc && message.bcc.length > 0) {
         emailBody.bcc = message.bcc;
-      }
-
-      if (emailAttachments.length > 0) {
-        emailBody.attachments = emailAttachments;
       }
 
       const response = await client.request([
@@ -1851,8 +1803,7 @@ export class StalwartJMAPProvider implements MailProvider {
     try {
       const client = await this.getClient(accountId);
       const session = await client.getSession();
-      const actualAccountId =
-        session.primaryAccounts?.mail || Object.keys(session.accounts)[0] || accountId;
+      const actualAccountId = resolveActualAccountId(session, accountId);
       const mailboxes = await client.getMailboxes(actualAccountId);
       const draftsMailbox = mailboxes.find((mb) => mb.role === 'drafts');
 
@@ -2024,12 +1975,13 @@ export class StalwartJMAPProvider implements MailProvider {
     try {
       const client = await this.getClient(accountId);
       const session = await client.getSession();
-      const actualAccountId =
-        session.primaryAccounts?.mail || Object.keys(session.accounts)[0] || accountId;
+      const actualAccountId = resolveActualAccountId(session, accountId);
 
       const emails = await client.getEmails([draftId], {
         accountId: actualAccountId,
         properties: ['id', 'to', 'cc', 'bcc', 'subject', 'bodyValues', 'htmlBody'],
+        fetchHTMLBodyValues: true,
+        fetchTextBodyValues: true,
       });
 
       if (emails.length === 0) {
@@ -2123,8 +2075,7 @@ export class StalwartJMAPProvider implements MailProvider {
   async deleteDraft(accountId: string, draftId: string): Promise<void> {
     const client = await this.getClient(accountId);
     const session = await client.getSession();
-    const actualAccountId =
-      session.primaryAccounts?.mail || Object.keys(session.accounts)[0] || accountId;
+    const actualAccountId = resolveActualAccountId(session, accountId);
     const emails = await client.getEmails([draftId], {
       accountId: actualAccountId,
       properties: ['id', 'keywords', 'mailboxIds'],
@@ -2183,20 +2134,10 @@ export class StalwartJMAPProvider implements MailProvider {
 
       const client = await this.getClient(accountId);
       const session = await client.getSession();
-      const actualAccountId =
-        session.primaryAccounts?.mail || Object.keys(session.accounts)[0] || accountId;
-      const downloadUrl = await client.getBlobDownloadUrl(
-        attachmentId,
-        actualAccountId,
-        attachment.filename
-      );
-
-      logger.debug('[StalwartProvider] Attachment download URL obtained');
-
-      const response = await fetch(downloadUrl, {
-        headers: {
-          Authorization: client.getAuthHeader(),
-        },
+      const actualAccountId = resolveActualAccountId(session, accountId);
+      const response = await client.downloadBlob(attachmentId, actualAccountId, {
+        name: attachment.filename,
+        type: attachment.mime,
       });
 
       if (!response.ok) {
@@ -2228,8 +2169,7 @@ export class StalwartJMAPProvider implements MailProvider {
     try {
       const client = await this.getClient(accountId);
       const session = await client.getSession();
-      const actualAccountId =
-        session.primaryAccounts?.mail || Object.keys(session.accounts)[0] || accountId;
+      const actualAccountId = resolveActualAccountId(session, accountId);
 
       const response = await client.request([
         [
@@ -2285,8 +2225,7 @@ export class StalwartJMAPProvider implements MailProvider {
     try {
       const client = await this.getClient(accountId);
       const session = await client.getSession();
-      const actualAccountId =
-        session.primaryAccounts?.mail || Object.keys(session.accounts)[0] || accountId;
+      const actualAccountId = resolveActualAccountId(session, accountId);
 
       const updatesPayload: any = {};
       if (updates.name) {
@@ -2296,7 +2235,7 @@ export class StalwartJMAPProvider implements MailProvider {
         updatesPayload.parentId = updates.parentId || null;
       }
 
-      await client.request([
+      const response = await client.request([
         [
           'Mailbox/set',
           {
@@ -2308,6 +2247,19 @@ export class StalwartJMAPProvider implements MailProvider {
           '0',
         ],
       ]);
+
+      const setResponse = response.methodResponses[0];
+      if (setResponse[0] !== 'Mailbox/set') {
+        throw new Error('Invalid mailbox update response');
+      }
+      // A refused change still answers 200: the rejection is in `notUpdated`
+      // (RFC 8620, section 5.3).
+      const notUpdated = (setResponse[1] as { notUpdated?: Record<string, unknown> }).notUpdated;
+      if (notUpdated?.[folderId]) {
+        throw new Error(
+          `Failed to update folder ${folderId}: ${JSON.stringify(notUpdated[folderId])}`
+        );
+      }
 
       const folders = await this.getFolders(accountId);
       const updatedFolder = folders.find((f) => f.id === folderId);
@@ -2325,8 +2277,7 @@ export class StalwartJMAPProvider implements MailProvider {
     try {
       const client = await this.getClient(accountId);
       const session = await client.getSession();
-      const actualAccountId =
-        session.primaryAccounts?.mail || Object.keys(session.accounts)[0] || accountId;
+      const actualAccountId = resolveActualAccountId(session, accountId);
 
       const mailboxes = await client.getMailboxes(actualAccountId);
       const folder = mailboxes.find((mb) => mb.id === folderId);
@@ -2357,6 +2308,15 @@ export class StalwartJMAPProvider implements MailProvider {
       if (setResponse[0] !== 'Mailbox/set') {
         throw new Error('Invalid mailbox delete response');
       }
+      // A refused destroy still answers 200: the rejection is in `notDestroyed`
+      // (RFC 8620, section 5.3).
+      const notDestroyed = (setResponse[1] as { notDestroyed?: Record<string, unknown> })
+        .notDestroyed;
+      if (notDestroyed?.[folderId]) {
+        throw new Error(
+          `Failed to delete folder ${folderId}: ${JSON.stringify(notDestroyed[folderId])}`
+        );
+      }
     } catch (error) {
       throw error;
     }
@@ -2379,8 +2339,7 @@ export class StalwartJMAPProvider implements MailProvider {
 
     const client = await this.getClient(accountId);
     const session = await client.getSession();
-    const actualAccountId =
-      session.primaryAccounts?.mail || Object.keys(session.accounts)[0] || accountId;
+    const actualAccountId = resolveActualAccountId(session, accountId);
 
     // Use in-memory state if provided, otherwise read from disk
     let stored: JMAPStateSnapshot | null;
@@ -2525,8 +2484,7 @@ export class StalwartJMAPProvider implements MailProvider {
           try {
             const client = await this.getClient(accountId);
             const session = await client.getSession();
-            const actualAccountId =
-              session.primaryAccounts?.mail || Object.keys(session.accounts)[0] || accountId;
+            const actualAccountId = resolveActualAccountId(session, accountId);
             const newEmails = await client.getEmails(result.created, {
               accountId: actualAccountId,
               properties: ['id', 'mailboxIds'],
@@ -2566,12 +2524,14 @@ export class StalwartJMAPProvider implements MailProvider {
 
   async getSieveScripts(accountId: string): Promise<import('@/lib/types').SieveScript[]> {
     const client = await this.getClient(accountId);
-    const scripts = await client.getSieveScripts(accountId);
+    const session = await client.getSession();
+    const sieveAccountId = resolveActualAccountId(session, accountId);
+    const scripts = await client.getSieveScripts(sieveAccountId);
     return Promise.all(
       scripts.map(async (s) => {
         let content: string | undefined;
         try {
-          content = await client.getSieveScriptContent(s.blobId, accountId);
+          content = await client.getSieveScriptContent(s.blobId, sieveAccountId);
         } catch {
           // Non-fatal: content may be unavailable; editor will show empty
         }
@@ -2588,12 +2548,17 @@ export class StalwartJMAPProvider implements MailProvider {
     activate?: boolean;
   }): Promise<{ id: string; blobId: string }> {
     const client = await this.getClient(params.accountId);
-    return client.setSieveScript(params);
+    const session = await client.getSession();
+    return client.setSieveScript({
+      ...params,
+      accountId: resolveActualAccountId(session, params.accountId),
+    });
   }
 
   async deleteSieveScript(id: string, accountId: string): Promise<void> {
     const client = await this.getClient(accountId);
-    return client.deleteSieveScript(id, accountId);
+    const session = await client.getSession();
+    return client.deleteSieveScript(id, resolveActualAccountId(session, accountId));
   }
 
   async validateSieveScript(
@@ -2601,6 +2566,7 @@ export class StalwartJMAPProvider implements MailProvider {
     accountId: string
   ): Promise<{ valid: boolean; error?: string }> {
     const client = await this.getClient(accountId);
-    return client.validateSieveScript(content, accountId);
+    const session = await client.getSession();
+    return client.validateSieveScript(content, resolveActualAccountId(session, accountId));
   }
 }
