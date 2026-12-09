@@ -4,7 +4,7 @@
 
 ## Требования
 
-- Node.js 20+ или Docker
+- Node.js 22 LTS (22.12+) или Docker
 - Nginx (рекомендуется) или другой reverse proxy
 - SSL сертификат (Let's Encrypt)
 - Доступ к Stalwart Mail Server (если используется)
