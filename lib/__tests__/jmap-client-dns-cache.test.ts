@@ -50,7 +50,7 @@ describe('JMAP client DNS cache', () => {
       ) => callback(null, [{ address: '172.17.0.5', family: 4 }])
     );
 
-    const client = new JMAPClient('http://stalwart:8080', '', 'token', 'account-1', 'bearer');
+    const client = new JMAPClient('http://stalwart:8080', 'token', 'account-1');
 
     const first = await resolveUrlToIp(
       client,

@@ -10,10 +10,12 @@
 
 ```env
 STALWART_BASE_URL=https://example.com
+STALWART_PUBLIC_URL=https://example.com
 STALWART_SMTP_HOST=example.com
 STALWART_SMTP_PORT=587
 STALWART_SMTP_SECURE=false
-STALWART_AUTH_MODE=basic
+OAUTH_CLIENT_ID=mailclient
+OAUTH_REDIRECT_URI=https://example.com/api/auth/oauth/callback
 ```
 
 ### Описание переменных
@@ -22,15 +24,20 @@ STALWART_AUTH_MODE=basic
 - `STALWART_SMTP_HOST` - хост SMTP сервера (example.com)
 - `STALWART_SMTP_PORT` - порт SMTP (587 для STARTTLS)
 - `STALWART_SMTP_SECURE` - `false` для STARTTLS, `true` для SMTPS
-- `STALWART_AUTH_MODE` - режим аутентификации (`basic` или `oauth`)
+- `STALWART_PUBLIC_URL` - публичный адрес Stalwart для discovery OAuth
+- `OAUTH_CLIENT_ID` - идентификатор OAuth-клиента из Stalwart
+- `OAUTH_REDIRECT_URI` - адрес возврата в HomeMail после авторизации
 
 ## Проверка соединения
 
 ### 1. Проверка JMAP Discovery
 
 ```bash
-curl https://example.com/.well-known/jmap
+curl -i https://example.com/.well-known/jmap
 ```
+
+На Stalwart 0.16 этот адрес отвечает редиректом `307` на `/jmap/session` - это значит,
+что discovery доступен. Саму сессию забирайте по `/jmap/session` с токеном.
 
 Ожидаемый ответ:
 ```json
@@ -44,14 +51,11 @@ curl https://example.com/.well-known/jmap
 
 ### 2. Проверка JMAP Session
 
+Сессия JMAP отдаётся по адресу `/jmap/session`; `/.well-known/jmap` отвечает на него
+редиректом, а токен через редирект не передаётся.
+
 ```bash
-curl -X POST https://example.com/jmap \
-  -H "Content-Type: application/json" \
-  -H "Authorization: Basic $(echo -n 'user@example.com:password' | base64)" \
-  -d '{
-    "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
-    "methodCalls": [["Session/get", {}, "0"]]
-  }'
+curl -H "Authorization: Bearer $ACCESS_TOKEN" https://example.com/jmap/session
 ```
 
 ### 3. Проверка SMTP (STARTTLS на порту 587)
@@ -67,6 +71,11 @@ openssl s_client -connect example.com:587 -starttls smtp
 
 ## Создание первого администратора
 
+> Всё в этом разделе относится к Stalwart **0.15** с TOML-конфигурацией. На Stalwart
+> 0.16 администратор заводится в мастере WebUI, а конфигурация живёт в базе сервера:
+> порядок настройки - [DEPLOYMENT.md](../../DEPLOYMENT.md), включая раздел
+> "OAuth-клиент для веб-клиента", без которого вход в HomeMail не работает.
+
 ⚠️ **ВАЖНО:** Файл `config.toml` в этом репозитории - это **пример конфигурации**. 
 Его нужно скопировать на сервер Stalwart и применить там!
 
@@ -75,10 +84,14 @@ openssl s_client -connect example.com:587 -starttls smtp
 ### Быстрый способ (автоматический)
 
 ```bash
-# На сервере Stalwart
+# На сервере Stalwart 0.15
 ./providers/stalwart-jmap/create-admin.sh admin@example.com ваш_пароль
 sudo systemctl restart stalwart
 ./providers/stalwart-jmap/test-connection.sh admin@example.com ваш_пароль
+
+# На Stalwart 0.16 JMAP проверяется OAuth-токеном
+STALWART_BASE_URL=https://example.com STALWART_ACCESS_TOKEN="$ACCESS_TOKEN" \
+    ./providers/stalwart-jmap/test-connection.sh
 ```
 
 ### Ручной способ
@@ -127,7 +140,7 @@ sudo systemctl restart stalwart
 
 5. **Проверьте доступ**:
    - Веб-интерфейс: `https://example.com`
-   - JMAP: используйте учетные данные `admin@example.com` / `admin123`
+   - JMAP на 0.15: учетные данные `admin@example.com` / `admin123`; на 0.16 - OAuth-токен
 
 ### Создание обычных пользователей
 
@@ -147,6 +160,9 @@ superuser = false
 ```
 
 ## Настройка TLS/ACME на Stalwart
+
+> Фрагменты `config.toml` ниже относятся к Stalwart 0.15. На 0.16 сертификаты и
+> слушатели настраиваются в WebUI, см. [DEPLOYMENT.md](../../DEPLOYMENT.md).
 
 ### 1. Конфигурация TLS в Stalwart
 
@@ -190,10 +206,10 @@ curl https://example.com/jmap
 
 ### Хранение учетных данных
 
-- Учетные данные пользователя (email/password) хранятся **только на сервере** в памяти сессии
-- Никогда не передаются на клиент
-- Используются только для JMAP и SMTP аутентификации
-- Очищаются при выходе из сессии
+- Пароль почтового ящика приложение не получает и не хранит: вход идёт через OAuth 2.1 + PKCE
+- Access- и refresh-токены хранятся **только на сервере** в `DATA_DIR/oauth_tokens.enc` и никогда не передаются на клиент
+- Access-токен передаётся в Stalwart в заголовке `Authorization: Bearer`
+- Токен аккаунта удаляется, когда из аккаунта выходит последняя сессия
 
 ### Логирование
 

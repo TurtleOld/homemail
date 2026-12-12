@@ -10,18 +10,8 @@ interface RateLimitEntry {
 
 const rateLimitStore = new Map<string, RateLimitEntry>();
 
-export function getRateLimitKey(identifier: string, type: string): string {
+function getRateLimitKey(identifier: string, type: string): string {
   return `${type}:${identifier}`;
-}
-
-/**
- * Resets rate-limit bucket for a given identifier+type.
- * Useful for login flows where we only want to count failed attempts,
- * and clear the counter on successful auth.
- */
-export function resetRateLimit(identifier: string, type: string = 'default'): void {
-  const key = getRateLimitKey(identifier, type);
-  rateLimitStore.delete(key);
 }
 
 type RateLimitResult = { allowed: boolean; remaining: number; resetAt: number; blockedUntil?: number };
@@ -29,8 +19,7 @@ type RateLimitResult = { allowed: boolean; remaining: number; resetAt: number; b
 function evaluateRateLimit(
   identifier: string,
   type: string,
-  request: Request | undefined,
-  options: { consume: boolean }
+  request: Request | undefined
 ): RateLimitResult {
   if (isIpWhitelisted(identifier)) {
     return {
@@ -71,15 +60,6 @@ function evaluateRateLimit(
   }
 
   if (!entry || entry.resetAt < now) {
-    // New window.
-    if (!options.consume) {
-      return {
-        allowed: true,
-        remaining: config.max,
-        resetAt: now + config.window,
-      };
-    }
-
     const newEntry: RateLimitEntry = {
       count: 1,
       resetAt: now + config.window,
@@ -90,16 +70,6 @@ function evaluateRateLimit(
       allowed: true,
       remaining: config.max - 1,
       resetAt: newEntry.resetAt,
-    };
-  }
-
-  // If we are only previewing, do not mutate the state.
-  if (!options.consume) {
-    return {
-      allowed: entry.count < config.max,
-      remaining: Math.max(0, config.max - entry.count),
-      resetAt: entry.resetAt,
-      blockedUntil: entry.blockedUntil,
     };
   }
 
@@ -133,27 +103,18 @@ function evaluateRateLimit(
 }
 
 /**
- * Default rate-limit check (consumes one token).
- * Used for non-auth APIs.
+ * Rate-limit check that spends one request from the bucket.
+ *
+ * Args:
+ *   identifier: Client address, or any key the caller counts by.
+ *   type: Bucket name from `RATE_LIMITS`.
+ *   request: Incoming request, used to log a rejection.
+ *
+ * Returns:
+ *   Whether the request is allowed, and the state of the bucket.
  */
 export function checkRateLimit(identifier: string, type: string = 'default', request?: Request): RateLimitResult {
-  return evaluateRateLimit(identifier, type, request, { consume: true });
-}
-
-/**
- * Preview rate-limit status without consuming.
- * Useful for login flows where we only want to count failed attempts.
- */
-export function previewRateLimit(identifier: string, type: string = 'default', request?: Request): RateLimitResult {
-  return evaluateRateLimit(identifier, type, request, { consume: false });
-}
-
-/**
- * Consume one rate-limit token.
- * Intended to be called on auth failures (401).
- */
-export function consumeRateLimit(identifier: string, type: string = 'default', request?: Request): RateLimitResult {
-  return evaluateRateLimit(identifier, type, request, { consume: true });
+  return evaluateRateLimit(identifier, type, request);
 }
 
 export function cleanupRateLimitStore(): void {

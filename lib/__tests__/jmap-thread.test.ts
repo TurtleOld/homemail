@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { JMAPClient } from '@/providers/stalwart-jmap/jmap-client';
 
 function createClient() {
-  return new JMAPClient('http://stalwart:8080', 'user@example.test', 'secret', 'account');
+  return new JMAPClient('http://stalwart:8080', 'secret', 'account');
 }
 
 describe('JMAP thread lookup', () => {

@@ -22,6 +22,15 @@ const MIN_ENCRYPTION_KEY_LENGTH = 32;
  */
 const TRANSIENT_FILE_PATTERN = /(\.tmp\.|\.tmp$|\.lock$|^\.health-check$|^restore-temp\.tar\.gz$)/;
 
+/**
+ * Data files of removed features that a new archive must not carry.
+ *
+ * `credentials.enc` held the mailbox passwords of the password login that no
+ * longer exists. An upgraded install still has the file, and it has no reader
+ * left, so a backup would only keep an obsolete secret in rotation.
+ */
+const OBSOLETE_DATA_FILES = new Set(['credentials.enc']);
+
 function getEncryptionKey(): Buffer {
   const secret = process.env.BACKUP_ENCRYPTION_KEY || process.env.SESSION_SECRET;
   if (!secret) {
@@ -56,10 +65,10 @@ async function ensureBackupDir(): Promise<void> {
  * Lists the top-level entries of the data directory that belong in a backup.
  *
  * The data directory holds every persistent HomeMail file: sessions,
- * credentials, settings, contacts, groups, templates, labels, rules, OAuth
- * tokens, the send queue and the stored mail state. Everything is included, so
- * new files are covered without editing this list. The backup directory itself
- * and transient files are skipped.
+ * settings, contacts, groups, templates, labels, rules, OAuth tokens, the send
+ * queue and the stored mail state. Everything is included, so new files are
+ * covered without editing this list. The backup directory itself, transient
+ * files and the stores of removed features are skipped.
  *
  * Args:
  *   dataDir: Directory that holds the HomeMail data files.
@@ -85,7 +94,12 @@ export async function listBackupEntries(dataDir: string, backupDir: string): Pro
       : null;
 
   return entries
-    .filter((entry) => !TRANSIENT_FILE_PATTERN.test(entry) && entry !== nestedBackupRoot)
+    .filter(
+      (entry) =>
+        !TRANSIENT_FILE_PATTERN.test(entry) &&
+        !OBSOLETE_DATA_FILES.has(entry) &&
+        entry !== nestedBackupRoot
+    )
     .sort();
 }
 

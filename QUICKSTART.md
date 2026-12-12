@@ -18,18 +18,21 @@ npm run dev
 
 ```bash
 # 1. Создайте файл с переменными окружения
-cp env.production.example .env.production
+cp .env.production.example .env.production
 
 # 2. Отредактируйте .env.production
 nano .env.production
 
-# 3. Запустите через Docker Compose
-docker-compose up -d --build
+# 3. Запустите production-стек (Stalwart 0.16 + веб-клиент)
+docker compose -f docker-compose.production.yml up -d
 
 # 4. Проверьте статус
-docker-compose ps
-docker-compose logs -f
+docker compose -f docker-compose.production.yml ps
+docker compose -f docker-compose.production.yml logs -f
 ```
+
+`docker-compose.yml` (без `-f`) - это локальная dev-сборка на Stalwart 0.15 с `.env`;
+для production она не подходит.
 
 ## Production с PM2
 
@@ -38,7 +41,7 @@ docker-compose logs -f
 npm install -g pm2
 
 # 2. Создайте .env.production
-cp env.production.example .env.production
+cp .env.production.example .env.production
 nano .env.production
 
 # 3. Соберите приложение
@@ -64,7 +67,7 @@ cd /opt/mailclient
 sudo npm ci --production=false
 
 # 3. Создайте .env.production
-sudo cp env.production.example .env.production
+sudo cp .env.production.example .env.production
 sudo nano .env.production
 
 # 4. Соберите приложение
@@ -117,19 +120,31 @@ sudo certbot --nginx -d your-domain.com
 
 ```env
 STALWART_BASE_URL=https://example.com
+STALWART_PUBLIC_URL=https://example.com
 STALWART_SMTP_HOST=example.com
 STALWART_SMTP_PORT=587
 STALWART_SMTP_SECURE=false
-STALWART_AUTH_MODE=basic
+OAUTH_CLIENT_ID=mailclient
+OAUTH_REDIRECT_URI=https://your-domain.com/api/auth/oauth/callback
+# Сгенерируйте: openssl rand -base64 32
+SESSION_SECRET=
 NODE_ENV=production
 PORT=3000
 NEXT_PUBLIC_APP_URL=https://your-domain.com
 ```
 
+Вход в приложение идёт только через OAuth 2.1 + PKCE. `OAUTH_REDIRECT_URI` должен
+совпадать с redirect URI OAuth-клиента в Stalwart, иначе сервер отклонит авторизацию.
+Как завести OAuth-клиент и заполнить эти переменные, описано в
+[DEPLOYMENT.md](./DEPLOYMENT.md#oauth-клиент-для-веб-клиента).
+
 ## Проверка работы
 
 ```bash
-# Health check
+# Docker: приложение за Nginx на 1080 (внутрь контейнера ведёт порт 3000)
+curl http://localhost:1080/api/health
+
+# PM2 и systemd: приложение слушает порт 3000 напрямую
 curl http://localhost:3000/api/health
 
 # Должен вернуть:
@@ -156,10 +171,10 @@ npm run build
 
 ### Проблемы с Docker
 ```bash
-# Пересоберите образ
-docker-compose down
-docker-compose build --no-cache
-docker-compose up -d
+# Образ публикуется в GHCR, локально он не собирается: скачайте его заново
+docker compose -f docker-compose.production.yml down
+docker compose -f docker-compose.production.yml pull
+docker compose -f docker-compose.production.yml up -d
 ```
 
 ## Дополнительная документация

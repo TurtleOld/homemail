@@ -23,7 +23,7 @@ const SESSION = {
 
 describe('JMAPClient getIdentities', () => {
   it('asks for identities of the primary account with the submission capability', async () => {
-    const client = new JMAPClient('https://stalwart.example.test', '', 'token', '', 'bearer');
+    const client = new JMAPClient('https://stalwart.example.test', 'token', '');
     vi.spyOn(client, 'getSession').mockResolvedValue(SESSION as never);
     const requestWithUsing = vi.spyOn(client, 'requestWithUsing').mockResolvedValue({
       methodResponses: [
@@ -47,7 +47,7 @@ describe('JMAPClient getIdentities', () => {
 
 describe('JMAPClient sendEmail', () => {
   it('submits with the submission capability under the account it was given', async () => {
-    const client = new JMAPClient('https://stalwart.example.test', '', 'token', '', 'bearer');
+    const client = new JMAPClient('https://stalwart.example.test', 'token', '');
     const requestWithUsing = vi.spyOn(client, 'requestWithUsing').mockResolvedValue({
       methodResponses: [
         ['EmailSubmission/set', { created: { submission1: { id: 'submission-1' } } }, '0'],

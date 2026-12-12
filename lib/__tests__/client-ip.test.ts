@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { getClientIp } from '../client-ip';
 
 function request(headers: Record<string, string> = {}): Request {
-  return new Request('https://mail.example.test/api/auth/login', { headers });
+  return new Request('https://mail.example.test/api/contacts', { headers });
 }
 
 describe('getClientIp', () => {

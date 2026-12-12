@@ -43,6 +43,44 @@ docker compose -f docker-compose.production.yml up -d
    через WebUI. После настройки WebUI доступен по HTTPS (`https://<домен>/admin`), а не
    на порту 8080.
 
+### OAuth-клиент для веб-клиента
+
+Вход в HomeMail идёт только через OAuth 2.1 + PKCE: приложение не принимает пароль
+ящика, authorize-роут уводит браузер на сервер авторизации Stalwart. Пока не заведён
+OAuth-клиент и не заполнены три переменные ниже, вход невозможен: authorize-роут
+отвечает `500 OAuth configuration error`, а callback возвращает на страницу входа с
+`error_code=oauth_configuration_error`.
+
+1. В WebUI Stalwart (`https://<домен>/admin`) создайте OAuth-клиент. У клиента в 0.16
+   настраиваются только идентификатор, redirect URI, описание и секрет:
+   - идентификатор клиента (`client_id`) - например `mailclient`;
+   - redirect URI ровно `https://<домен>/api/auth/oauth/callback` - посимвольно тот же,
+     что в `OAUTH_REDIRECT_URI`, иначе Stalwart отклонит авторизацию;
+   - секрет оставьте пустым: HomeMail - публичный клиент с PKCE, в обмене кода секрет не
+     отправляется.
+
+   Области доступа на клиенте не хранятся: клиент запрашивает их при каждом входе.
+   HomeMail просит `openid`, `offline_access` (даёт refresh-токен) и
+   `urn:ietf:params:oauth:scope:mail` - отдельно их прописывать нигде не нужно.
+2. Заполните `.env.production`:
+
+   ```env
+   STALWART_PUBLIC_URL=https://<домен>
+   OAUTH_CLIENT_ID=mailclient
+   OAUTH_REDIRECT_URI=https://<домен>/api/auth/oauth/callback
+   NEXT_PUBLIC_APP_URL=https://<домен>
+   ```
+
+   `https://<домен>` - адрес, по которому HomeMail открывается в браузере, то есть
+   тот, что ведёт на внешний HTTPS-прокси перед Nginx (порт `1080` опубликован только
+   на loopback). Порт `3000` в `.env.production` не указывайте: браузер до контейнера
+   `webmail` не доходит.
+
+   `OAUTH_DISCOVERY_URL` нужен, только если discovery лежит не по адресу
+   `<STALWART_PUBLIC_URL>/.well-known/oauth-authorization-server`.
+3. Перенастройте `webmail` (`docker compose -f docker-compose.production.yml up -d`)
+   и проверьте вход в браузере до того, как считать установку готовой.
+
 ### Порты и маршруты
 
 Внутренний Nginx и административный порт Stalwart опубликованы только на loopback:
@@ -110,6 +148,20 @@ docker compose -f docker-compose.production.yml up -d
 > directory-записи (аккаунты, группы, домены, OAuth-клиенты), все настройки, отчёты
 > DMARC/TLS/ARF, очередь задач, телеметрию и счётчики квот. Сначала выполните
 > "Переход с Stalwart 0.15 на 0.16".
+
+### Переход с режима basic auth
+
+Входа по паролю и хранения паролей в `credentials.enc` больше нет: приложение работает
+только через OAuth 2.1 + PKCE. После обновления:
+
+1. Заведите OAuth-клиент и заполните `STALWART_PUBLIC_URL`, `OAUTH_CLIENT_ID`,
+   `OAUTH_REDIRECT_URI` (см. "OAuth-клиент для веб-клиента").
+2. Войдите в HomeMail заново. Сессия, выданная при входе по паролю, почту не откроет:
+   без OAuth-токена JMAP недоступен, `/api/auth/me` сбрасывает такую сессию и возвращает
+   на страницу входа.
+3. Убедившись, что вход и почта работают, удалите устаревший файл с паролями:
+   `rm "$DATA_DIR/credentials.enc"` (в compose это `/app/data/credentials.enc`). Он
+   больше не читается и не пишется, а в новые резервные копии не попадает.
 
 ### Переход с Stalwart 0.15 на 0.16
 
@@ -259,8 +311,26 @@ docker compose -f docker-compose.production.yml up -d
 
 ```bash
 cp config/stalwart/config.toml.example config/stalwart/config.toml
+
+# Вход в HomeMail возможен только через OAuth 2.1 + PKCE, поэтому локальному
+# Stalwart тоже нужен OAuth-клиент с redirect URI на localhost.
+cat >> .env <<'EOF'
+STALWART_PUBLIC_URL=http://localhost:9080
+OAUTH_CLIENT_ID=mailclient
+OAUTH_REDIRECT_URI=http://localhost:1080/api/auth/oauth/callback
+NEXT_PUBLIC_APP_URL=http://localhost:1080
+EOF
+printf 'SESSION_SECRET=%s\n' "$(openssl rand -base64 32)" >> .env
+
 docker compose up -d --build
 ```
+
+OAuth-клиент `mailclient` заведите в WebUI локального Stalwart с тем же redirect URI
+(см. раздел "OAuth-клиент для веб-клиента"): без него вход заканчивается ошибкой
+конфигурации, а не страницей авторизации. Браузер ходит в HomeMail через Nginx на
+`http://localhost:1080` (порт `1080` публикуется в `docker-compose.yml`), поэтому и
+`OAUTH_REDIRECT_URI`, и `NEXT_PUBLIC_APP_URL` указывают на него, а не на порт `3000`
+внутри контейнера.
 
 Локальный `docker-compose.yml` остаётся на Stalwart 0.15 и читает TOML из
 `config/stalwart/config.toml`; шаблон - `config/stalwart/config.toml.example`.

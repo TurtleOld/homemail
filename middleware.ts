@@ -44,6 +44,27 @@ function getLocaleFromPath(pathname: string): string {
   return locales.includes(segment) ? segment : routing.defaultLocale;
 }
 
+/**
+ * Build the sign-in URL for a protected page.
+ *
+ * Args:
+ *   request: Incoming request, used for the public origin.
+ *   pathname: Path the browser asked for.
+ *   locale: Locale prefix of that path.
+ *
+ * Returns:
+ *   The login URL, carrying the full path and query when it is a safe relative
+ *   target, so the user returns to the folder and search they came from.
+ */
+function loginUrlFor(request: NextRequest, pathname: string, locale: string): URL {
+  const loginUrl = buildPublicUrl(`/${locale}/login`, request);
+  const target = `${pathname}${request.nextUrl.search}`;
+  if (isSafeRedirectPath(target)) {
+    loginUrl.searchParams.set('redirect', target);
+  }
+  return loginUrl;
+}
+
 export async function middleware(request: NextRequest) {
   const { pathname } = request.nextUrl;
 
@@ -87,12 +108,7 @@ export async function middleware(request: NextRequest) {
   if (pathname.match(/^\/(ru|en)\/mail/)) {
     const sessionCookie = request.cookies.get('mail_session');
     if (!sessionCookie) {
-      const loginUrl = buildPublicUrl(`/${locale}/login`, request);
-      // Only include redirect if it's a safe relative path (open-redirect guard).
-      if (isSafeRedirectPath(pathname)) {
-        loginUrl.searchParams.set('redirect', pathname);
-      }
-      return NextResponse.redirect(loginUrl);
+      return NextResponse.redirect(loginUrlFor(request, pathname, locale));
     }
     // Apply next-intl middleware then add CSRF cookie
     const intlResponse = intlMiddleware(request);
@@ -103,11 +119,7 @@ export async function middleware(request: NextRequest) {
   if (pathname.match(/^\/(ru|en)\/settings/)) {
     const sessionCookie = request.cookies.get('mail_session');
     if (!sessionCookie) {
-      const loginUrl = buildPublicUrl(`/${locale}/login`, request);
-      if (isSafeRedirectPath(pathname)) {
-        loginUrl.searchParams.set('redirect', pathname);
-      }
-      return NextResponse.redirect(loginUrl);
+      return NextResponse.redirect(loginUrlFor(request, pathname, locale));
     }
     const intlResponse = intlMiddleware(request);
     return ensureCsrfCookie(request, intlResponse ?? NextResponse.next());

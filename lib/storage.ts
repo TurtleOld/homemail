@@ -5,7 +5,6 @@ import { logger } from './logger';
 
 const DATA_DIR = process.env.DATA_DIR || (process.env.NODE_ENV === 'production' ? '/app/data' : path.join(process.cwd(), 'data'));
 const SESSIONS_FILE = path.join(DATA_DIR, 'sessions.json');
-const CREDENTIALS_FILE = path.join(DATA_DIR, 'credentials.enc');
 
 /**
  * Write data to a file atomically: write to a temp file, then rename.
@@ -122,19 +121,12 @@ export interface StoredSession {
   cookieValue: string;
 }
 
-export interface StoredCredentials {
-  accountId: string;
-  email: string;
-  password: string;
-}
-
 /** Lock key serializing every sessions.json read-modify-write cycle. */
 const SESSIONS_LOCK_KEY = 'sessions';
 
 let sessionsCache: Map<string, StoredSession> | null = null;
 let sessionsCacheVersion = '';
 let sessionsLoad: { version: string; promise: Promise<Map<string, StoredSession>> } | null = null;
-let credentialsCache: Map<string, StoredCredentials> | null = null;
 
 /**
  * Identify the current version of a storage file.
@@ -439,58 +431,6 @@ export async function countAccountSessions(accountId: string): Promise<number> {
   }
 
   return count;
-}
-
-export async function loadCredentials(): Promise<Map<string, StoredCredentials>> {
-  if (credentialsCache !== null) {
-    return credentialsCache;
-  }
-
-  await ensureDataDir();
-  credentialsCache = new Map();
-
-  try {
-    const encryptedData = await fs.readFile(CREDENTIALS_FILE, 'utf-8');
-    const decryptedData = decryptData(encryptedData);
-    
-    if (decryptedData) {
-      const credentials = JSON.parse(decryptedData) as Record<string, StoredCredentials>;
-      for (const [accountId, creds] of Object.entries(credentials)) {
-        credentialsCache.set(accountId, creds);
-      }
-    }
-  } catch (error) {
-  }
-
-  return credentialsCache;
-}
-
-export async function saveCredentials(): Promise<void> {
-  if (credentialsCache === null) {
-    return;
-  }
-
-  await ensureDataDir();
-  const credentialsObj: Record<string, StoredCredentials> = {};
-  
-  for (const [accountId, creds] of credentialsCache.entries()) {
-    credentialsObj[accountId] = creds;
-  }
-
-  const jsonData = JSON.stringify(credentialsObj);
-  const encryptedData = encryptData(jsonData);
-  await atomicWriteFile(CREDENTIALS_FILE, encryptedData);
-}
-
-export async function getCredentials(accountId: string): Promise<StoredCredentials | null> {
-  const credentials = await loadCredentials();
-  return credentials.get(accountId) || null;
-}
-
-export async function setCredentials(accountId: string, email: string, password: string): Promise<void> {
-  const credentials = await loadCredentials();
-  credentials.set(accountId, { accountId, email, password });
-  await saveCredentials();
 }
 
 /**

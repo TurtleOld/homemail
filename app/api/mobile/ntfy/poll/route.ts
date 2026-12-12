@@ -115,7 +115,7 @@ async function introspectAccessToken(accessToken: string): Promise<Introspection
  */
 async function tokenHasJmapTopic(accessToken: string, topic: string): Promise<boolean> {
   const baseUrl = process.env.STALWART_BASE_URL || 'http://stalwart:8080';
-  const client = new JMAPClient(baseUrl, '', accessToken, topic, 'bearer');
+  const client = new JMAPClient(baseUrl, accessToken, topic);
   const session = await client.getSession();
   const accountIds = Object.keys(session.accounts || {});
   const primaryAccountId = session.primaryAccounts?.mail;

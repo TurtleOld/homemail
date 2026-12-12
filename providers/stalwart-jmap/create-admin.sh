@@ -1,7 +1,8 @@
 #!/bin/bash
 
-# Скрипт для создания администратора в Stalwart Mail Server
-# Использование: ./create-admin.sh <email> <password>
+# Create an administrator in Stalwart Mail Server 0.15 (TOML configuration).
+# On Stalwart 0.16 the administrator is created in the WebUI setup wizard - see DEPLOYMENT.md.
+# Usage: ./create-admin.sh <email> <password>
 
 set -e
 
@@ -22,7 +23,7 @@ echo "Email: $EMAIL"
 echo "Config: $STALWART_CONFIG"
 echo ""
 
-# Проверка существования конфигурации
+# Fail early when there is no configuration to edit
 if [ ! -f "$STALWART_CONFIG" ]; then
     echo "❌ Файл конфигурации не найден: $STALWART_CONFIG"
     echo "💡 Создайте конфигурацию на основе примера:"
@@ -30,12 +31,12 @@ if [ ! -f "$STALWART_CONFIG" ]; then
     exit 1
 fi
 
-# Создание резервной копии
+# Keep the original around so a broken edit can be rolled back
 echo "📋 Создание резервной копии конфигурации..."
 cp "$STALWART_CONFIG" "$STALWART_CONFIG_BACKUP"
 echo "✅ Резервная копия: $STALWART_CONFIG_BACKUP"
 
-# Генерация bcrypt хеша пароля
+# Stalwart stores bcrypt hashes, never plain passwords in production
 echo "🔐 Генерация bcrypt хеша пароля..."
 
 if command -v python3 &> /dev/null; then
@@ -54,7 +55,7 @@ fi
 
 echo "✅ Хеш пароля: ${BCRYPT_HASH:0:20}..."
 
-# Проверка существования пользователя
+# Refuse to add a second entry for an existing account
 if grep -q "name = \"$EMAIL\"" "$STALWART_CONFIG"; then
     echo "⚠️  Пользователь $EMAIL уже существует в конфигурации"
     read -p "Заменить существующего пользователя? (y/n) " -n 1 -r
@@ -64,17 +65,17 @@ if grep -q "name = \"$EMAIL\"" "$STALWART_CONFIG"; then
         exit 1
     fi
     
-    # Удаление старого пользователя
+    # Drop the existing entry so the new hash replaces it
     echo "🗑️  Удаление старого пользователя..."
     sed -i "/\[\[directory\."local"\.users\]\]/,/^$/ { /name = \"$EMAIL\"/,/^$/d; }" "$STALWART_CONFIG"
 fi
 
-# Добавление нового администратора
+# Add the new administrator
 echo "➕ Добавление администратора в конфигурацию..."
 
-# Находим последнюю строку секции directory."local".users и добавляем после неё
+# Append after the last line of the directory."local".users table
 if ! grep -q "\[\[directory\."local"\.users\]\]" "$STALWART_CONFIG"; then
-    # Если секции нет, добавляем после [directory."local"]
+    # No users table yet: insert one after the [directory.local] header
     sed -i "/^\[directory\."local"\]/a\\
 \\
 [[directory.\"local\".users]]\\
@@ -84,7 +85,7 @@ type = \"individual\"\\
 superuser = true
 " "$STALWART_CONFIG"
 else
-    # Добавляем в конец секции
+    # Append another user to the existing table
     cat >> "$STALWART_CONFIG" << EOF
 
 [[directory."local".users]]
@@ -97,7 +98,7 @@ fi
 
 echo "✅ Администратор добавлен в конфигурацию"
 
-# Проверка синтаксиса TOML (если установлен toml-cli)
+# Validate the TOML when a validator is available
 if command -v toml-cli &> /dev/null; then
     echo "🔍 Проверка синтаксиса TOML..."
     if toml-cli validate "$STALWART_CONFIG"; then
@@ -119,13 +120,10 @@ echo "   sudo systemctl restart stalwart"
 echo "   # или"
 echo "   ./stalwart restart"
 echo ""
-echo "2. Проверьте подключение:"
-echo "   curl -X POST https://example.com/jmap \\"
-echo "     -H 'Content-Type: application/json' \\"
-echo "     -H \"Authorization: Basic $(echo -n '$EMAIL:$PASSWORD' | base64)\" \\"
-echo "     -d '{\"using\": [\"urn:ietf:params:jmap:core\"], \"methodCalls\": [[\"Session/get\", {}, \"0\"]]}'"
+echo "2. Проверьте JMAP с токеном доступа (Stalwart 0.16, OAuth):"
+echo "   curl -H \"Authorization: Bearer \$ACCESS_TOKEN\" https://example.com/jmap/session"
 echo ""
-echo "3. Войдите в webmail клиент с учетными данными:"
+echo "3. Войдите в веб-интерфейс Stalwart с учетными данными:"
 echo "   Email: $EMAIL"
-echo "   Password: $PASSWORD"
+echo "   Пароль: тот, что вы передали скрипту"
 echo ""

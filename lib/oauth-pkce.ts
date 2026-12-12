@@ -46,6 +46,20 @@ export function generateState(): string {
 }
 
 /**
+ * Scopes HomeMail requests from Stalwart.
+ *
+ * Stalwart advertises these names for its own grants: `openid` is what makes
+ * `offline_access` issue a refresh token, and `urn:ietf:params:oauth:scope:mail`
+ * covers the JMAP mail capabilities the client calls. The JMAP capability URNs
+ * (`urn:ietf:params:jmap:*`) are not scopes and are rejected by the server.
+ */
+export const STALWART_OAUTH_SCOPES = [
+  'openid',
+  'offline_access',
+  'urn:ietf:params:oauth:scope:mail',
+];
+
+/**
  * Build authorization URL with PKCE parameters
  */
 export interface AuthorizationParams {

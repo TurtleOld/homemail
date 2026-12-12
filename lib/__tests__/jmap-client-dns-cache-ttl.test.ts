@@ -62,7 +62,7 @@ describe('JMAP client DNS cache expiry', () => {
 
   it('serves the cached address inside the TTL without asking DNS again', async () => {
     dnsAnswers('172.17.0.5');
-    const client = new JMAPClient('http://stalwart:8080', '', 'token', 'account-1', 'bearer');
+    const client = new JMAPClient('http://stalwart:8080', 'token', 'account-1');
 
     await resolveUrlToIp(client, downloadUrl('stalwart', 'blob-1'));
     vi.advanceTimersByTime(40_000);
@@ -75,10 +75,8 @@ describe('JMAP client DNS cache expiry', () => {
     dnsAnswers('172.17.0.5', '172.17.0.6');
     const client = new JMAPClient(
       'http://homemail-stalwart:8080',
-      '',
       'token',
-      'account-1',
-      'bearer'
+      'account-1'
     );
 
     const first = await resolveUrlToIp(client, downloadUrl('homemail-stalwart', 'blob-1'));

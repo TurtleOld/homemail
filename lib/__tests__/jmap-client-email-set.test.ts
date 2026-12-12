@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { JMAPClient } from '@/providers/stalwart-jmap/jmap-client';
 
 function clientWithMockedRequest(methodResponse: [string, any, string]) {
-  const client = new JMAPClient('https://stalwart.example.test', '', 'token', 'account-1', 'bearer');
+  const client = new JMAPClient('https://stalwart.example.test', 'token', 'account-1');
   (client as unknown as { request: (...args: any[]) => Promise<any> }).request = vi
     .fn()
     .mockResolvedValue({ methodResponses: [methodResponse] });

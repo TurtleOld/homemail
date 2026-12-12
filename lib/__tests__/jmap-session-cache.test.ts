@@ -27,7 +27,7 @@ function sessionPayload() {
 }
 
 function clientFor(token: string): JMAPClient {
-  return new JMAPClient(BASE_URL, '', token, 'account-93', 'bearer');
+  return new JMAPClient(BASE_URL, token, 'account-93');
 }
 
 describe('JMAPClient session cache', () => {
