@@ -46,7 +46,27 @@
 
 ```bash
 git pull
-docker compose -f docker-compose.production.yml up -d
+./deploy.sh production
+```
+
+`deploy.sh` выполняет `pull`, `down` и `up -d`, передаёт `docker-compose.migrate.yml` в
+каждый вызов compose, если файл лежит рядом, и отказывается останавливать Stalwart, в
+томе которого нет отметки `.migrated-v016`. Для скрипта на хосте нужен Node.js.
+
+Без Node.js на хосте обновляйте compose вручную, но только после того, как «Переход с
+Stalwart 0.15 на 0.16» в `DEPLOYMENT.md` выполнен до конца: первый старт 0.16 поверх
+базы 0.15 безвозвратно удаляет аккаунты, домены и настройки. Команды ниже отметку
+`.migrated-v016` не проверяют, а потерянный `docker-compose.migrate.yml` вернёт compose
+к старому тому с данными 0.15.
+
+```bash
+git pull
+
+COMPOSE="docker compose -f docker-compose.production.yml"
+[ -f docker-compose.migrate.yml ] && COMPOSE="$COMPOSE -f docker-compose.migrate.yml"
+
+$COMPOSE pull
+$COMPOSE up -d
 ```
 
 ### 2. PM2 (Node.js Process Manager)
@@ -186,8 +206,8 @@ sudo journalctl -u mailclient -f   # Логи
 # Stalwart Configuration
 STALWART_BASE_URL=https://mail.example.com
 STALWART_SMTP_HOST=mail.example.com
-STALWART_SMTP_PORT=587
-STALWART_SMTP_SECURE=false
+STALWART_SMTP_PORT=465
+STALWART_SMTP_SECURE=true
 STALWART_PUBLIC_URL=https://mail.example.com
 
 # OAuth Configuration (обязательна: вход только через OAuth 2.1 + PKCE)
@@ -199,6 +219,10 @@ OAUTH_REDIRECT_URI=https://your-domain.com/api/auth/oauth/callback
 NODE_ENV=production
 PORT=3000
 NEXT_PUBLIC_APP_URL=https://your-domain.com
+
+# Секрет сессий (обязателен): им шифруются файлы данных и бэкапы.
+# Сгенерируйте: openssl rand -base64 32
+SESSION_SECRET=
 
 # Reverse proxy (nginx/Traefik) выставляет X-Forwarded-*
 TRUST_PROXY=true
@@ -323,8 +347,22 @@ curl https://<домен>/api/health
 
 ```bash
 git pull
-docker compose -f docker-compose.production.yml down
-docker compose -f docker-compose.production.yml up -d
+./deploy.sh production
+```
+
+Отметку `.migrated-v016` и `docker-compose.migrate.yml` проверяет сам скрипт. Без
+Node.js на хосте обновляйте вручную - только после того, как «Переход с Stalwart 0.15
+на 0.16» в `DEPLOYMENT.md` выполнен до конца:
+
+```bash
+git pull
+
+COMPOSE="docker compose -f docker-compose.production.yml"
+[ -f docker-compose.migrate.yml ] && COMPOSE="$COMPOSE -f docker-compose.migrate.yml"
+
+$COMPOSE pull
+$COMPOSE down
+$COMPOSE up -d
 ```
 
 ### PM2:

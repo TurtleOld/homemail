@@ -10,6 +10,12 @@ const SESSIONS_FILE = path.join(DATA_DIR, 'sessions.json');
  * Write data to a file atomically: write to a temp file, then rename.
  * Prevents partial-write corruption for security-critical files.
  *
+ * The file is created owner-only: these slots carry sessions, OAuth tokens and
+ * account settings, and a temp file created with the default umask keeps them
+ * readable by every local user once it is renamed into place. The explicit
+ * chmod repeats the mode so that a process with a permissive umask cannot widen
+ * what the write produced.
+ *
  * The temp name carries a random UUID rather than a timestamp: two writes in
  * the same process during the same millisecond (two requests, or two calls in
  * one tick) would otherwise share a temp path, and one of them would rename the
@@ -19,7 +25,8 @@ export async function atomicWriteFile(filePath: string, content: string): Promis
   await fs.mkdir(path.dirname(filePath), { recursive: true });
   const tmp = `${filePath}.tmp.${process.pid}.${crypto.randomUUID()}`;
   try {
-    await fs.writeFile(tmp, content, 'utf-8');
+    await fs.writeFile(tmp, content, { encoding: 'utf-8', mode: 0o600 });
+    await fs.chmod(tmp, 0o600);
     await fs.rename(tmp, filePath);
   } catch (err) {
     // Best-effort cleanup of temp file on failure.

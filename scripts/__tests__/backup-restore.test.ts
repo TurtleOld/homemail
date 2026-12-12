@@ -2,7 +2,11 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+const execFileAsync = promisify(execFile);
 
 const originalEnv = process.env;
 const ENCRYPTION_KEY = 'roundtrip-test-encryption-key-0123456789';
@@ -14,6 +18,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   process.env = originalEnv;
   await fs.rm(workDir, { recursive: true, force: true });
 });
@@ -54,6 +59,15 @@ async function decryptBackupFile(filePath: string, key: string): Promise<Buffer>
   const decipher = crypto.createDecipheriv('aes-256-gcm', derived, iv);
   decipher.setAuthTag(tag);
   return Buffer.concat([decipher.update(encrypted.subarray(32)), decipher.final()]);
+}
+
+/** Encrypts an archive in the backup format, for archives this code did not write. */
+async function encryptBackupFile(data: Buffer, key: string): Promise<Buffer> {
+  const derived = crypto.scryptSync(key, 'backup-salt', 32);
+  const iv = crypto.randomBytes(16);
+  const cipher = crypto.createCipheriv('aes-256-gcm', derived, iv);
+  const encrypted = Buffer.concat([cipher.update(data), cipher.final()]);
+  return Buffer.concat([iv, cipher.getAuthTag(), encrypted]);
 }
 
 describe('CLI backup', () => {
@@ -162,6 +176,149 @@ describe('CLI backup', () => {
 
     const archive = await decryptBackupFile(backupPath, ENCRYPTION_KEY);
     expect(archive.subarray(0, 2)).toEqual(Buffer.from([0x1f, 0x8b]));
+  });
+
+  it('writes the archive owner-only and leaves no partial file behind', async () => {
+    const dataDir = path.join(workDir, 'data');
+    const backupDir = path.join(dataDir, 'backups');
+    await writeFixture(dataDir);
+    process.env = {
+      ...originalEnv,
+      DATA_DIR: dataDir,
+      BACKUP_DIR: backupDir,
+      BACKUP_ENCRYPTION_KEY: ENCRYPTION_KEY,
+    };
+    // A permissive umask must not widen the archive beyond its owner.
+    const originalUmask = process.umask(0);
+    vi.resetModules();
+
+    try {
+      const { createBackup } = await import('../backup');
+      const backupPath = await createBackup();
+
+      const stats = await fs.stat(backupPath);
+      expect(stats.mode & 0o777).toBe(0o600);
+
+      const entries = await fs.readdir(backupDir);
+      expect(entries).toEqual([path.basename(backupPath)]);
+    } finally {
+      process.umask(originalUmask);
+    }
+  });
+});
+
+/**
+ * Write a legacy-shaped backup: encrypted, with entries packed world-readable.
+ *
+ * Args:
+ *   backupDir: Directory the restore script reads backups from.
+ *   files: Archive-relative file names and their contents.
+ */
+async function writeLegacyArchive(backupDir: string, files: Record<string, string>): Promise<void> {
+  const sourceDir = await fs.mkdtemp(path.join(workDir, 'legacy-'));
+  const archiveEntries: string[] = [];
+
+  for (const [name, content] of Object.entries(files)) {
+    const filePath = path.join(sourceDir, name);
+    await fs.mkdir(path.dirname(filePath), { recursive: true, mode: 0o755 });
+    await fs.writeFile(filePath, content);
+    await fs.chmod(filePath, 0o644);
+    archiveEntries.push(`./${name}`);
+  }
+
+  const archivePath = path.join(workDir, 'legacy.tar.gz');
+  await execFileAsync('tar', ['-czf', archivePath, '-C', sourceDir, ...archiveEntries]);
+
+  await fs.mkdir(backupDir, { recursive: true });
+  await fs.writeFile(
+    path.join(backupDir, 'backup-legacy.tar.gz'),
+    await encryptBackupFile(await fs.readFile(archivePath), ENCRYPTION_KEY)
+  );
+}
+
+describe('CLI restore permissions', () => {
+  it('makes entries an older archive packed world-readable owner-only', async () => {
+    const backupDir = path.join(workDir, 'backups');
+    await writeLegacyArchive(backupDir, {
+      'sessions.json': '{"session":"marker-legacy"}',
+      'security-logs/app.log': 'marker-log',
+    });
+
+    const restoreDir = path.join(workDir, 'restored');
+    // The archive carries this directory too, at a mode its owner chose.
+    await fs.mkdir(path.join(restoreDir, 'security-logs'), { recursive: true });
+    await fs.chmod(path.join(restoreDir, 'security-logs'), 0o755);
+    // Not part of the archive: the permissions its owner gave it must survive.
+    const unrelatedPath = path.join(restoreDir, 'labels_user.json');
+    await fs.writeFile(unrelatedPath, 'marker-unrelated');
+    await fs.chmod(unrelatedPath, 0o640);
+
+    process.env = {
+      ...originalEnv,
+      DATA_DIR: restoreDir,
+      BACKUP_DIR: backupDir,
+      BACKUP_ENCRYPTION_KEY: ENCRYPTION_KEY,
+    };
+    vi.resetModules();
+    const { restoreBackup } = await import('../restore');
+
+    // The staging directory lives under the OS temp directory, which is often a
+    // different filesystem from the data volume; rename cannot cross one.
+    vi.spyOn(fs, 'rename').mockRejectedValueOnce(
+      Object.assign(new Error('cross-device link'), { code: 'EXDEV' })
+    );
+    const copyFile = vi.spyOn(fs, 'copyFile');
+
+    await restoreBackup('backup-legacy.tar.gz');
+
+    // One entry was moved by copy, so the fallback and its chmod were exercised.
+    expect(copyFile).toHaveBeenCalledTimes(1);
+
+    const modeOf = async (name: string): Promise<number> =>
+      (await fs.stat(path.join(restoreDir, name))).mode & 0o777;
+
+    await expect(fs.readFile(path.join(restoreDir, 'sessions.json'), 'utf-8')).resolves.toContain(
+      'marker-legacy'
+    );
+    expect(await modeOf('sessions.json')).toBe(0o600);
+    expect(await modeOf('security-logs')).toBe(0o700);
+    expect(await modeOf('security-logs/app.log')).toBe(0o600);
+
+    await expect(fs.readFile(unrelatedPath, 'utf-8')).resolves.toBe('marker-unrelated');
+    expect(await modeOf('labels_user.json')).toBe(0o640);
+  });
+
+  it('keeps the live file and no temp file when the cross-device copy fails', async () => {
+    const backupDir = path.join(workDir, 'backups');
+    await writeLegacyArchive(backupDir, { 'sessions.json': '{"session":"marker-archive"}' });
+
+    const restoreDir = path.join(workDir, 'restored');
+    await fs.mkdir(restoreDir, { recursive: true });
+    const livePath = path.join(restoreDir, 'sessions.json');
+    await fs.writeFile(livePath, 'live-sessions');
+    await fs.chmod(livePath, 0o640);
+
+    process.env = {
+      ...originalEnv,
+      DATA_DIR: restoreDir,
+      BACKUP_DIR: backupDir,
+      BACKUP_ENCRYPTION_KEY: ENCRYPTION_KEY,
+    };
+    vi.resetModules();
+    const { restoreBackup } = await import('../restore');
+
+    vi.spyOn(fs, 'rename').mockRejectedValue(
+      Object.assign(new Error('cross-device link'), { code: 'EXDEV' })
+    );
+    vi.spyOn(fs, 'copyFile').mockRejectedValue(
+      Object.assign(new Error('no space left on device'), { code: 'ENOSPC' })
+    );
+
+    await expect(restoreBackup('backup-legacy.tar.gz')).rejects.toThrow(/no space left/);
+
+    await expect(fs.readFile(livePath, 'utf-8')).resolves.toBe('live-sessions');
+    expect((await fs.stat(livePath)).mode & 0o777).toBe(0o640);
+    expect(await fs.readdir(restoreDir)).toEqual(['sessions.json']);
   });
 });
 
