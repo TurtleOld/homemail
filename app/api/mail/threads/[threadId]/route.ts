@@ -2,8 +2,8 @@ import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import { getMailProviderForAccount } from '@/lib/get-provider';
 import { getSession } from '@/lib/session';
-import { protectMessageForDelivery } from '@/lib/protected-message-content';
 import { logger } from '@/lib/logger';
+import { protectMessageForDelivery } from '@/lib/protected-message-content';
 
 const paramsSchema = z.object({
   threadId: z.string().min(1).max(512),
@@ -53,10 +53,8 @@ export async function GET(
 
   return NextResponse.json({
     ...thread,
-    messages: thread.messages.map((message) => protectMessageForDelivery(
-      message,
-      session.accountId,
-      { remoteImagesEnabled: true },
-    )),
+    messages: thread.messages.map((message) =>
+      protectMessageForDelivery(message, session.accountId, { remoteImagesEnabled: true })
+    ),
   });
 }

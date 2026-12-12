@@ -21,7 +21,13 @@ import { draftAttachmentsFromMessage } from '@/lib/draft-attachments';
 import { logger } from '@/lib/logger';
 import { JMAPClient, type JMAPEmail } from './jmap-client';
 import { resolveActualAccountId } from '@/lib/jmap-account-id';
-import { convertFilterToJMAP } from '@/lib/filter-to-jmap';
+import {
+  andFilters,
+  collectFilterConditions,
+  convertFilterToJMAP,
+  isFilterOperator,
+  type JMAPFilter,
+} from '@/lib/filter-to-jmap';
 import { OAuthJMAPClient } from '@/lib/oauth-jmap-client';
 import { getCredentials, readStorage, writeStorage } from '@/lib/storage';
 import { getAuthMode } from '@/lib/auth-config';
@@ -530,6 +536,10 @@ const QUICK_FILTER_KEYS = new Set(['inMailbox', 'hasKeyword', 'notKeyword', 'has
 /**
  * Builds the JMAP filter for one folder listing.
  *
+ * The search text becomes one more condition rather than a filter of its own, so
+ * a quick filter the user left on cannot drop it, and the composed tree keeps
+ * the mailbox scope `convertFilterToJMAP` applies to every branch.
+ *
  * Args:
  *   folderId: Folder the listing is scoped to.
  *   options: Search text, quick filter and the structured message filter.
@@ -544,75 +554,69 @@ function buildEmailQueryFilter(
     filter?: 'unread' | 'starred' | 'attachments';
     messageFilter?: import('@/lib/types').MessageFilter;
   }
-): { mailboxId: string; cleanFilter: Record<string, any> } {
-  let filter: any = {
-    inMailbox: folderId,
-  };
+): { mailboxId: string; cleanFilter: JMAPFilter } {
+  const parts: JMAPFilter[] = [];
 
   if (options.messageFilter) {
-    const jmapFilter = convertFilterToJMAP(
-      options.messageFilter.filterGroup,
-      options.messageFilter.quickFilter,
-      options.messageFilter.securityFilter,
-      folderId
+    parts.push(
+      convertFilterToJMAP(
+        options.messageFilter.filterGroup,
+        options.messageFilter.quickFilter,
+        options.messageFilter.securityFilter,
+        folderId
+      )
     );
-    filter = { ...filter, ...jmapFilter };
-    if (!filter.inMailbox) {
-      filter.inMailbox = folderId;
-    }
+  } else {
+    parts.push({ inMailbox: folderId });
   }
 
   if (options.filter === 'unread') {
-    filter.notKeyword = '$seen';
+    parts.push({ notKeyword: '$seen' });
   } else if (options.filter === 'starred') {
-    filter.hasKeyword = '$flagged';
+    parts.push({ hasKeyword: '$flagged' });
   } else if (options.filter === 'attachments') {
-    filter.hasAttachment = true;
+    parts.push({ hasAttachment: true });
   }
 
-  const mailboxId = filter.inMailbox || folderId;
-  const cleanFilter: any = {
-    inMailbox: mailboxId,
-  };
-  if (filter.text) cleanFilter.text = filter.text;
-  if (filter.hasAttachment !== undefined) cleanFilter.hasAttachment = filter.hasAttachment;
-  if (filter.hasKeyword) cleanFilter.hasKeyword = filter.hasKeyword;
-  if (filter.notKeyword) cleanFilter.notKeyword = filter.notKeyword;
-  if (filter.from) cleanFilter.from = filter.from;
-  if (filter.to) cleanFilter.to = filter.to;
-  if (filter.cc) cleanFilter.cc = filter.cc;
-  if (filter.bcc) cleanFilter.bcc = filter.bcc;
-  if (filter.subject) cleanFilter.subject = filter.subject;
-  if (filter.after) cleanFilter.after = filter.after;
-  if (filter.before) cleanFilter.before = filter.before;
-  if (filter.minSize !== undefined) cleanFilter.minSize = filter.minSize;
-  if (filter.maxSize !== undefined) cleanFilter.maxSize = filter.maxSize;
-  if (filter.header && filter.header.length > 0) cleanFilter.header = filter.header;
-
-  if (!options.q) {
-    return { mailboxId, cleanFilter };
+  if (options.q) {
+    const q = options.q;
+    parts.push({
+      operator: 'OR',
+      conditions: [{ from: q }, { to: q }, { subject: q }, { body: q }],
+    });
   }
 
-  // The search text is one more condition rather than a filter of its own, so
-  // a quick filter the user left on cannot drop it.
-  return {
-    mailboxId,
-    cleanFilter: {
-      operator: 'AND',
-      conditions: [
-        cleanFilter,
-        {
-          operator: 'OR',
-          conditions: [
-            { from: options.q },
-            { to: options.q },
-            { subject: options.q },
-            { body: options.q },
-          ],
-        },
-      ],
-    },
-  };
+  const cleanFilter = andFilters(parts);
+  const mailboxId = collectFilterConditions(cleanFilter).inMailbox || folderId;
+
+  return { mailboxId, cleanFilter };
+}
+
+/**
+ * Tells whether a query page leaves matching messages behind.
+ *
+ * A server may clamp the requested page size, so the ids of one page say nothing
+ * about further matches on its own; the reported total does, and the cursor
+ * advances by the ids the page actually returned.
+ *
+ * Args:
+ *   page: Ids of the page, the position it reports and its match count.
+ *   requestedPosition: Position the page was requested at.
+ *   returned: Number of ids the caller kept from the page.
+ *
+ * Returns:
+ *   True when more matches follow the page.
+ */
+function hasMoreAfterPage(
+  page: { ids: string[]; position?: number; total?: number },
+  requestedPosition: number,
+  returned: number
+): boolean {
+  if (typeof page.total === 'number' && Number.isFinite(page.total)) {
+    return (page.position ?? requestedPosition) + returned < page.total;
+  }
+
+  return page.ids.length > returned;
 }
 
 export class StalwartJMAPProvider implements MailProvider {
@@ -702,6 +706,57 @@ export class StalwartJMAPProvider implements MailProvider {
     }
   }
 
+  /**
+   * Reads the addresses the server reports as identities of an account.
+   *
+   * Args:
+   *   accountId: Account whose identities are read.
+   *
+   * Returns:
+   *   Identity addresses as the server reports them.
+   */
+  async getIdentityEmails(accountId: string): Promise<string[]> {
+    const client = await this.getClient(accountId);
+    const session = await client.getSession();
+    const identities = await client.getIdentities(resolveActualAccountId(session, accountId));
+    return identities.map((identity) => identity.email);
+  }
+
+  /**
+   * Counts the distinct messages the account holds across all its mailboxes.
+   *
+   * A mailbox reports a message once per mailbox it is filed in, so summing the
+   * mailbox totals would count such a message twice. The count is reported only
+   * when the query asks for it explicitly, and a missing count is an error
+   * rather than zero, which would misreport the mailbox as empty.
+   *
+   * Args:
+   *   accountId: Account to count.
+   *
+   * Returns:
+   *   The number of messages the server reports for the account.
+   *
+   * Raises:
+   *   Error: When the server answers without a usable total.
+   */
+  async getAccountMessageTotal(accountId: string): Promise<number> {
+    const client = await this.getClient(accountId);
+    const session = await client.getSession();
+    const actualAccountId = resolveActualAccountId(session, accountId);
+    const result = await client.queryEmails('', {
+      accountId: actualAccountId,
+      limit: 1,
+      filter: {},
+      calculateTotal: true,
+    });
+
+    if (typeof result.total !== 'number' || !Number.isFinite(result.total)) {
+      throw new Error('Email/query did not report an account message total');
+    }
+
+    return result.total;
+  }
+
   async getFolders(accountId: string): Promise<Folder[]> {
     try {
       const client = await this.getClient(accountId);
@@ -731,6 +786,7 @@ export class StalwartJMAPProvider implements MailProvider {
           name: mb.name,
           role,
           unreadCount: mb.unreadEmails || 0,
+          totalCount: mb.totalEmails || 0,
         };
       });
     } catch (error) {
@@ -842,7 +898,9 @@ export class StalwartJMAPProvider implements MailProvider {
         });
 
         emailIds = queryResult.ids.slice(0, limit);
-        hasMore = queryResult.ids.length > limit;
+        // A clamped page reports a total the cursor cannot be derived from, and
+        // the ids it returned say how far the next page starts.
+        hasMore = hasMoreAfterPage(queryResult, position, emailIds.length);
         nextQueryState = queryResult.queryState;
         nextClientFilterOffset = queryResult.filteredByClient && hasMore ? limit : undefined;
       }
@@ -909,7 +967,7 @@ export class StalwartJMAPProvider implements MailProvider {
       if (hasMore) {
         nextCursor = Buffer.from(
           JSON.stringify({
-            position: clientFilterOffset === undefined ? position + limit : position,
+            position: clientFilterOffset === undefined ? position + emailIds.length : position,
             queryState: nextQueryState,
             clientFilterOffset: nextClientFilterOffset,
             folderId,
@@ -1011,7 +1069,7 @@ export class StalwartJMAPProvider implements MailProvider {
     client: JMAPClient,
     actualAccountId: string,
     mailboxId: string,
-    cleanFilter: Record<string, any>,
+    cleanFilter: JMAPFilter,
     options: { position?: number; limit: number; quickFilter?: string }
   ): Promise<{
     ids: string[];
@@ -1026,16 +1084,21 @@ export class StalwartJMAPProvider implements MailProvider {
       limit: options.limit,
       filter: cleanFilter,
       sort: [{ property: 'receivedAt', isAscending: false }],
+      calculateTotal: true,
     });
 
     // Only a filter made of quick filter predicates alone may be reapplied
     // here: dropping any other predicate would widen the result to messages
-    // the caller never asked for, and an empty answer stays authoritative.
+    // the caller never asked for, and an empty answer stays authoritative. A
+    // conjunction is checked server-side, and with search terms present the
+    // fallback would return messages they exclude.
+    const conditions = collectFilterConditions(cleanFilter);
     const quickFilterOnly =
-      Object.keys(cleanFilter).every((key) => QUICK_FILTER_KEYS.has(key)) &&
-      (cleanFilter.hasAttachment !== undefined ||
-        cleanFilter.hasKeyword !== undefined ||
-        cleanFilter.notKeyword !== undefined ||
+      !isFilterOperator(cleanFilter) &&
+      Object.keys(conditions).every((key) => QUICK_FILTER_KEYS.has(key)) &&
+      (conditions.hasAttachment !== undefined ||
+        conditions.hasKeyword !== undefined ||
+        conditions.notKeyword !== undefined ||
         options.quickFilter !== undefined);
 
     if (result.ids.length > 0 || !quickFilterOnly || (options.position || 0) > 0) {
@@ -1078,7 +1141,7 @@ export class StalwartJMAPProvider implements MailProvider {
     client: JMAPClient,
     actualAccountId: string,
     mailboxId: string,
-    cleanFilter: Record<string, any>,
+    cleanFilter: JMAPFilter,
     quickFilter?: string
   ): Promise<{ ids: string[]; scanLimited: boolean }> {
     const unfiltered = await client.queryEmails(mailboxId, {
@@ -1099,20 +1162,23 @@ export class StalwartJMAPProvider implements MailProvider {
     });
 
     let filteredEmails = emails;
+    const conditions = collectFilterConditions(cleanFilter);
 
-    if (cleanFilter.hasAttachment === true || quickFilter === 'hasAttachments') {
+    if (conditions.hasAttachment === true || quickFilter === 'hasAttachments') {
       filteredEmails = filteredEmails.filter((email) => email.hasAttachment === true);
     }
 
-    if (cleanFilter.hasKeyword) {
+    if (conditions.hasKeyword) {
+      const keyword = conditions.hasKeyword;
       filteredEmails = filteredEmails.filter((email) => {
-        return email.keywords?.[cleanFilter.hasKeyword] === true;
+        return email.keywords?.[keyword] === true;
       });
     }
 
-    if (cleanFilter.notKeyword) {
+    if (conditions.notKeyword) {
+      const keyword = conditions.notKeyword;
       filteredEmails = filteredEmails.filter((email) => {
-        return email.keywords?.[cleanFilter.notKeyword] !== true;
+        return email.keywords?.[keyword] !== true;
       });
     }
 
@@ -1141,7 +1207,13 @@ export class StalwartJMAPProvider implements MailProvider {
       const [message] = await this.loadMessageDetails(client, actualAccountId, [messageId]);
       return message ?? null;
     } catch (error) {
-      return null;
+      // A failed lookup is not an absent message: the caller must be able to
+      // answer with a server error instead of a 404 its user would trust.
+      logger.error(
+        `[StalwartProvider] Error in getMessage for accountId ${accountId}, messageId ${messageId}:`,
+        error
+      );
+      throw error;
     }
   }
 
@@ -2490,6 +2562,7 @@ export class StalwartJMAPProvider implements MailProvider {
         name: newMailbox.name,
         role: 'custom',
         unreadCount: newMailbox.unreadEmails || 0,
+        totalCount: newMailbox.totalEmails || 0,
       };
     } catch (error) {
       throw error;

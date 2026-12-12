@@ -3,6 +3,61 @@ import { getSession } from '@/lib/session';
 import { getMailProviderForAccount } from '@/lib/get-provider';
 import { readStorage } from '@/lib/storage';
 import { logger } from '@/lib/logger';
+import type { MessageFilter, MessageListItem } from '@/lib/types';
+import type { MailProvider } from '@/providers/mail-provider';
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+const CHART_DAYS = 30;
+const PAGE_SIZE = 500;
+const MAX_PAGES = 40;
+
+/**
+ * Reads every message matching a filter across all result pages.
+ *
+ * A single page would silently report a busy mailbox as empty beyond its limit,
+ * so the counters below aggregate until the provider stops returning a cursor.
+ *
+ * Args:
+ *   provider: Provider serving the mailbox.
+ *   accountId: Account owning the mailbox.
+ *   folderId: Mailbox to read.
+ *   messageFilter: Period filter to apply.
+ *
+ * Returns:
+ *   Every matching message the provider reports.
+ */
+async function collectPeriodMessages(
+  provider: MailProvider,
+  accountId: string,
+  folderId: string,
+  messageFilter: MessageFilter
+): Promise<{ messages: MessageListItem[]; truncated: boolean }> {
+  const messages: MessageListItem[] = [];
+  let cursor: string | undefined;
+
+  for (let page = 0; page < MAX_PAGES; page++) {
+    const result = await provider.getMessages(accountId, folderId, {
+      limit: PAGE_SIZE,
+      cursor,
+      messageFilter,
+    });
+    messages.push(...result.messages);
+
+    if (!result.nextCursor) {
+      return { messages, truncated: false };
+    }
+
+    cursor = result.nextCursor;
+  }
+
+  logger.warn('[Statistics] Period counters stopped at the page limit', {
+    accountId,
+    folderId,
+    messages: messages.length,
+  });
+
+  return { messages, truncated: true };
+}
 
 export async function GET() {
   const session = await getSession();
@@ -18,42 +73,46 @@ export async function GET() {
     const inbox = folders.find((f) => f.role === 'inbox');
     const sent = folders.find((f) => f.role === 'sent');
     const drafts = folders.find((f) => f.role === 'drafts');
-    const trash = folders.find((f) => f.role === 'trash');
 
     const now = new Date();
-    const last7Days = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
-    const last30Days = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000);
+    const chartDays = Array.from({ length: CHART_DAYS }, (_, index) =>
+      new Date(now.getTime() - index * DAY_MS).toISOString().split('T')[0]!
+    );
+    // The counters must cover exactly the days the chart shows, so the period
+    // starts at the first bucket instead of a round number of days back.
+    const periodStart = new Date(`${chartDays[chartDays.length - 1]}T00:00:00.000Z`);
+    const periodFilter: MessageFilter = {
+      filterGroup: {
+        logic: 'AND',
+        conditions: [{ field: 'date', operator: 'gte', value: periodStart.toISOString() }],
+      },
+    };
 
-    const inboxMessages = inbox
-      ? await provider.getMessages(session.accountId, inbox.id, {
-          limit: 1000,
-          q: `after:${last30Days.toISOString().split('T')[0]}`,
-        })
-      : { messages: [] };
+    const inboxPeriod = inbox
+      ? await collectPeriodMessages(provider, session.accountId, inbox.id, periodFilter)
+      : { messages: [], truncated: false };
 
-    const sentMessages = sent
-      ? await provider.getMessages(session.accountId, sent.id, {
-          limit: 1000,
-          q: `after:${last30Days.toISOString().split('T')[0]}`,
-        })
-      : { messages: [] };
+    const sentPeriod = sent
+      ? await collectPeriodMessages(provider, session.accountId, sent.id, periodFilter)
+      : { messages: [], truncated: false };
+
+    const inboxMessages = inboxPeriod.messages;
+    const sentMessages = sentPeriod.messages;
+    const truncated = inboxPeriod.truncated || sentPeriod.truncated;
 
     const messagesByDay: Record<string, { incoming: number; outgoing: number }> = {};
-    
-    for (let i = 0; i < 30; i++) {
-      const date = new Date(now.getTime() - i * 24 * 60 * 60 * 1000);
-      const dateKey = date.toISOString().split('T')[0]!;
+    for (const dateKey of chartDays) {
       messagesByDay[dateKey] = { incoming: 0, outgoing: 0 };
     }
 
-    inboxMessages.messages.forEach((msg) => {
+    inboxMessages.forEach((msg) => {
       const dateKey = new Date(msg.date).toISOString().split('T')[0]!;
       if (messagesByDay[dateKey]) {
         messagesByDay[dateKey]!.incoming++;
       }
     });
 
-    sentMessages.messages.forEach((msg) => {
+    sentMessages.forEach((msg) => {
       const dateKey = new Date(msg.date).toISOString().split('T')[0]!;
       if (messagesByDay[dateKey]) {
         messagesByDay[dateKey]!.outgoing++;
@@ -61,7 +120,7 @@ export async function GET() {
     });
 
     const topSenders: Record<string, number> = {};
-    inboxMessages.messages.forEach((msg) => {
+    inboxMessages.forEach((msg) => {
       const sender = msg.from.email;
       topSenders[sender] = (topSenders[sender] || 0) + 1;
     });
@@ -71,10 +130,12 @@ export async function GET() {
       .slice(0, 10)
       .map(([email, count]) => ({ email, count }));
 
-    const totalMessages = folders.reduce((sum, f) => sum + (f.unreadCount || 0), 0);
+    // Per-folder totals count a message once per mailbox it is filed in, so the
+    // account total comes from one account-wide query instead.
+    const totalMessages = await provider.getAccountMessageTotal(session.accountId);
     const totalUnread = inbox?.unreadCount || 0;
-    const totalSent = sentMessages.messages.length;
-    const totalDrafts = drafts?.unreadCount || 0;
+    const totalSent = sentMessages.length;
+    const totalDrafts = drafts?.totalCount || 0;
 
     const messageLabels = await readStorage<Record<string, string[]>>(
       `messageLabels:${session.accountId}`,
@@ -97,6 +158,7 @@ export async function GET() {
         .map(([date, counts]) => ({ date, ...counts })),
       topSenders: topSendersList,
       labelStats,
+      truncated,
       folderStats: folders.map((f) => ({
         id: f.id,
         name: f.name,

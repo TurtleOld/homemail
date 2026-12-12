@@ -1,15 +1,51 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { NextRequest } from 'next/server';
-import { GET, extractAccountIdFromTopic } from '../../app/api/mobile/ntfy/poll/route';
+import { GET } from '../../app/api/mobile/ntfy/poll/route';
 import { JMAPClient } from '@/providers/stalwart-jmap/jmap-client';
+import { derivePushTopic } from '@/lib/push-topic';
 
 vi.mock('@/providers/stalwart-jmap/jmap-client', () => ({
   JMAPClient: vi.fn(),
 }));
 
-function makeRequest(url: string, token?: string): NextRequest {
-  return new NextRequest(url, {
+/**
+ * Builds a poll request for one account topic.
+ *
+ * Args:
+ *   accountId: Account whose topic the client polls.
+ *   token: Bearer token of the mobile client, omitted for unauthenticated calls.
+ *
+ * Returns:
+ *   The request the mobile client sends to the poll proxy.
+ */
+function pollRequest(accountId: string, token?: string): NextRequest {
+  const topic = derivePushTopic(accountId);
+  return new NextRequest(`https://app.example.test/api/mobile/ntfy/poll?topic=${topic}&since=latest`, {
     headers: token ? { Authorization: `Bearer ${token}` } : {},
+  });
+}
+
+const DISCOVERY = {
+  issuer: 'https://mail.example.test',
+  device_authorization_endpoint: 'https://mail.example.test/oauth/device',
+  token_endpoint: 'https://mail.example.test/oauth/token',
+  introspection_endpoint: 'https://mail.example.test/oauth/introspect',
+};
+
+/**
+ * Builds a JSON response the stubbed discovery and token endpoints return.
+ *
+ * Args:
+ *   body: Payload to serialize.
+ *   status: HTTP status of the response.
+ *
+ * Returns:
+ *   The response object.
+ */
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
   });
 }
 
@@ -35,55 +71,49 @@ describe('mobile ntfy poll route', () => {
     vi.restoreAllMocks();
   });
 
-  it('extracts accountId from configured topic pattern', () => {
-    expect(extractAccountIdFromTopic('homemail-user-user@example.com', 'homemail-user-{accountId}'))
-      .toBe('user@example.com');
-    expect(extractAccountIdFromTopic('other-user@example.com', 'homemail-user-{accountId}'))
-      .toBeNull();
-  });
-
   it('returns 401 when Authorization bearer token is missing', async () => {
-    const response = await GET(makeRequest('https://app.example.test/api/mobile/ntfy/poll?topic=homemail-user-user@example.com&since=latest'));
+    const response = await GET(pollRequest('user@example.com'));
 
     expect(response.status).toBe(401);
     expect(global.fetch).not.toHaveBeenCalled();
   });
 
-  it('returns 403 when token account and topic account do not match', async () => {
+  it('returns 403 when the token belongs to another account', async () => {
     vi.mocked(global.fetch)
-      .mockResolvedValueOnce(new Response(JSON.stringify({
-        issuer: 'https://mail.example.test',
-        device_authorization_endpoint: 'https://mail.example.test/oauth/device',
-        token_endpoint: 'https://mail.example.test/oauth/token',
-        introspection_endpoint: 'https://mail.example.test/oauth/introspect',
-      }), { status: 200, headers: { 'Content-Type': 'application/json' } }))
-      .mockResolvedValueOnce(new Response(JSON.stringify({
-        active: true,
-        account_id: 'actual-account@example.com',
-      }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+      .mockResolvedValueOnce(jsonResponse(DISCOVERY))
+      .mockResolvedValueOnce(jsonResponse({ active: true, account_id: 'actual-account@example.com' }));
 
-    const response = await GET(makeRequest(
-      'https://app.example.test/api/mobile/ntfy/poll?topic=homemail-user-other-account@example.com&since=latest',
-      'valid-oauth-token'
-    ));
+    const response = await GET(pollRequest('other-account@example.com', 'valid-oauth-token'));
 
     expect(response.status).toBe(403);
     expect(global.fetch).toHaveBeenCalledTimes(2);
     expect(JSON.stringify(await response.json())).not.toContain(process.env.NTFY_TOKEN);
   });
 
-  it('does not fall back to JMAP bearer validation by default when introspection is unavailable', async () => {
+  it('returns 403 for a topic that belongs to no account', async () => {
     vi.mocked(global.fetch)
-      .mockResolvedValueOnce(new Response(JSON.stringify({
-        issuer: 'https://mail.example.test',
-        device_authorization_endpoint: 'https://mail.example.test/oauth/device',
-        token_endpoint: 'https://mail.example.test/oauth/token',
-      }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+      .mockResolvedValueOnce(jsonResponse(DISCOVERY))
+      .mockResolvedValueOnce(jsonResponse({ active: true, account_id: 'user@example.com' }));
 
-    const response = await GET(makeRequest(
-      'https://app.example.test/api/mobile/ntfy/poll?topic=homemail-user-user@example.com&since=latest',
-      'valid-oauth-token'
-    ));
+    const response = await GET(
+      new NextRequest('https://app.example.test/api/mobile/ntfy/poll?topic=not-a-topic&since=latest', {
+        headers: { Authorization: 'Bearer valid-oauth-token' },
+      })
+    );
+
+    expect(response.status).toBe(403);
+  });
+
+  it('does not fall back to JMAP bearer validation by default when introspection is unavailable', async () => {
+    vi.mocked(global.fetch).mockResolvedValueOnce(
+      jsonResponse({
+        issuer: DISCOVERY.issuer,
+        device_authorization_endpoint: DISCOVERY.device_authorization_endpoint,
+        token_endpoint: DISCOVERY.token_endpoint,
+      })
+    );
+
+    const response = await GET(pollRequest('user@example.com', 'valid-oauth-token'));
 
     expect(response.status).toBe(403);
     expect(global.fetch).toHaveBeenCalledTimes(1);
@@ -91,18 +121,10 @@ describe('mobile ntfy poll route', () => {
 
   it('treats a rejected introspection request as unavailable and denies by default', async () => {
     vi.mocked(global.fetch)
-      .mockResolvedValueOnce(new Response(JSON.stringify({
-        issuer: 'https://mail.example.test',
-        device_authorization_endpoint: 'https://mail.example.test/oauth/device',
-        token_endpoint: 'https://mail.example.test/oauth/token',
-        introspection_endpoint: 'https://mail.example.test/oauth/introspect',
-      }), { status: 200, headers: { 'Content-Type': 'application/json' } }))
+      .mockResolvedValueOnce(jsonResponse(DISCOVERY))
       .mockResolvedValueOnce(new Response('Unauthorized', { status: 401 }));
 
-    const response = await GET(makeRequest(
-      'https://app.example.test/api/mobile/ntfy/poll?topic=homemail-user-user@example.com&since=latest',
-      'valid-oauth-token'
-    ));
+    const response = await GET(pollRequest('user@example.com', 'valid-oauth-token'));
 
     expect(response.status).toBe(403);
     expect(global.fetch).toHaveBeenCalledTimes(2);
@@ -122,50 +144,79 @@ describe('mobile ntfy poll route', () => {
     });
 
     vi.mocked(global.fetch)
-      .mockResolvedValueOnce(new Response(JSON.stringify({
-        issuer: 'https://mail.example.test',
-        device_authorization_endpoint: 'https://mail.example.test/oauth/device',
-        token_endpoint: 'https://mail.example.test/oauth/token',
-        introspection_endpoint: 'https://mail.example.test/oauth/introspect',
-      }), { status: 200, headers: { 'Content-Type': 'application/json' } }))
+      .mockResolvedValueOnce(jsonResponse(DISCOVERY))
       .mockResolvedValueOnce(new Response('Unauthorized', { status: 401 }))
-      .mockResolvedValueOnce(new Response(ntfyBody, {
-        status: 200,
-        headers: { 'Content-Type': 'application/x-ndjson; charset=utf-8' },
-      }));
+      .mockResolvedValueOnce(
+        new Response(ntfyBody, {
+          status: 200,
+          headers: { 'Content-Type': 'application/x-ndjson; charset=utf-8' },
+        })
+      );
 
-    const response = await GET(makeRequest(
-      'https://app.example.test/api/mobile/ntfy/poll?topic=homemail-user-user@example.com&since=latest',
-      'valid-oauth-token'
-    ));
+    const response = await GET(pollRequest('user@example.com', 'valid-oauth-token'));
 
     expect(response.status).toBe(200);
     expect(await response.text()).toBe(ntfyBody);
   });
 
-  it('proxies ntfy polling with server-side NTFY_TOKEN when token matches topic account', async () => {
+  it('authorizes the verbatim topic of an Android JMAP account id', async () => {
     const ntfyBody = '{"id":"msg-1","event":"message","message":"hello"}\n';
 
-    vi.mocked(global.fetch)
-      .mockResolvedValueOnce(new Response(JSON.stringify({
-        issuer: 'https://mail.example.test',
-        device_authorization_endpoint: 'https://mail.example.test/oauth/device',
-        token_endpoint: 'https://mail.example.test/oauth/token',
-        introspection_endpoint: 'https://mail.example.test/oauth/introspect',
-      }), { status: 200, headers: { 'Content-Type': 'application/json' } }))
-      .mockResolvedValueOnce(new Response(JSON.stringify({
-        active: true,
-        account_id: 'user@example.com',
-      }), { status: 200, headers: { 'Content-Type': 'application/json' } }))
-      .mockResolvedValueOnce(new Response(ntfyBody, {
-        status: 200,
-        headers: { 'Content-Type': 'application/x-ndjson; charset=utf-8' },
-      }));
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(jsonResponse(DISCOVERY))
+        .mockResolvedValueOnce(jsonResponse({ active: true, account_id: 'acc-1' }))
+        .mockResolvedValueOnce(
+          new Response(ntfyBody, {
+            status: 200,
+            headers: { 'Content-Type': 'application/x-ndjson; charset=utf-8' },
+          })
+        )
+    );
 
-    const response = await GET(makeRequest(
-      'https://app.example.test/api/mobile/ntfy/poll?topic=homemail-user-user@example.com&since=latest',
-      'valid-oauth-token'
-    ));
+    const response = await GET(pollRequest('acc-1', 'valid-oauth-token'));
+
+    expect(response.status).toBe(200);
+    expect(global.fetch).toHaveBeenNthCalledWith(
+      3,
+      'https://ntfy.example.test/homemail-user-acc-1/json?poll=1&since=latest',
+      expect.objectContaining({ method: 'GET' })
+    );
+  });
+
+  it('keeps accounts apart when the configured pattern has no placeholder', async () => {
+    process.env.NTFY_TOPIC_PATTERN = 'shared';
+
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(jsonResponse(DISCOVERY))
+        .mockResolvedValueOnce(jsonResponse({ active: true, account_id: 'first@example.com' }))
+    );
+
+    const response = await GET(pollRequest('second@example.com', 'valid-oauth-token'));
+
+    expect(response.status).toBe(403);
+  });
+
+  it('proxies ntfy polling of the derived topic with the server-side token', async () => {
+    const ntfyBody = '{"id":"msg-1","event":"message","message":"hello"}\n';
+    const topic = derivePushTopic('user@example.com');
+
+    vi.mocked(global.fetch)
+      .mockResolvedValueOnce(jsonResponse(DISCOVERY))
+      .mockResolvedValueOnce(jsonResponse({ active: true, account_id: 'user@example.com' }))
+      .mockResolvedValueOnce(
+        new Response(ntfyBody, {
+          status: 200,
+          headers: { 'Content-Type': 'application/x-ndjson; charset=utf-8' },
+        })
+      );
+
+    const response = await GET(pollRequest('user@example.com', 'valid-oauth-token'));
 
     expect(response.status).toBe(200);
     const responseBody = await response.text();
@@ -174,7 +225,7 @@ describe('mobile ntfy poll route', () => {
     expect(global.fetch).toHaveBeenCalledTimes(3);
     expect(global.fetch).toHaveBeenNthCalledWith(
       3,
-      'https://ntfy.example.test/homemail-user-user%40example.com/json?poll=1&since=latest',
+      `https://ntfy.example.test/${topic}/json?poll=1&since=latest`,
       expect.objectContaining({
         method: 'GET',
         headers: expect.objectContaining({

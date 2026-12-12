@@ -17,6 +17,8 @@ const TRANSLATE_PROVIDER = (process.env.TRANSLATE_PROVIDER ?? 'google').toLowerC
 /** Maximum characters allowed in a single translate request. */
 const MAX_TEXT_LENGTH = 5000;
 
+const TRANSLATE_REQUEST_TIMEOUT_MS = 10_000;
+
 const translateSchema = z.object({
   text: z.string().min(1).max(MAX_TEXT_LENGTH),
   targetLang: z.string().length(2),
@@ -80,6 +82,7 @@ async function translateGoogle(text: string, targetLang: string, sourceLang?: st
 
   const response = await fetch(url.toString(), {
     headers: { 'User-Agent': 'Mozilla/5.0' },
+    signal: AbortSignal.timeout(TRANSLATE_REQUEST_TIMEOUT_MS),
   });
 
   if (!response.ok) {

@@ -13,10 +13,10 @@ import { Button } from '@/components/ui/button';
 import type { Folder, MessageDetail, MessageListItem, QuickFilterType } from '@/lib/types';
 
 const folders: Folder[] = [
-  { id: 'inbox', name: 'Inbox', role: 'inbox', unreadCount: 8 },
-  { id: 'sent', name: 'Sent', role: 'sent', unreadCount: 0 },
-  { id: 'drafts', name: 'Drafts', role: 'drafts', unreadCount: 2 },
-  { id: 'archive', name: 'Archive', role: 'custom', unreadCount: 0 },
+  { id: 'inbox', name: 'Inbox', role: 'inbox', unreadCount: 8, totalCount: 128 },
+  { id: 'sent', name: 'Sent', role: 'sent', unreadCount: 0, totalCount: 64 },
+  { id: 'drafts', name: 'Drafts', role: 'drafts', unreadCount: 2, totalCount: 3 },
+  { id: 'archive', name: 'Archive', role: 'custom', unreadCount: 0, totalCount: 12 },
 ];
 
 const messages: MessageListItem[] = [

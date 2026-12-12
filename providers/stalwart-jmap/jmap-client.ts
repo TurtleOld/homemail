@@ -2,6 +2,7 @@ import * as dns from 'node:dns';
 import { promisify } from 'node:util';
 import { logger } from '@/lib/logger';
 import { resolveActualAccountId } from '@/lib/jmap-account-id';
+import type { JMAPFilter } from '@/lib/filter-to-jmap';
 import { SendUnknownError } from '../mail-provider';
 
 const lookup = promisify(dns.lookup);
@@ -869,27 +870,10 @@ export class JMAPClient {
       accountId?: string;
       position?: number;
       limit?: number;
-      filter?: {
-        inMailbox?: string;
-        text?: string;
-        body?: string;
-        hasAttachment?: boolean;
-        hasKeyword?: string;
-        notKeyword?: string;
-        from?: string;
-        to?: string;
-        cc?: string;
-        bcc?: string;
-        subject?: string;
-        header?: string[];
-        after?: string;
-        before?: string;
-        minSize?: number;
-        maxSize?: number;
-        operator?: 'AND' | 'OR' | 'NOT';
-        conditions?: any[];
-      };
+      filter?: JMAPFilter;
       sort?: Array<{ property: string; isAscending?: boolean }>;
+      /** Asks the server to report the match count; Stalwart omits it otherwise. */
+      calculateTotal?: boolean;
     }
   ): Promise<{ ids: string[]; position: number; total?: number; queryState?: string }> {
     const targetAccountId = options.accountId || this.accountId;
@@ -912,6 +896,7 @@ export class JMAPClient {
           sort: options.sort || [{ property: 'receivedAt', isAscending: false }],
           position: options.position || 0,
           limit: options.limit || 50,
+          ...(options.calculateTotal ? { calculateTotal: true } : {}),
         },
         '0',
       ],
@@ -1041,7 +1026,14 @@ export class JMAPClient {
         throw new Error('Invalid email get response: missing or invalid data');
       }
 
-      allEmails.push(...(data.list || []));
+      // The `list` member is mandatory in an Email/get response, so its absence
+      // means the server failed rather than that the ids do not exist.
+      if (!Array.isArray(data.list)) {
+        logger.error('[JMAPClient] Email/get response without a list');
+        throw new Error('Invalid email get response: missing list');
+      }
+
+      allEmails.push(...data.list);
     }
 
     return allEmails;

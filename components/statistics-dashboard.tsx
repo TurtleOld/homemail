@@ -19,6 +19,8 @@ interface StatisticsData {
   totalDrafts: number;
   messagesByDay: Array<{ date: string; incoming: number; outgoing: number }>;
   topSenders: Array<{ email: string; count: number }>;
+  /** True when the period counters stopped at the server page limit. */
+  truncated?: boolean;
   folderStats: Array<{ id: string; name: string; role: FolderRole; unreadCount: number }>;
 }
 

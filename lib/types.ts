@@ -30,6 +30,7 @@ export type Folder = {
   name: string;
   role: FolderRole;
   unreadCount: number;
+  totalCount: number;
   parentId?: string;
   color?: string;
 };

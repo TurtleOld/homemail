@@ -1,4 +1,53 @@
-import type { FilterGroup, FilterCondition, FilterField, FilterOperator, QuickFilterType } from './types';
+import type {
+  FilterGroup,
+  FilterCondition,
+  FilterField,
+  FilterOperator,
+  QuickFilterType,
+  MessageFilter,
+} from './types';
+
+/**
+ * Routes a free-text query either to the provider as text or through the parser.
+ *
+ * Clients send structured expressions such as `from:a OR from:b` in the same
+ * field as plain words, and the server never parses `after:`-style text: only a
+ * query with typed predicates becomes a filter, everything else keeps searching
+ * every field. A group already present in the request wins over a parsed one,
+ * because two groups cannot be combined without inventing a precedence.
+ *
+ * Args:
+ *   query: Raw query from the request.
+ *   messageFilter: Filter the client sent separately, if any.
+ *
+ * Returns:
+ *   The text left to search as-is and the filter to apply.
+ */
+export function resolveQuerySearch(
+  query: string | undefined,
+  messageFilter?: MessageFilter
+): { q?: string; messageFilter?: MessageFilter } {
+  if (!query || !FilterQueryParser.isStructured(query)) {
+    return { q: query, messageFilter };
+  }
+
+  const parsed = FilterQueryParser.parse(query);
+  if (!parsed.filterGroup && !parsed.quickFilter) {
+    return { q: query, messageFilter };
+  }
+
+  if (messageFilter?.filterGroup && parsed.filterGroup) {
+    return { q: query, messageFilter };
+  }
+
+  return {
+    messageFilter: {
+      ...messageFilter,
+      filterGroup: parsed.filterGroup ?? messageFilter?.filterGroup,
+      quickFilter: parsed.quickFilter ?? messageFilter?.quickFilter,
+    },
+  };
+}
 
 export class FilterQueryParser {
   private static readonly FIELD_PREFIXES: Record<string, FilterField> = {
@@ -30,35 +79,175 @@ export class FilterQueryParser {
     'is:important': 'important',
   };
 
+  /**
+   * Quick-filter tokens as conditions, for a query whose branches must keep them.
+   *
+   * The values follow the `status` field convention the rule engine evaluates,
+   * so one condition shape covers both the search box and saved rules.
+   */
+  private static readonly QUICK_FILTER_CONDITIONS: Record<string, FilterCondition> = {
+    'is:unread': { field: 'status', operator: 'equals', value: 'unread' },
+    'is:read': { field: 'status', operator: 'equals', value: 'read' },
+    'is:starred': { field: 'status', operator: 'equals', value: 'starred' },
+    'is:important': { field: 'status', operator: 'equals', value: 'important' },
+    'has:attachment': { field: 'attachment', operator: 'equals', value: 'true' },
+    'has:attachments': { field: 'attachment', operator: 'equals', value: 'true' },
+  };
+
+  /**
+   * Parses a search box query into a quick filter and Boolean groups.
+   *
+   * A quick filter applies to the whole result set, so it is lifted out only
+   * when the query is a plain conjunction. In a query with `AND` or `OR` it
+   * stays a condition of its own branch, or `from:a OR is:unread` would turn
+   * into unread mail from `a`.
+   *
+   * Args:
+   *   query: Raw query typed by the user.
+   *
+   * Returns:
+   *   The lifted quick filter and the parsed groups, either possibly absent.
+   */
   static parse(query: string): { quickFilter?: QuickFilterType; filterGroup?: FilterGroup } {
     if (!query || !query.trim()) {
       return {};
     }
 
-    const quickFilter = this.extractQuickFilter(query);
-    const cleanedQuery = this.removeQuickFilters(query);
-    const filterGroup = this.parseFilterGroup(cleanedQuery);
+    const quickPredicates = this.quickPredicates(query);
 
-    return { quickFilter, filterGroup };
+    if (this.hasBooleanOperator(query) || quickPredicates.length > 1) {
+      return { filterGroup: this.parseFilterGroup(query) };
+    }
+
+    if (quickPredicates.length === 1) {
+      const [predicate] = quickPredicates;
+      const remainingQuery = this.dropSegment(query, predicate);
+
+      return {
+        quickFilter: this.QUICK_FILTERS[predicate],
+        filterGroup: this.parseFilterGroup(remainingQuery),
+      };
+    }
+
+    return { filterGroup: this.parseFilterGroup(query) };
   }
 
-  private static extractQuickFilter(query: string): QuickFilterType | undefined {
-    const lowerQuery = query.toLowerCase();
-    for (const [key, value] of Object.entries(this.QUICK_FILTERS)) {
-      if (lowerQuery.includes(key)) {
-        return value;
+  /**
+   * Tells whether a query carries typed predicates instead of plain words.
+   *
+   * Callers use it to decide whether to search the query as text or to parse it
+   * into filter conditions; plain words must keep searching every field.
+   *
+   * Args:
+   *   query: Raw query typed by the user.
+   *
+   * Returns:
+   *   True when the query uses a Boolean operator or a known predicate.
+   */
+  static isStructured(query: string): boolean {
+    return this.tokenize(query).some((token) => {
+      const upper = token.toUpperCase();
+      if (upper === 'AND' || upper === 'OR') return true;
+
+      const fieldMatch = token.match(/^([a-z-]+):/i);
+      if (!fieldMatch) return false;
+
+      const field = fieldMatch[1].toLowerCase();
+      return (
+        Boolean(this.FIELD_PREFIXES[field]) ||
+        field === 'after' ||
+        field === 'before' ||
+        token.toLowerCase() in this.QUICK_FILTER_CONDITIONS
+      );
+    });
+  }
+
+  /**
+   * Tells whether a query combines conditions with `AND` or `OR`.
+   *
+   * Args:
+   *   query: Raw query typed by the user.
+   *
+   * Returns:
+   *   True when either operator appears outside quotes.
+   */
+  private static hasBooleanOperator(query: string): boolean {
+    return this.segments(query).some((segment) => {
+      const upper = segment.toUpperCase();
+      return upper === 'AND' || upper === 'OR';
+    });
+  }
+
+  /**
+   * Splits a query at whitespace, keeping quoted text and its quotes intact.
+   *
+   * Args:
+   *   query: Raw query typed by the user.
+   *
+   * Returns:
+   *   The parts of the query, quoted spans included in the part they belong to.
+   */
+  private static segments(query: string): string[] {
+    const segments: string[] = [];
+    let inQuotes = false;
+    let current = '';
+
+    for (let index = 0; index < query.length; index++) {
+      const character = query[index]!;
+
+      if (character === '"' && query[index - 1] !== '\\') {
+        inQuotes = !inQuotes;
+        current += character;
+        continue;
       }
+
+      if (!inQuotes && /\s/.test(character)) {
+        if (current) segments.push(current);
+        current = '';
+        continue;
+      }
+
+      current += character;
     }
-    return undefined;
+
+    if (current) segments.push(current);
+    return segments;
   }
 
-  private static removeQuickFilters(query: string): string {
-    let cleaned = query;
-    for (const key of Object.keys(this.QUICK_FILTERS)) {
-      const regex = new RegExp(`\\b${key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'gi');
-      cleaned = cleaned.replace(regex, '').trim();
-    }
-    return cleaned;
+  /**
+   * Finds the quick predicates of a query.
+   *
+   * A predicate counts only where it stands alone: `subject:"is:read"` searches
+   * for that text, so a predicate inside quotes or in a field value is not a
+   * filter. Every standing predicate is returned, so a conjunction keeps all of
+   * them instead of letting one replace another.
+   *
+   * Args:
+   *   query: Raw query typed by the user.
+   *
+   * Returns:
+   *   The quick predicates present, as their keys in `QUICK_FILTERS`.
+   */
+  private static quickPredicates(query: string): string[] {
+    return this.segments(query)
+      .map((segment) => segment.toLowerCase())
+      .filter((segment) => Object.prototype.hasOwnProperty.call(this.QUICK_FILTERS, segment));
+  }
+
+  /**
+   * Removes one predicate from a query.
+   *
+   * Args:
+   *   query: Raw query typed by the user.
+   *   predicate: Quick predicate to remove, as returned by `quickPredicates`.
+   *
+   * Returns:
+   *   The query without that predicate.
+   */
+  private static dropSegment(query: string, predicate: string): string {
+    return this.segments(query)
+      .filter((segment) => segment.toLowerCase() !== predicate)
+      .join(' ');
   }
 
   private static parseFilterGroup(query: string): FilterGroup | undefined {
@@ -236,6 +425,19 @@ export class FilterQueryParser {
     }
 
     const token = tokens[i];
+
+    const quickFilterCondition = this.QUICK_FILTER_CONDITIONS[token.toLowerCase()];
+    if (quickFilterCondition) {
+      return {
+        condition: {
+          ...quickFilterCondition,
+          operator: negate ? 'notIn' : quickFilterCondition.operator,
+          caseSensitive: false,
+        },
+        nextIndex: i + 1,
+      };
+    }
+
     const fieldMatch = token.match(/^([a-z-]+):(.+)$/i);
 
     if (fieldMatch) {
@@ -262,10 +464,11 @@ export class FilterQueryParser {
         if (value.startsWith('has:')) {
           cleanValue = value.substring(4);
         }
-        const operator = this.detectOperator(cleanValue);
+        const detectedOperator = field === 'folder' ? 'equals' : this.detectOperator(cleanValue);
+        const operator = negate ? this.negateOperator(detectedOperator) : detectedOperator;
         const condition: FilterCondition = {
           field,
-          operator: negate ? this.negateOperator(operator) : operator,
+          operator,
           value: this.parseValue(field, cleanValue, operator),
           caseSensitive: false,
         };

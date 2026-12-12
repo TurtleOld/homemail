@@ -4,6 +4,7 @@ import { JMAPClient } from '@/providers/stalwart-jmap/jmap-client';
 import { logger } from '@/lib/logger';
 import { getClientIp } from '@/lib/client-ip';
 import { checkRateLimit } from '@/lib/rate-limit';
+import { derivePushTopic } from '@/lib/push-topic';
 import { SecurityLogger } from '@/lib/security-logger';
 
 type IntrospectionResponse = {
@@ -17,25 +18,6 @@ type IntrospectionResponse = {
 
 function trimTrailingSlashes(value: string): string {
   return value.replace(/\/+$/, '');
-}
-
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-export function extractAccountIdFromTopic(topic: string, topicPattern: string): string | null {
-  const placeholder = '{accountId}';
-  const placeholderIndex = topicPattern.indexOf(placeholder);
-
-  if (placeholderIndex === -1 || topicPattern.indexOf(placeholder, placeholderIndex + placeholder.length) !== -1) {
-    return null;
-  }
-
-  const prefix = topicPattern.slice(0, placeholderIndex);
-  const suffix = topicPattern.slice(placeholderIndex + placeholder.length);
-  const pattern = `^${escapeRegExp(prefix)}(.+)${escapeRegExp(suffix)}$`;
-  const match = topic.match(new RegExp(pattern));
-  return match?.[1] ? decodeURIComponent(match[1]) : null;
 }
 
 function getBearerToken(request: NextRequest): string | null {
@@ -55,20 +37,23 @@ function getDiscoveryUrl(): string | null {
   return discoveryUrl || null;
 }
 
-function claimMatchesAccount(introspection: IntrospectionResponse, accountId: string): boolean | null {
-  const claims = [
+/**
+ * Lists the identities an introspection response claims for the token holder.
+ *
+ * Args:
+ *   introspection: Token introspection result.
+ *
+ * Returns:
+ *   Non-empty claim values in the order the claims are trusted.
+ */
+function accountClaims(introspection: IntrospectionResponse): string[] {
+  return [
     introspection.account_id,
     introspection.accountId,
     introspection.sub,
     introspection.username,
     introspection.email,
   ].filter((claim): claim is string => typeof claim === 'string' && claim.length > 0);
-
-  if (claims.length === 0) {
-    return null;
-  }
-
-  return claims.includes(accountId);
 }
 
 async function introspectAccessToken(accessToken: string): Promise<IntrospectionResponse | null> {
@@ -114,16 +99,45 @@ async function introspectAccessToken(accessToken: string): Promise<Introspection
   return (await response.json()) as IntrospectionResponse;
 }
 
-async function tokenHasJmapAccount(accessToken: string, accountId: string): Promise<boolean> {
+/**
+ * Checks whether the bearer token belongs to the account polling a topic.
+ *
+ * A topic carries only a digest of the account id, so authorization compares
+ * the topics derived from the token's claims with the requested one instead of
+ * trusting the request to name an account.
+ *
+ * Args:
+ *   accessToken: Bearer token of the mobile client.
+ *   topic: Topic the client wants to poll.
+ *
+ * Returns:
+ *   True when one of the token's claims owns that topic.
+ */
+async function tokenHasJmapTopic(accessToken: string, topic: string): Promise<boolean> {
   const baseUrl = process.env.STALWART_BASE_URL || 'http://stalwart:8080';
-  const client = new JMAPClient(baseUrl, '', accessToken, accountId, 'bearer');
+  const client = new JMAPClient(baseUrl, '', accessToken, topic, 'bearer');
   const session = await client.getSession();
+  const accountIds = Object.keys(session.accounts || {});
+  const primaryAccountId = session.primaryAccounts?.mail;
 
-  return Object.prototype.hasOwnProperty.call(session.accounts || {}, accountId)
-    || session.primaryAccounts?.mail === accountId;
+  if (primaryAccountId) {
+    accountIds.push(primaryAccountId);
+  }
+
+  return accountIds.some((accountId) => derivePushTopic(accountId) === topic);
 }
 
-async function validateAccessTokenForAccount(accessToken: string, accountId: string): Promise<boolean> {
+/**
+ * Validates a mobile client's token against the topic it wants to poll.
+ *
+ * Args:
+ *   accessToken: Bearer token of the mobile client.
+ *   topic: Topic the client requested.
+ *
+ * Returns:
+ *   True when the token belongs to the account owning that topic.
+ */
+async function validateAccessTokenForTopic(accessToken: string, topic: string): Promise<boolean> {
   try {
     const introspection = await introspectAccessToken(accessToken);
 
@@ -132,14 +146,14 @@ async function validateAccessTokenForAccount(accessToken: string, accountId: str
         return false;
       }
 
-      const claimMatch = claimMatchesAccount(introspection, accountId);
-      if (claimMatch !== null) {
-        return claimMatch;
+      const claims = accountClaims(introspection);
+      if (claims.length > 0) {
+        return claims.some((claim) => derivePushTopic(claim) === topic);
       }
     }
 
     if (process.env.MOBILE_NTFY_ALLOW_JMAP_TOKEN_VALIDATION === 'true') {
-      return await tokenHasJmapAccount(accessToken, accountId);
+      return await tokenHasJmapTopic(accessToken, topic);
     }
 
     logger.warn('[mobile ntfy] OAuth introspection endpoint or account claim is unavailable; refusing JMAP bearer fallback by default');
@@ -182,13 +196,7 @@ export async function GET(request: NextRequest) {
       return NextResponse.json({ error: 'invalid since' }, { status: 400 });
     }
 
-    const topicPattern = process.env.NTFY_TOPIC_PATTERN?.trim() || 'homemail-user-{accountId}';
-    const accountId = extractAccountIdFromTopic(topic, topicPattern);
-    if (!accountId) {
-      return NextResponse.json({ error: 'Forbidden' }, { status: 403 });
-    }
-
-    const authorized = await validateAccessTokenForAccount(accessToken, accountId);
+    const authorized = await validateAccessTokenForTopic(accessToken, topic);
     if (!authorized) {
       return NextResponse.json({ error: 'Forbidden' }, { status: 403 });
     }

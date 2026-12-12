@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import { getSession } from '@/lib/session';
 import { getMailProviderForAccount } from '@/lib/get-provider';
-import { FilterQueryParser } from '@/lib/filter-parser';
+import { FilterQueryParser, resolveQuerySearch } from '@/lib/filter-parser';
 import type { FilterGroup, MessageFilter } from '@/lib/types';
 
 const querySchema = z.object({
@@ -44,12 +44,14 @@ export async function GET(request: NextRequest) {
       }
     }
 
+    const search = resolveQuerySearch(params.q, messageFilter);
+
     const provider =
       getMailProviderForAccount(session.accountId);
 
     const ids = await provider.getMessageIds(session.accountId, params.folderId, {
-      q: params.q,
-      messageFilter,
+      q: search.q,
+      messageFilter: search.messageFilter,
     });
 
     return NextResponse.json({ ids, total: ids.length });
