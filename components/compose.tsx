@@ -96,6 +96,26 @@ export interface SavedDraftTab {
   attachments: DraftAttachment[];
 }
 
+let attachmentIdCounter = 0;
+
+/**
+ * Returns an id that no other attachment row of this session shares.
+ *
+ * A timestamp is not unique on its own: two files added within the same
+ * millisecond used to get one id, and the rows keyed by it lost one file.
+ *
+ * Returns:
+ *   The row id.
+ */
+function createAttachmentId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+
+  attachmentIdCounter += 1;
+  return `attachment-${Date.now()}-${attachmentIdCounter}`;
+}
+
 interface AttachmentFile extends DraftAttachment {
   id: string;
 }
@@ -875,7 +895,7 @@ export function Compose({
         // Another draft may have been opened while the file was read; a file
         // picked for one draft must not land in another.
         if (sessionIdRef.current !== session) return;
-        const id = `${Date.now()}-${i}`;
+        const id = createAttachmentId();
         newAttachments.push({
           id,
           clientId: id,

@@ -17,6 +17,9 @@ export const MAX_ATTACHMENT_COUNT = 20;
 /** Largest number of messages one bulk action may act on. */
 export const MAX_BULK_MESSAGE_IDS = 1000;
 
+/** Largest number of messages one export may carry. */
+export const MAX_BULK_EXPORT_IDS = 100;
+
 /**
  * Raised when the attachments of one message exceed what it may carry.
  *

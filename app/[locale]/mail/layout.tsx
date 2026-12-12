@@ -66,7 +66,7 @@ import { useSwipeable } from 'react-swipeable';
 import { useHotkeys } from 'react-hotkeys-hook';
 import { getMailViewport } from '@/lib/mail-responsive';
 import { getLocalizedFolderName } from '@/lib/folder-name';
-import { MAX_BULK_MESSAGE_IDS } from '@/lib/mail-request-limits';
+import { MAX_BULK_EXPORT_IDS, MAX_BULK_MESSAGE_IDS } from '@/lib/mail-request-limits';
 import { saveResponseBody } from '@/lib/save-response';
 import { cn, parseEmailList } from '@/lib/utils';
 import type { MinimizedDraft, SavedDraftTab } from '@/components/compose';
@@ -781,6 +781,11 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
   const handleBulkExport = async () => {
     if (selectedIds.size === 0) {
       toast.error(t('selectForExport'));
+      return;
+    }
+
+    if (selectedIds.size > MAX_BULK_EXPORT_IDS) {
+      toast.error(t('exportTooMany', { count: MAX_BULK_EXPORT_IDS }));
       return;
     }
 

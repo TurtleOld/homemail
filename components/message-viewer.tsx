@@ -508,7 +508,7 @@ export function MessageViewer({
                   // The browser downloads straight to disk, so an attachment
                   // never has to pass through memory here.
                   const link = document.createElement('a');
-                  link.href = `/api/mail/attachments/${att.id}/download?messageId=${message.id}`;
+                  link.href = `/api/mail/attachments/${encodeURIComponent(att.id)}/download?messageId=${encodeURIComponent(message.id)}`;
                   document.body.appendChild(link);
                   link.click();
                   document.body.removeChild(link);

@@ -75,6 +75,7 @@
     "moveError": "Failed to move message",
     "moveSuccess": "Message moved",
     "selectForExport": "Select messages to export",
+    "exportTooMany": "One export carries at most {count} messages",
     "exportError": "Export failed",
     "exportSuccess": "Exported {count} messages",
     "exportErrorGeneric": "Export error",

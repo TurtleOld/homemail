@@ -5,10 +5,11 @@ import { getMailProviderForAccount } from '@/lib/get-provider';
 import { logger } from '@/lib/logger';
 import { Zip, ZipPassThrough } from 'fflate';
 import type { MessageSourceHandle } from '@/lib/types';
+import { MAX_BULK_EXPORT_IDS } from '@/lib/mail-request-limits';
 
 const exportSchema = z
   .object({
-    messageIds: z.array(z.string().min(1).max(512)).min(1).max(100),
+    messageIds: z.array(z.string().min(1).max(512)).min(1).max(MAX_BULK_EXPORT_IDS),
     format: z.enum(['eml', 'zip']).default('zip'),
   })
   .refine((data) => data.format !== 'eml' || data.messageIds.length === 1, {

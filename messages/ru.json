@@ -75,6 +75,7 @@
     "moveError": "Ошибка перемещения письма",
     "moveSuccess": "Письмо перемещено",
     "selectForExport": "Выберите письма для экспорта",
+    "exportTooMany": "За один экспорт можно выгрузить не более {count} писем",
     "exportError": "Ошибка экспорта писем",
     "exportSuccess": "Экспортировано {count} писем",
     "exportErrorGeneric": "Ошибка экспорта",
