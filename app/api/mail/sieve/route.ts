@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import { getSession } from '@/lib/session';
 import { getMailProviderForAccount } from '@/lib/get-provider';
+import { oauthReauthorizationResponse } from '@/lib/mail-route-errors';
 import type { StalwartJMAPProvider } from '@/providers/stalwart-jmap/stalwart-provider';
 
 function getSieveProvider(accountId: string): StalwartJMAPProvider {
@@ -19,6 +20,11 @@ export async function GET(_request: NextRequest) {
     const scripts = await provider.getSieveScripts(session.accountId);
     return NextResponse.json(scripts);
   } catch (error) {
+    const reauthorization = oauthReauthorizationResponse(error);
+    if (reauthorization) {
+      return reauthorization;
+    }
+
     console.error('[sieve] Error fetching scripts:', error);
     return NextResponse.json(
       { error: 'Failed to fetch Sieve scripts', message: error instanceof Error ? error.message : 'Unknown error' },
@@ -55,6 +61,11 @@ export async function POST(request: NextRequest) {
 
     return NextResponse.json(result);
   } catch (error) {
+    const reauthorization = oauthReauthorizationResponse(error);
+    if (reauthorization) {
+      return reauthorization;
+    }
+
     if (error instanceof z.ZodError) {
       return NextResponse.json({ error: 'Invalid request', details: error.issues }, { status: 400 });
     }
@@ -82,6 +93,11 @@ export async function DELETE(request: NextRequest) {
     await provider.deleteSieveScript(id, session.accountId);
     return NextResponse.json({ success: true });
   } catch (error) {
+    const reauthorization = oauthReauthorizationResponse(error);
+    if (reauthorization) {
+      return reauthorization;
+    }
+
     console.error('[sieve] Error deleting script:', error);
     return NextResponse.json(
       { error: 'Failed to delete Sieve script', message: error instanceof Error ? error.message : 'Unknown error' },

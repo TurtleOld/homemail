@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getSession } from '@/lib/session';
 import { getMailProviderForAccount } from '@/lib/get-provider';
 import { findArchiveFolder } from '@/lib/archive-folder';
+import { oauthReauthorizationResponse } from '@/lib/mail-route-errors';
 
 export async function POST(request: NextRequest) {
   const session = await getSession();
@@ -52,6 +53,11 @@ export async function POST(request: NextRequest) {
 
     return NextResponse.json({ archived: messageIds.length });
   } catch (error) {
+    const reauthorization = oauthReauthorizationResponse(error);
+    if (reauthorization) {
+      return reauthorization;
+    }
+
     console.error('[Archive] Error:', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }

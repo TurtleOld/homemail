@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { getSession } from '@/lib/session';
 import { getMailProviderForAccount } from '@/lib/get-provider';
 import { logger } from '@/lib/logger';
+import { oauthReauthorizationResponse } from '@/lib/mail-route-errors';
 import { simpleParser } from 'mailparser';
 
 const importSchema = z.object({
@@ -76,6 +77,11 @@ export async function POST(request: NextRequest) {
 
     return NextResponse.json({ error: 'Import not supported by provider' }, { status: 501 });
   } catch (error) {
+    const reauthorization = oauthReauthorizationResponse(error);
+    if (reauthorization) {
+      return reauthorization;
+    }
+
     if (error instanceof z.ZodError) {
       return NextResponse.json({ error: 'Invalid input', details: error.issues }, { status: 400 });
     }

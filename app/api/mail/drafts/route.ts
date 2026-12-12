@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { getSession } from '@/lib/session';
 import { getMailProviderForAccount } from '@/lib/get-provider';
 import { logger } from '@/lib/logger';
+import { oauthReauthorizationResponse } from '@/lib/mail-route-errors';
 import { attachmentListSchema, toOutgoingAttachments } from '@/lib/attachment-input';
 import { DraftConflictError } from '@/providers/stalwart-jmap/stalwart-provider';
 
@@ -41,6 +42,11 @@ export async function POST(request: NextRequest) {
 
     return NextResponse.json({ success: true, id: saved.id, attachments: saved.attachments });
   } catch (error) {
+    const reauthorization = oauthReauthorizationResponse(error);
+    if (reauthorization) {
+      return reauthorization;
+    }
+
     if (error instanceof z.ZodError) {
       logger.error('[drafts] Validation error:', error.issues);
       return NextResponse.json({ error: 'Invalid input', details: error.issues }, { status: 400 });

@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import { getSession } from '@/lib/session';
 import { getMailProviderForAccount } from '@/lib/get-provider';
+import { oauthReauthorizationResponse } from '@/lib/mail-route-errors';
 
 const updateFolderSchema = z.object({
   name: z.string().min(1).max(255).optional(),
@@ -36,6 +37,11 @@ export async function PUT(
 
     return NextResponse.json({ error: 'Folder update not supported' }, { status: 501 });
   } catch (error) {
+    const reauthorization = oauthReauthorizationResponse(error);
+    if (reauthorization) {
+      return reauthorization;
+    }
+
     if (error instanceof z.ZodError) {
       return NextResponse.json({ error: 'Invalid input', details: error.issues }, { status: 400 });
     }
