@@ -22,7 +22,6 @@ async function writeFixture(dataDir: string): Promise<void> {
   await fs.mkdir(path.join(dataDir, 'security-logs'), { recursive: true });
   const files: Record<string, string> = {
     'sessions.json': '{"session":"marker-sessions"}',
-    'credentials.enc': 'marker-credentials',
     'user_accounts.json': 'marker-accounts',
     'filters.json': 'marker-filters',
     'filter-rules.json': 'marker-filter-rules',
@@ -36,6 +35,8 @@ async function writeFixture(dataDir: string): Promise<void> {
     'messageLabels_user.json': 'marker-message-labels',
     'oauth_tokens.enc': 'marker-oauth-tokens',
     'oauth_states.enc': 'marker-oauth-states',
+    // Left over from an install that still had the removed password login.
+    'credentials.enc': 'marker-obsolete-passwords',
     'allScheduledMessages.json': 'marker-send-queue',
     'security-logs/app.log': 'marker-security-log',
   };
@@ -75,7 +76,6 @@ describe('CLI backup', () => {
       'allScheduledMessages.json',
       'contactGroups_user.json',
       'contacts_user.json',
-      'credentials.enc',
       'emailTemplates_user.json',
       'filter-jobs.json',
       'filter-rules.json',
@@ -89,6 +89,10 @@ describe('CLI backup', () => {
       'settings_user.json',
       'user_accounts.json',
     ]);
+
+    // The obsolete password store of an upgraded install must not be copied
+    // into new archives, even though the file is still on disk.
+    expect(entries).not.toContain('credentials.enc');
 
     const deepBackupDir = path.join(dataDir, 'backups', 'nested');
     await fs.mkdir(deepBackupDir, { recursive: true });
@@ -129,7 +133,6 @@ describe('CLI backup', () => {
 
     const restored = [
       'sessions.json',
-      'credentials.enc',
       'user_accounts.json',
       'filters.json',
       'filter-rules.json',
@@ -149,6 +152,8 @@ describe('CLI backup', () => {
     for (const name of restored) {
       await expect(fs.readFile(path.join(restoreDir, name), 'utf-8')).resolves.toContain('marker-');
     }
+
+    await expect(fs.access(path.join(restoreDir, 'credentials.enc'))).rejects.toThrow();
 
     for (const transient of ['.health-check', 'oauth_states.lock', 'allScheduledMessages.json.tmp.123.456']) {
       await expect(fs.access(path.join(restoreDir, transient))).rejects.toThrow();

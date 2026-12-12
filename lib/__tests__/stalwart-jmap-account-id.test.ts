@@ -13,6 +13,9 @@ import { StalwartJMAPProvider } from '@/providers/stalwart-jmap/stalwart-provide
 /**
  * Builds a provider whose JMAP client is the given mock.
  *
+ * The account lookup reaches the client through the OAuth client, which is
+ * stubbed to run the request with the same mock.
+ *
  * Args:
  *   client: Mock standing in for the JMAP client of the account.
  *
@@ -21,9 +24,15 @@ import { StalwartJMAPProvider } from '@/providers/stalwart-jmap/stalwart-provide
  */
 function providerWithClient(client: unknown) {
   const provider = new StalwartJMAPProvider();
-  (provider as unknown as { getClient: () => Promise<unknown> }).getClient = vi
-    .fn()
-    .mockResolvedValue(client);
+  const privateProvider = provider as unknown as {
+    getClient: () => Promise<unknown>;
+    getOAuthClient: () => Promise<unknown>;
+  };
+  privateProvider.getClient = vi.fn().mockResolvedValue(client);
+  privateProvider.getOAuthClient = vi.fn().mockResolvedValue({
+    hasValidToken: async () => true,
+    handleJMAPRequest: async (requestFn: (c: unknown) => Promise<unknown>) => requestFn(client),
+  });
   return provider;
 }
 

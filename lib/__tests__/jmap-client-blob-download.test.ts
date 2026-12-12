@@ -22,10 +22,8 @@ import { JMAPClient } from '@/providers/stalwart-jmap/jmap-client';
 function clientWithSession(downloadUrl: string) {
   const client = new JMAPClient(
     'https://stalwart.example.test',
-    '',
     'token',
-    'account-1',
-    'bearer'
+    'account-1'
   );
   vi.spyOn(client, 'getSession').mockResolvedValue({
     apiUrl: 'https://stalwart.example.test/jmap/',

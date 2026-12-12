@@ -1,84 +1,39 @@
 'use client';
 
-import { useState, Suspense, useEffect, type FormEvent } from 'react';
-import { useRouter, useSearchParams, useParams } from 'next/navigation';
+import { Suspense, useState } from 'react';
+import { useSearchParams } from 'next/navigation';
 import { Button } from '@/components/ui/button';
-import { Input } from '@/components/ui/input';
-import { toast } from 'sonner';
 import { useTranslations } from 'next-intl';
 import { LoaderCircle, Mail, ShieldCheck } from 'lucide-react';
 import { isSafeRedirectPath } from '@/lib/safe-redirect';
 
+/**
+ * Sign-in form.
+ *
+ * Authentication is OAuth 2.1 with PKCE only, so the page hands the browser to
+ * the authorization route instead of collecting mailbox credentials itself.
+ */
 function LoginForm() {
-  const router = useRouter();
-  const params = useParams();
-  const locale = params.locale as string;
-  const searchParams = useSearchParams();
   const [loading, setLoading] = useState(false);
-  const [authMode, setAuthMode] = useState<'basic' | 'oauth'>('oauth');
-  const [email, setEmail] = useState('');
-  const [password, setPassword] = useState('');
-  const requestedRedirect = searchParams.get('redirect');
-  const redirect =
-    requestedRedirect && isSafeRedirectPath(requestedRedirect)
-      ? requestedRedirect
-      : `/${locale}/mail`;
+  const requestedRedirect = useSearchParams().get('redirect');
   const t = useTranslations('login');
 
-  useEffect(() => {
-    const controller = new AbortController();
-    fetch('/api/auth/config', { signal: controller.signal })
-      .then((response) => (response.ok ? response.json() : null))
-      .then((config) => {
-        if (!config) return;
-        setAuthMode(config.authMode);
-      })
-      .catch(() => {});
-    return () => controller.abort();
-  }, []);
-
-  const handleOAuthLogin = async () => {
+  /**
+   * Start the authorization flow, keeping the page the user was sent away from.
+   *
+   * The path is only forwarded when it is a relative one; the authorization
+   * route validates it again before storing it with the flow.
+   */
+  const handleOAuthLogin = () => {
     if (loading) return;
 
     setLoading(true);
 
-    try {
-      window.location.href = '/api/auth/oauth/authorize';
-    } catch (error) {
-      console.error('OAuth login error:', error);
-      toast.error(t('oauthError'));
-      setLoading(false);
-    }
-  };
-
-  const handleBasicLogin = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    if (loading) return;
-
-    setLoading(true);
-
-    try {
-      const response = await fetch('/api/auth/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          email,
-          password,
-        }),
-      });
-
-      const payload = await response.json().catch(() => ({}));
-
-      if (!response.ok) {
-        throw new Error(payload.error || t('basicError'));
-      }
-
-      router.push(redirect);
-      router.refresh();
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : t('basicError'));
-      setLoading(false);
-    }
+    const redirect =
+      requestedRedirect && isSafeRedirectPath(requestedRedirect)
+        ? `?redirect=${encodeURIComponent(requestedRedirect)}`
+        : '';
+    window.location.href = `/api/auth/oauth/authorize${redirect}`;
   };
 
   return (
@@ -98,90 +53,45 @@ function LoginForm() {
         </div>
 
         <div className="space-y-6">
-          {authMode === 'basic' ? (
-            <form className="space-y-4" onSubmit={handleBasicLogin}>
-              <div className="space-y-2">
-                <label className="text-sm font-medium text-foreground" htmlFor="email">
-                  {t('email')}
-                </label>
-                <Input
-                  id="email"
-                  type="email"
-                  value={email}
-                  onChange={(event) => setEmail(event.target.value)}
-                  autoComplete="username"
-                  placeholder="user@example.com"
-                  disabled={loading}
-                  required
-                  className="h-control bg-surface-raised"
-                />
+          <Button
+            onClick={handleOAuthLogin}
+            disabled={loading}
+            className="h-control w-full font-semibold shadow-none hover:shadow-none disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {loading ? (
+              <div className="flex items-center justify-center gap-3">
+                <LoaderCircle className="h-5 w-5 animate-spin" aria-hidden="true" />
+                <span>{t('redirecting')}</span>
               </div>
-              <div className="space-y-2">
-                <label className="text-sm font-medium text-foreground" htmlFor="password">
-                  {t('password')}
-                </label>
-                <Input
-                  id="password"
-                  type="password"
-                  value={password}
-                  onChange={(event) => setPassword(event.target.value)}
-                  autoComplete="current-password"
-                  disabled={loading}
-                  required
-                  className="h-control bg-surface-raised"
-                />
+            ) : (
+              <div className="flex items-center justify-center gap-3">
+                <ShieldCheck className="h-5 w-5" aria-hidden="true" />
+                <span>{t('signInOAuth')}</span>
               </div>
-              <Button
-                type="submit"
-                disabled={loading}
-                className="h-control w-full font-semibold shadow-none hover:shadow-none disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                {loading ? t('signingIn') : t('signInBasic')}
-              </Button>
-            </form>
-          ) : (
-            <Button
-              onClick={handleOAuthLogin}
-              disabled={loading}
-              className="h-control w-full font-semibold shadow-none hover:shadow-none disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              {loading ? (
-                <div className="flex items-center justify-center gap-3">
-                  <LoaderCircle className="h-5 w-5 animate-spin" aria-hidden="true" />
-                  <span>{t('redirecting')}</span>
-                </div>
-              ) : (
-                <div className="flex items-center justify-center gap-3">
-                  <ShieldCheck className="h-5 w-5" aria-hidden="true" />
-                  <span>{t('signInOAuth')}</span>
-                </div>
-              )}
-            </Button>
-          )}
+            )}
+          </Button>
 
           <div className="rounded-control border border-border bg-surface-subtle p-4">
             <div className="flex items-start gap-3">
               <ShieldCheck className="mt-0.5 h-5 w-5 flex-shrink-0 text-primary" aria-hidden="true" />
               <div className="space-y-1 text-sm text-muted-foreground">
-                <p className="font-medium text-foreground">
-                  {authMode === 'basic' ? t('basicInfo') : t('oauthInfo')}
-                </p>
-                <p>{authMode === 'basic' ? t('basicInfoDesc') : t('oauthInfoDesc')}</p>
+                <p className="font-medium text-foreground">{t('oauthInfo')}</p>
+                <p>{t('oauthInfoDesc')}</p>
               </div>
             </div>
           </div>
-
-          {process.env.NODE_ENV === 'development' && (
-            <div className="text-center text-xs text-muted-foreground">
-              {t('authMode')} <code className="rounded bg-gray-100 px-2 py-1">{authMode}</code>
-            </div>
-          )}
         </div>
       </div>
     </div>
   );
 }
 
+/**
+ * Sign-in page.
+ *
+ * The search-param read suspends, so the form sits behind a boundary that shows
+ * the loading label while the page is still being rendered.
+ */
 export default function LoginPage() {
   const t = useTranslations('login');
 

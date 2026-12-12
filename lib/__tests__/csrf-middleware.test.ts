@@ -85,7 +85,7 @@ describe('middleware CSRF guard', () => {
 
   it('does not require a token for auth and mobile API routes', async () => {
     const [authResponse, mobileResponse] = await Promise.all([
-      middleware(apiRequest('/api/auth/login', 'POST')),
+      middleware(apiRequest('/api/auth/logout', 'POST')),
       middleware(apiRequest('/api/mobile/ntfy/poll', 'POST')),
     ]);
 

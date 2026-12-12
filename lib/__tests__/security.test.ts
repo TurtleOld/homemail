@@ -1,9 +1,8 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect } from 'vitest';
 import { validateEmail, validateEmailList, sanitizeEmail, isEmailInjectionSafe } from '../email-validator';
 import { validatePath, sanitizeFilename } from '../path-validator';
 import { validateUrl } from '../url-validator';
 import { timingSafeEqual, constantTimeCompare } from '../security-utils';
-import { checkBruteForce, recordFailedAttempt, recordSuccess, __resetBruteForceStoreForTests } from '../brute-force-protection';
 import { analyzeEmailSecurity } from '../email-security';
 import type { MessageDetail } from '../types';
 
@@ -81,40 +80,6 @@ describe('Security Utils', () => {
   it('should perform constant-time string comparison', () => {
     expect(constantTimeCompare('test', 'test')).toBe(true);
     expect(constantTimeCompare('test', 'different')).toBe(false);
-  });
-});
-
-describe('Brute Force Protection', () => {
-  beforeEach(() => {
-    __resetBruteForceStoreForTests();
-  });
-
-  it('should allow requests within limits', () => {
-    const result = checkBruteForce('127.0.0.1', 'test@example.com');
-    expect(result.allowed).toBe(true);
-  });
-
-  it('should block after too many attempts', () => {
-    const ip = '127.0.0.1';
-    const email = 'test@example.com';
-
-    for (let i = 0; i < 6; i++) {
-      recordFailedAttempt(ip, email);
-    }
-
-    const result = checkBruteForce(ip, email);
-    expect(result.allowed).toBe(false);
-  });
-
-  it('should reset on success', () => {
-    const ip = '127.0.0.1';
-    const email = 'test@example.com';
-
-    recordFailedAttempt(ip, email);
-    recordSuccess(ip, email);
-
-    const result = checkBruteForce(ip, email);
-    expect(result.allowed).toBe(true);
   });
 });
 

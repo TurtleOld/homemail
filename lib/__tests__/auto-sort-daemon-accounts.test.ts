@@ -3,7 +3,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const mocks = vi.hoisted(() => ({
   invalidateCache: vi.fn(),
   loadTokens: vi.fn(),
-  loadCredentials: vi.fn(),
   readStorage: vi.fn(),
   writeStorage: vi.fn(),
   getProvider: vi.fn(),
@@ -26,7 +25,6 @@ vi.mock('@/lib/storage', () => ({
   readStorage: mocks.readStorage,
   writeStorage: mocks.writeStorage,
   withStorageLock: async (_keys: string[], fn: () => Promise<unknown>) => fn(),
-  loadCredentials: mocks.loadCredentials,
 }));
 vi.mock('@/lib/get-provider', () => ({
   getMailProviderForAccount: mocks.getProviderForAccount,
@@ -51,13 +49,14 @@ describe('auto-sort daemon account discovery', () => {
   beforeEach(() => {
     vi.resetAllMocks();
     vi.useFakeTimers();
-    process.env.STALWART_AUTH_MODE = 'basic';
     globalThis.__autoSortDaemonStarted = false;
     globalThis.__autoSortDaemonUnsubscribes = new Map();
 
-    mocks.loadTokens.mockResolvedValue(new Map());
-    mocks.loadCredentials.mockResolvedValue(
-      new Map([['basic-account', { accountId: 'basic-account', email: 'user@example.test', password: 'secret' }]])
+    mocks.loadTokens.mockResolvedValue(
+      new Map([
+        ['first@example.test', { accessToken: 'first-token', tokenType: 'Bearer' }],
+        ['second@example.test', { accessToken: 'second-token', tokenType: 'Bearer' }],
+      ])
     );
     mocks.readStorage.mockResolvedValue({});
     mocks.writeStorage.mockResolvedValue(undefined);
@@ -80,11 +79,13 @@ describe('auto-sort daemon account discovery', () => {
     globalThis.__autoSortDaemonUnsubscribes = undefined;
   });
 
-  it('watches accounts loaded from stored credentials in basic mode', async () => {
+  it('watches every account that holds an OAuth token, not just the first', async () => {
     await startAutoSortDaemon();
 
-    expect(mocks.loadCredentials).toHaveBeenCalled();
-    expect(mocks.getProviderForAccount).toHaveBeenCalledWith('basic-account');
-    expect(mocks.subscribeToUpdates).toHaveBeenCalledWith('basic-account', expect.any(Function));
+    expect(mocks.invalidateCache).toHaveBeenCalled();
+    expect(mocks.getProviderForAccount).toHaveBeenCalledWith('first@example.test');
+    expect(mocks.getProviderForAccount).toHaveBeenCalledWith('second@example.test');
+    expect(mocks.subscribeToUpdates).toHaveBeenCalledWith('first@example.test', expect.any(Function));
+    expect(mocks.subscribeToUpdates).toHaveBeenCalledWith('second@example.test', expect.any(Function));
   });
 });

@@ -7,7 +7,6 @@ import { getClientIp } from './client-ip';
 export type SecurityEventType =
   | 'login_failed'
   | 'login_success'
-  | 'login_blocked'
   | 'session_created'
   | 'session_invalidated'
   | 'session_hijack_attempt'
@@ -209,10 +208,6 @@ export class SecurityLogger {
 
   static logLoginSuccess(request: Request, email: string, accountId: string): void {
     this.logEvent('login_success', 'low', request, {}, undefined, email, accountId);
-  }
-
-  static logLoginBlocked(request: Request, email: string, reason: string): void {
-    this.logEvent('login_blocked', 'high', request, { reason }, undefined, email);
   }
 
   static logRateLimitExceeded(request: Request, identifier: string, type: string): void {

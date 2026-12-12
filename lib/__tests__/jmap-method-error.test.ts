@@ -5,10 +5,8 @@ import { SendUnknownError } from '@/providers/mail-provider';
 function clientWithMockedFetch(methodResponse: [string, any, string]) {
   const client = new JMAPClient(
     'https://stalwart.example.test',
-    'user@example.test',
     '',
-    'account-1',
-    'bearer'
+    'account-1'
   );
   vi.spyOn(client, 'getSession').mockResolvedValue({
     apiUrl: 'https://stalwart.example.test/jmap',
@@ -74,10 +72,8 @@ describe('JMAPClient method errors', () => {
   it('marks a dropped submission connection as an unknown delivery result', async () => {
     const client = new JMAPClient(
       'https://stalwart.example.test',
-      'user@example.test',
       'token',
-      'account-1',
-      'bearer'
+      'account-1'
     );
     vi.spyOn(client, 'getIdentities').mockResolvedValue([
       { id: 'identity-1', email: 'user@example.test' },
@@ -90,10 +86,8 @@ describe('JMAPClient method errors', () => {
   it('treats an empty submission response as an unknown delivery result', async () => {
     const client = new JMAPClient(
       'https://stalwart.example.test',
-      'user@example.test',
       'token',
-      'account-1',
-      'bearer'
+      'account-1'
     );
     vi.spyOn(client, 'getIdentities').mockResolvedValue([
       { id: 'identity-1', email: 'user@example.test' },
@@ -106,10 +100,8 @@ describe('JMAPClient method errors', () => {
   it('treats an explicit EmailSubmission/set error as a retryable rejection', async () => {
     const client = new JMAPClient(
       'https://stalwart.example.test',
-      'user@example.test',
       'token',
-      'account-1',
-      'bearer'
+      'account-1'
     );
     vi.spyOn(client, 'getIdentities').mockResolvedValue([
       { id: 'identity-1', email: 'user@example.test' },

@@ -4,12 +4,11 @@ import { logger } from '@/lib/logger';
 import { getPublicStalwartManagementUrl } from '@/lib/stalwart-management-url';
 
 /**
- * OAuth-only mode: Stalwart admin panel proxy is disabled.
+ * Tell the settings page where the Stalwart admin panel lives.
  *
- * This endpoint requires admin credentials for Basic Auth,
- * which are not available in OAuth-only mode.
- *
- * To access Stalwart admin panel, use direct access with admin credentials.
+ * The panel is not proxied: it authenticates with the administrator's own
+ * credentials, which HomeMail does not hold for any account, so the operator
+ * signs in to Stalwart directly and the response only carries the address.
  */
 export async function GET(request: NextRequest) {
   try {
@@ -18,11 +17,10 @@ export async function GET(request: NextRequest) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
 
-    // OAuth-only mode: admin panel requires separate administrator credentials.
     return NextResponse.json(
       {
         available: false,
-        error: 'Stalwart admin panel is not available in OAuth mode',
+        error: 'The Stalwart admin panel is served by Stalwart itself',
         code: 'STALWART_ADMIN_REQUIRES_DIRECT_LOGIN',
         message:
           'Open the Stalwart management interface and sign in with administrator credentials',
@@ -31,7 +29,7 @@ export async function GET(request: NextRequest) {
       { status: 200 }
     );
   } catch (error) {
-    logger.error('Failed to proxy Stalwart Management:', error);
+    logger.error('Failed to resolve the Stalwart management URL:', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
 }

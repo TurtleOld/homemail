@@ -1,5 +1,9 @@
 # Создание администратора в Stalwart Mail Server
 
+> Документ описывает Stalwart **0.15** и его TOML-конфигурацию. На Stalwart 0.16
+> администратор заводится в мастере начальной настройки WebUI, а конфигурация хранится
+> в базе сервера — см. [DEPLOYMENT.md](../../DEPLOYMENT.md).
+
 ## Проблема
 
 Данные из `config.toml` не подходят для входа, потому что это **пример конфигурации**, который нужно применить на самом сервере Stalwart.
@@ -80,21 +84,24 @@ sudo systemctl restart stalwart
 ### Тест 1: Проверка JMAP Discovery
 
 ```bash
-curl https://example.com/.well-known/jmap
+curl -i https://example.com/.well-known/jmap
 ```
 
-Должен вернуть JSON с `apiUrl`, `downloadUrl`, и т.д.
+На Stalwart 0.16 ответ - редирект `307` на `/jmap/session` (значит, discovery доступен);
+на 0.15 - JSON сессии с `apiUrl`, `downloadUrl` и т.д.
 
 ### Тест 2: Проверка JMAP Session
 
+Сессия JMAP отдаётся GET-запросом; метода `Session/get` в JMAP нет. На Stalwart 0.16
+запрос идёт с OAuth-токеном, на 0.15 — с паролем (HTTP Basic):
+
 ```bash
-curl -X POST https://example.com/jmap \
-  -H "Content-Type: application/json" \
-  -H "Authorization: Basic $(echo -n 'admin@example.com:your_password' | base64)" \
-  -d '{
-    "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
-    "methodCalls": [["Session/get", {}, "0"]]
-  }'
+# Stalwart 0.16: сессия живёт по /jmap/session, /.well-known/jmap отвечает редиректом
+curl -H "Authorization: Bearer $ACCESS_TOKEN" https://example.com/jmap/session
+
+# Stalwart 0.15
+curl -H "Authorization: Basic $(echo -n 'admin@example.com:your_password' | base64)" \
+  https://example.com/jmap/session
 ```
 
 Должен вернуть JSON с `accounts` и `primaryAccounts`.
@@ -102,12 +109,17 @@ curl -X POST https://example.com/jmap \
 ### Тест 3: Использование скрипта
 
 ```bash
-./providers/stalwart-jmap/test-connection.sh admin@example.com your_password
+# Stalwart 0.16
+STALWART_BASE_URL=https://example.com STALWART_ACCESS_TOKEN="$ACCESS_TOKEN" \
+    ./providers/stalwart-jmap/test-connection.sh
+
+# Stalwart 0.15
+./providers/stalwart-jmap/test-connection.sh admin@example.com your_password https://example.com
 ```
 
 ## Создание обычных пользователей
 
-После входа администратором в webmail клиент:
+После входа администратором в веб-интерфейс Stalwart:
 
 1. Войдите с учетными данными администратора
 2. Перейдите в раздел управления пользователями (если доступен)
@@ -158,19 +170,27 @@ superuser = false
    tail -f /var/log/stalwart/stalwart.log
    ```
 
-### Пользователь не может войти в webmail
+### Пользователь не может войти в HomeMail
+
+Вход в HomeMail идёт только через OAuth 2.1 + PKCE на сервере Stalwart, пароль ящика
+приложение не принимает.
 
 1. Убедитесь, что `.env.production` содержит правильные настройки:
    ```env
       STALWART_BASE_URL=https://example.com
+      STALWART_PUBLIC_URL=https://example.com
+      OAUTH_CLIENT_ID=mailclient
+      OAUTH_REDIRECT_URI=https://example.com/api/auth/oauth/callback
    ```
+   OAuth-клиент с этим же redirect URI должен быть заведён в WebUI Stalwart: см.
+   [OAuth-клиент для веб-клиента](../../DEPLOYMENT.md#oauth-клиент-для-веб-клиента).
 
 2. Проверьте логи webmail:
    ```bash
-   docker compose logs webmail
+   docker compose -f docker-compose.production.yml logs webmail
    ```
 
-3. Проверьте подключение через test-connection.sh
+3. Проверьте JMAP через test-connection.sh (на 0.16 — с `STALWART_ACCESS_TOKEN`)
 
 ## Безопасность
 

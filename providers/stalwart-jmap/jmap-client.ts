@@ -182,28 +182,19 @@ export class JMAPClient {
   private baseUrl: string;
   private authHeader: string;
   private accountId: string;
-  private email: string;
-  private password: string;
 
-  constructor(
-    baseUrl: string,
-    email: string,
-    password: string,
-    accountId: string,
-    authMode: 'basic' | 'bearer' = 'basic'
-  ) {
+  /**
+   * Build a client that authenticates every JMAP request with an OAuth access token.
+   *
+   * Args:
+   *   baseUrl: Stalwart base URL, with or without a trailing slash.
+   *   accessToken: OAuth access token, sent as the bearer credential.
+   *   accountId: Account the requests are made for.
+   */
+  constructor(baseUrl: string, accessToken: string, accountId: string) {
     this.baseUrl = baseUrl.replace(/\/$/, '');
     this.accountId = accountId;
-    this.email = email;
-    this.password = password;
-
-    if (authMode === 'bearer') {
-      this.authHeader = `Bearer ${password}`;
-      return;
-    }
-
-    const credentials = Buffer.from(`${email}:${password}`).toString('base64');
-    this.authHeader = `Basic ${credentials}`;
+    this.authHeader = `Bearer ${accessToken}`;
   }
 
   private isDockerInternalIp(ip: string): boolean {

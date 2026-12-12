@@ -29,9 +29,8 @@ import {
   type JMAPFilter,
 } from '@/lib/filter-to-jmap';
 import { OAuthJMAPClient } from '@/lib/oauth-jmap-client';
-import { getCredentials, readStorage, writeStorage } from '@/lib/storage';
-import { getAuthMode } from '@/lib/auth-config';
-import { getStalwartBaseUrlCandidates } from '@/lib/stalwart-base-url';
+import { readStorage, writeStorage } from '@/lib/storage';
+import { OAuthReauthorizationRequiredError } from '@/lib/oauth-errors';
 
 interface JMAPStateSnapshot {
   mailboxState: string;
@@ -620,55 +619,65 @@ function hasMoreAfterPage(
 }
 
 export class StalwartJMAPProvider implements MailProvider {
-  private async getClient(accountId: string): Promise<JMAPClient> {
-    if (getAuthMode() === 'basic') {
-      const credentials = await getCredentials(accountId);
-
-      if (!credentials) {
-        throw new Error('Basic credentials required. Please sign in again.');
-      }
-
-      let lastError: unknown = null;
-
-      for (const baseUrl of getStalwartBaseUrlCandidates()) {
-        try {
-          const client = new JMAPClient(
-            baseUrl,
-            credentials.email,
-            credentials.password,
-            accountId,
-            'basic'
-          );
-          await client.getSession();
-          return client;
-        } catch (candidateError) {
-          lastError = candidateError;
-        }
-      }
-
-      throw lastError instanceof Error
-        ? lastError
-        : new Error('Unable to connect to Stalwart using any configured base URL');
-    }
-
+  /**
+   * Build the OAuth client for an account.
+   *
+   * Args:
+   *   accountId: Account the client acts for.
+   *
+   * Returns:
+   *   A client bound to the account's stored grant.
+   *
+   * Raises:
+   *   Error: The OAuth configuration is missing.
+   */
+  private async getOAuthClient(accountId: string): Promise<OAuthJMAPClient> {
     if (!config.oauthDiscoveryUrl || !config.oauthClientId) {
       throw new Error(
         'OAuth configuration missing: OAUTH_DISCOVERY_URL and OAUTH_CLIENT_ID are required'
       );
     }
 
-    const oauthClient = new OAuthJMAPClient({
+    return new OAuthJMAPClient({
       discoveryUrl: config.oauthDiscoveryUrl,
       clientId: config.oauthClientId,
       baseUrl: config.baseUrl,
       accountId: accountId,
     });
+  }
 
-    const hasToken = await oauthClient.hasValidToken();
-    if (!hasToken) {
-      throw new Error('OAuth token required. Please authorize first.');
+  /**
+   * Refuse an account that holds no OAuth token.
+   *
+   * Args:
+   *   oauthClient: Client bound to the account.
+   *
+   * Raises:
+   *   OAuthReauthorizationRequiredError: Nothing can be sent without a token,
+   *     so the user has to sign in again.
+   */
+  private async requireGrant(oauthClient: OAuthJMAPClient): Promise<void> {
+    if (!(await oauthClient.hasValidToken())) {
+      throw new OAuthReauthorizationRequiredError('No valid OAuth token stored for this account');
     }
+  }
 
+  /**
+   * Build a JMAP client for an account from its stored OAuth token.
+   *
+   * Args:
+   *   accountId: Account whose token is used.
+   *
+   * Returns:
+   *   A client that authenticates with the account's access token.
+   *
+   * Raises:
+   *   Error: The OAuth configuration is missing.
+   *   OAuthReauthorizationRequiredError: The account holds no valid token.
+   */
+  private async getClient(accountId: string): Promise<JMAPClient> {
+    const oauthClient = await this.getOAuthClient(accountId);
+    await this.requireGrant(oauthClient);
     return await oauthClient.getJMAPClient();
   }
 
@@ -683,8 +692,12 @@ export class StalwartJMAPProvider implements MailProvider {
 
   async getAccount(accountId: string): Promise<Account | null> {
     try {
-      const client = await this.getClient(accountId);
-      const session = await client.getSession();
+      // The mailbox page treats a failed account lookup as a dead session, so a
+      // revoked token is refreshed and classified here rather than left to
+      // surface as an indistinguishable failure.
+      const oauthClient = await this.getOAuthClient(accountId);
+      await this.requireGrant(oauthClient);
+      const session = await oauthClient.handleJMAPRequest((client) => client.getSession());
 
       const account = session.accounts[resolveActualAccountId(session, accountId)];
 

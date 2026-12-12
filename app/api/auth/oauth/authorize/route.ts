@@ -1,10 +1,17 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { OAuthDiscovery } from '@/lib/oauth-discovery';
-import { generateCodeVerifier, generateCodeChallenge, generateState, buildAuthorizationUrl } from '@/lib/oauth-pkce';
+import {
+  generateCodeVerifier,
+  generateCodeChallenge,
+  generateState,
+  buildAuthorizationUrl,
+  STALWART_OAUTH_SCOPES,
+} from '@/lib/oauth-pkce';
 import { storeOAuthState } from '@/lib/oauth-state-store';
 import { setOAuthStateCookie } from '@/lib/oauth-state-cookie';
 import { logger } from '@/lib/logger';
 import { getClientIp } from '@/lib/client-ip';
+import { isSafeRedirectPath } from '@/lib/safe-redirect';
 import { checkRateLimit } from '@/lib/rate-limit';
 import { SecurityLogger } from '@/lib/security-logger';
 
@@ -121,18 +128,20 @@ export async function GET(request: NextRequest) {
       authorizationEndpoint: endpoints.authorization_endpoint,
       clientId,
       redirectUri,
-      scopes: [
-        'urn:ietf:params:jmap:core',
-        'urn:ietf:params:jmap:mail',
-        'offline_access',
-      ],
+      scopes: STALWART_OAUTH_SCOPES,
       state,
       codeChallenge,
     });
 
     // 6. Store state + verifier (encrypted, temporary) and bind the state to
-    // this browser, so only it can complete the flow.
-    await storeOAuthState(state, codeVerifier);
+    // this browser, so only it can complete the flow. The page the user came
+    // from rides along so sign-in can return them there instead of the inbox.
+    const requestedRedirect = request.nextUrl.searchParams.get('redirect');
+    await storeOAuthState(
+      state,
+      codeVerifier,
+      isSafeRedirectPath(requestedRedirect) ? (requestedRedirect as string) : undefined
+    );
     await setOAuthStateCookie(state);
 
     logger.info('[OAuth Authorize] Authorization URL generated', {

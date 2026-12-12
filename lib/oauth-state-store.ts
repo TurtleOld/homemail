@@ -29,6 +29,8 @@ export interface OAuthState {
   createdAt: number;
   expiresAt: number;
   consumedAt?: number; // set when consumed, kept briefly so duplicate requests can detect it
+  /** Validated relative path to return to after sign-in, if the flow started from a protected page. */
+  redirectTo?: string;
 }
 
 async function ensureDataDir(): Promise<void> {
@@ -131,9 +133,19 @@ async function writeStatesToFile(states: Map<string, OAuthState>): Promise<void>
 }
 
 /**
- * Store OAuth state + code verifier
+ * Store OAuth state, its PKCE verifier and the destination to return to.
+ *
+ * Args:
+ *   state: CSRF state generated for this flow.
+ *   codeVerifier: PKCE verifier matching the challenge sent to the server.
+ *   redirectTo: Relative path to return to after sign-in; already validated by
+ *     the caller, since it is replayed as a browser redirect.
  */
-export async function storeOAuthState(state: string, codeVerifier: string): Promise<void> {
+export async function storeOAuthState(
+  state: string,
+  codeVerifier: string,
+  redirectTo?: string
+): Promise<void> {
   await acquireLock();
   try {
     const states = await readStatesFromFile();
@@ -143,6 +155,7 @@ export async function storeOAuthState(state: string, codeVerifier: string): Prom
       codeVerifier,
       createdAt: now,
       expiresAt: now + STATE_TTL,
+      ...(redirectTo ? { redirectTo } : {}),
     });
     await writeStatesToFile(states);
   } finally {
@@ -169,13 +182,21 @@ export async function isStateRecentlyConsumed(state: string): Promise<boolean> {
  * Retrieve and consume OAuth state (one-time use).
  *
  * Uses file locking to be safe across multiple Node.js worker processes.
- * Returns the codeVerifier if valid and not yet consumed, null otherwise.
  *
  * "Already consumed" states are kept for 30 seconds with consumedAt set,
  * so that a duplicate request arriving within that window gets null (not
  * an error) and the callback handler can check the session instead.
+ *
+ * Args:
+ *   state: State carried back by the authorization server.
+ *
+ * Returns:
+ *   The PKCE verifier and the recorded redirect path, or null when the state
+ *   is unknown, expired or already consumed.
  */
-export async function consumeOAuthState(state: string): Promise<string | null> {
+export async function consumeOAuthState(
+  state: string
+): Promise<{ codeVerifier: string; redirectTo?: string } | null> {
   await acquireLock();
   try {
     const states = await readStatesFromFile();
@@ -198,13 +219,13 @@ export async function consumeOAuthState(state: string): Promise<string | null> {
       return null;
     }
 
-    const codeVerifier = data.codeVerifier;
+    const { codeVerifier, redirectTo } = data;
 
     // Mark as consumed (keep for 30s so duplicate requests can detect it)
     states.set(state, { ...data, consumedAt: Date.now(), expiresAt: Date.now() + 30_000 });
     await writeStatesToFile(states);
 
-    return codeVerifier;
+    return { codeVerifier, redirectTo };
   } finally {
     releaseLock();
   }

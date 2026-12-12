@@ -27,26 +27,26 @@
 2. **Сборка и запуск:**
 
    ```bash
-   docker-compose up -d --build
+   docker compose -f docker-compose.production.yml up -d
    ```
 
 3. **Проверка статуса:**
 
    ```bash
-   docker-compose ps
-   docker-compose logs -f
+   docker compose -f docker-compose.production.yml ps
+   docker compose -f docker-compose.production.yml logs -f
    ```
 
 4. **Остановка:**
    ```bash
-   docker-compose down
+   docker compose -f docker-compose.production.yml down
    ```
 
 #### Обновление:
 
 ```bash
 git pull
-docker-compose up -d --build
+docker compose -f docker-compose.production.yml up -d
 ```
 
 ### 2. PM2 (Node.js Process Manager)
@@ -188,11 +188,12 @@ STALWART_BASE_URL=https://mail.example.com
 STALWART_SMTP_HOST=mail.example.com
 STALWART_SMTP_PORT=587
 STALWART_SMTP_SECURE=false
-STALWART_AUTH_MODE=oauth
+STALWART_PUBLIC_URL=https://mail.example.com
 
-# OAuth Configuration (требуется если STALWART_AUTH_MODE=oauth)
+# OAuth Configuration (обязательна: вход только через OAuth 2.1 + PKCE)
 OAUTH_DISCOVERY_URL=https://mail.example.com/.well-known/oauth-authorization-server
 OAUTH_CLIENT_ID=your-oauth-client-id
+OAUTH_REDIRECT_URI=https://your-domain.com/api/auth/oauth/callback
 
 # Application
 NODE_ENV=production
@@ -214,6 +215,10 @@ TRUST_PROXY=true
 заголовками прокси: без него редиректы после входа могут указывать на
 внутренний адрес контейнера.
 
+Вход в приложение идёт только через OAuth 2.1 + PKCE: OAuth-клиент заводится в WebUI
+Stalwart, а `OAUTH_CLIENT_ID` и `OAUTH_REDIRECT_URI` должны совпадать с ним. Порядок
+описан в [DEPLOYMENT.md](./DEPLOYMENT.md#oauth-клиент-для-веб-клиента).
+
 ## Мониторинг
 
 ### Health Check
@@ -221,7 +226,11 @@ TRUST_PROXY=true
 Приложение предоставляет endpoint для проверки здоровья:
 
 ```bash
-curl http://localhost:3000/api/health
+# С хоста: Nginx опубликован на loopback
+curl http://127.0.0.1:1080/api/health
+
+# Снаружи: через HTTPS-прокси по вашему домену
+curl https://<домен>/api/health
 ```
 
 Ответ:
@@ -237,7 +246,7 @@ curl http://localhost:3000/api/health
 
 ### Логи
 
-- **Docker:** `docker-compose logs -f`
+- **Docker:** `docker compose -f docker-compose.production.yml logs -f`
 - **PM2:** `pm2 logs mailclient`
 - **Systemd:** `sudo journalctl -u mailclient -f`
 - **Nginx:** `/var/log/nginx/mailclient-*.log`
@@ -292,7 +301,7 @@ curl http://localhost:3000/api/health
 
 ### Приложение не запускается
 
-1. Проверьте логи: `docker-compose logs` или `pm2 logs`
+1. Проверьте логи: `docker compose -f docker-compose.production.yml logs` или `pm2 logs`
 2. Убедитесь, что порт 3000 свободен: `lsof -i :3000`
 3. Проверьте переменные окружения: `cat .env.production`
 
@@ -314,8 +323,8 @@ curl http://localhost:3000/api/health
 
 ```bash
 git pull
-docker-compose down
-docker-compose up -d --build
+docker compose -f docker-compose.production.yml down
+docker compose -f docker-compose.production.yml up -d
 ```
 
 ### PM2:

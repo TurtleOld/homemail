@@ -1,39 +1,26 @@
 import { test, expect } from '@playwright/test';
 
 test.describe('login flow', () => {
-  test.beforeEach(async ({ page }) => {
-    await page.route('**/api/auth/config', (route) => route.fulfill({
-      json: { authMode: 'basic', passwordLoginEnabled: true },
-    }));
-  });
-
-  // A successful login sets an AES-256-GCM session cookie signed server-side
-  // with SESSION_SECRET (see lib/session.ts) after a real Stalwart JMAP
-  // handshake — it cannot be faked via page.route mocks, and no seeded
-  // Stalwart test account exists in this environment. Covered by manual/
-  // staging verification instead; revisit once a seeded test account exists.
-  test.skip('logs in with email and password', async ({ page }) => {
+  test('offers OAuth sign-in only', async ({ page }) => {
     await page.goto('/ru/login');
-    await page.getByLabel('Логин').fill('test@example.com');
-    await page.getByLabel('Пароль').fill('password123');
-    await page.getByRole('button', { name: 'Войти по логину и паролю' }).click();
-    await page.waitForURL('**/ru/mail');
-  });
 
-  test('shows an error for a rejected login', async ({ page }) => {
-    await page.route('**/api/auth/login', (route) => route.fulfill({
-      status: 401,
-      json: { error: 'Неверный логин или пароль' },
-    }));
-
-    await page.goto('/ru/login');
     await expect(page.getByRole('heading', { name: 'Добро пожаловать' })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Войти через OAuth' })).toBeVisible();
+    await expect(page.getByLabel('Пароль')).toHaveCount(0);
+    await expect(page.locator('input[type="password"]')).toHaveCount(0);
+  });
 
-    await page.getByLabel('Логин').fill('test@example.com');
-    await page.getByLabel('Пароль').fill('wrong-password');
-    await page.getByRole('button', { name: 'Войти по логину и паролю' }).click();
+  // The authorize route needs a reachable Stalwart to build a real redirect, so
+  // the request itself is what this test asserts: the page starts the OAuth flow.
+  test('starts the OAuth authorization flow', async ({ page }) => {
+    await page.route('**/api/auth/oauth/authorize', (route) =>
+      route.fulfill({ status: 200, contentType: 'text/html', body: '<p>authorize</p>' })
+    );
 
-    await expect(page.getByText('Неверный логин или пароль')).toBeVisible();
-    await expect(page).toHaveURL(/\/ru\/login/);
+    await page.goto('/ru/login');
+    await page.getByRole('button', { name: 'Войти через OAuth' }).click();
+
+    await expect(page.getByText('authorize')).toBeVisible();
+    await expect(page).toHaveURL(/\/api\/auth\/oauth\/authorize$/);
   });
 });

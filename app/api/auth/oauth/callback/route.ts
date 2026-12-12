@@ -10,6 +10,8 @@ import { getAccountSettings } from '@/lib/settings-store';
 import { logger } from '@/lib/logger';
 import { SecurityLogger } from '@/lib/security-logger';
 import { buildPublicUrl } from '@/lib/public-url';
+import { isSafeRedirectPath } from '@/lib/safe-redirect';
+import { STALWART_OAUTH_SCOPES } from '@/lib/oauth-pkce';
 import {
   clearOAuthStateCookie,
   getOAuthStateCookie,
@@ -190,9 +192,9 @@ export async function GET(request: NextRequest) {
     // This browser owned the flow, so the state is spent here.
     await clearOAuthStateCookie();
 
-    const codeVerifier = await consumeOAuthState(state);
+    const consumedState = await consumeOAuthState(state);
 
-    if (!codeVerifier) {
+    if (!consumedState) {
       // Check if state was recently consumed by another worker process (duplicate request scenario).
       // Next.js production runs multiple workers, each with separate memory - the in-memory Set
       // guard doesn't work across workers, so we use the file-based consumedAt marker instead.
@@ -225,6 +227,8 @@ export async function GET(request: NextRequest) {
       loginUrl.searchParams.set('error_code', 'oauth_state_invalid');
       return NextResponse.redirect(loginUrl);
     }
+
+    const { codeVerifier } = consumedState;
 
     logger.info('[OAuth Callback] State validated successfully');
 
@@ -308,10 +312,8 @@ export async function GET(request: NextRequest) {
     // Create JMAP client directly with access token (no need for OAuthJMAPClient yet)
     const jmapClient = new JMAPClient(
       baseUrl,
-      '', // username not needed for bearer auth
       tokenData.access_token,
-      '', // accountId will be determined from session
-      'bearer'
+      '' // accountId will be determined from session
     );
 
     const jmapSession = await jmapClient.getSession();
@@ -349,7 +351,7 @@ export async function GET(request: NextRequest) {
         tokenType: tokenData.token_type || 'Bearer',
         expiresAt,
         refreshToken: tokenData.refresh_token,
-        scopes: tokenData.scope?.split(' ') || ['urn:ietf:params:jmap:core', 'urn:ietf:params:jmap:mail'],
+        scopes: tokenData.scope?.split(' ') ?? [...STALWART_OAUTH_SCOPES],
       });
 
       // Verify token was saved correctly
@@ -372,7 +374,16 @@ export async function GET(request: NextRequest) {
 
     SecurityLogger.logLoginSuccess(request, email, accountId);
 
-    // 9. Redirect to mail inbox with the user's preferred locale
+    // 9. Return the user to the page that sent them to sign-in, if the flow
+    // recorded one: without it, an expired session on /settings would drop
+    // them in the inbox. The path was validated before it was stored, and is
+    // re-checked here because it is replayed as a redirect.
+    const { redirectTo } = consumedState;
+    if (redirectTo && isSafeRedirectPath(redirectTo)) {
+      logger.info('[OAuth Callback] Redirecting to the requested page');
+      return NextResponse.redirect(buildPublicUrl(redirectTo, request));
+    }
+
     const userLocale = await getUserLocale(accountId);
     const mailUrl = buildPublicUrl(`/${userLocale}/mail`, request);
     logger.info('[OAuth Callback] Redirecting to mail inbox', { locale: userLocale });

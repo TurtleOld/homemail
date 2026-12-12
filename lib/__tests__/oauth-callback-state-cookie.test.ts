@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { NextRequest } from 'next/server';
 
 const mocks = vi.hoisted(() => ({
-  consumeOAuthState: vi.fn().mockResolvedValue('verifier-1'),
+  consumeOAuthState: vi.fn().mockResolvedValue({ codeVerifier: 'verifier-1' }),
   isStateRecentlyConsumed: vi.fn().mockResolvedValue(false),
   info: vi.fn(),
   warn: vi.fn(),

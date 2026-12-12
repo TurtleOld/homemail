@@ -63,8 +63,8 @@ vi.mock('@/lib/security-logger', () => ({
 import { GET } from '@/app/api/auth/oauth/authorize/route';
 import { getOAuthStateCookieName } from '@/lib/oauth-state-cookie';
 
-function authorizeRequest(): NextRequest {
-  return new NextRequest('https://mail.example.test/api/auth/oauth/authorize');
+function authorizeRequest(search = ''): NextRequest {
+  return new NextRequest(`https://mail.example.test/api/auth/oauth/authorize${search}`);
 }
 
 function stateFromLocation(location: string | null): string {
@@ -110,6 +110,25 @@ describe('GET /api/auth/oauth/authorize', () => {
     });
     expect(mocks.storeOAuthState).toHaveBeenCalledTimes(1);
     expect(mocks.storeOAuthState.mock.calls[0][0]).toBe(state);
+  });
+
+  it('asks for the scopes Stalwart advertises', async () => {
+    const response = await GET(authorizeRequest());
+
+    const scope = new URL(response.headers.get('location') as string).searchParams.get('scope');
+    expect(scope).toBe('openid offline_access urn:ietf:params:oauth:scope:mail');
+  });
+
+  it('records the page the user was on so sign-in can return them there', async () => {
+    await GET(authorizeRequest('?redirect=%2Fru%2Fsettings'));
+
+    expect(mocks.storeOAuthState).toHaveBeenCalledWith(expect.any(String), expect.any(String), '/ru/settings');
+  });
+
+  it('refuses to record a destination that leaves the site', async () => {
+    await GET(authorizeRequest('?redirect=https%3A%2F%2Fevil.test%2Fphish'));
+
+    expect(mocks.storeOAuthState).toHaveBeenCalledWith(expect.any(String), expect.any(String), undefined);
   });
 
   it('marks the state cookie secure over HTTPS', async () => {

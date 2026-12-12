@@ -11,7 +11,7 @@ import { JMAPClient } from '@/providers/stalwart-jmap/jmap-client';
  *   A client whose session and URL resolution are stubbed.
  */
 function createClient(apiUrl = 'http://stalwart:8080/jmap') {
-  const client = new JMAPClient('http://stalwart:8080', 'user@example.test', 'secret', 'account');
+  const client = new JMAPClient('http://stalwart:8080', 'secret', 'account');
   vi.spyOn(client, 'getSession').mockResolvedValue({ apiUrl } as never);
   (client as unknown as { resolveUrlToIp: (url: string) => Promise<string> }).resolveUrlToIp = (
     url: string

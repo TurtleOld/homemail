@@ -99,10 +99,8 @@ describe('JMAPClient sendEmail', () => {
   it('picks the identity matching the sender address and moves the email to Sent on success', async () => {
     const client = new JMAPClient(
       'https://stalwart.example.test',
-      'user@example.test',
       'token',
-      'account-1',
-      'bearer'
+      'account-1'
     );
     vi.spyOn(client, 'getIdentities').mockResolvedValue([
       { id: 'identity-alias', email: 'alias@example.test' },
@@ -134,10 +132,8 @@ describe('JMAPClient sendEmail', () => {
   it('refuses to submit from an address the account has no identity for', async () => {
     const client = new JMAPClient(
       'https://stalwart.example.test',
-      'user@example.test',
       'token',
-      'account-1',
-      'bearer'
+      'account-1'
     );
     vi.spyOn(client, 'getIdentities').mockResolvedValue([
       { id: 'identity-main', email: 'user@example.test' },

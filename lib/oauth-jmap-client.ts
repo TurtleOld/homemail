@@ -2,6 +2,7 @@ import { OAuthDiscovery } from './oauth-discovery';
 import { OAuthTokenStore, withAccountTokenLock, type StoredToken } from './oauth-token-store';
 import { JMAPClient } from '../providers/stalwart-jmap/jmap-client';
 import { logger } from './logger';
+import { OAuthReauthorizationRequiredError, isCredentialRejection } from './oauth-errors';
 
 interface TokenResponse {
   access_token: string;
@@ -21,10 +22,11 @@ const refreshInFlight = new Map<string, Promise<void>>();
 const REFRESH_FAILURE_COOLDOWN_MS = 60_000;
 const refreshFailureCache = new Map<string, { error: Error; expiresAt: number }>();
 
-// Only invalid_grant/invalid_client/unauthorized_client (RFC 6749 §5.2) are
-// terminal; network errors and 5xx should retry on the next tick instead.
+// Only invalid_grant/invalid_token/invalid_client/unauthorized_client (RFC 6749
+// §5.2, RFC 6750 §3.1) are terminal; network errors and 5xx should retry on the
+// next tick instead.
 function isPermanentGrantFailure(error: Error): boolean {
-  return /invalid_grant|invalid_client|unauthorized_client/i.test(error.message);
+  return /invalid_grant|invalid_token|invalid_client|unauthorized_client/i.test(error.message);
 }
 
 // Requests to the authorization server run inside withAccountTokenLock, whose
@@ -68,9 +70,9 @@ export class OAuthJMAPClient {
     }
 
     const token = await this.tokenStore.getToken(this.config.accountId);
-    
+
     if (!token) {
-      throw new Error('No valid OAuth token found. Please authorize first.');
+      throw new OAuthReauthorizationRequiredError('No OAuth token stored for this account');
     }
 
     if (token.expiresAt && token.expiresAt <= Date.now()) {
@@ -79,59 +81,91 @@ export class OAuthJMAPClient {
           await this.refreshToken();
           const refreshedToken = await this.tokenStore.getToken(this.config.accountId);
           if (!refreshedToken) {
-            throw new Error('Token expired and refresh failed. Please re-authorize.');
+            throw new OAuthReauthorizationRequiredError('Token refresh left no stored token');
           }
           this.jmapClient = new JMAPClient(
             this.config.baseUrl,
-            '',
             refreshedToken.accessToken,
-            this.config.accountId,
-            'bearer'
+            this.config.accountId
           );
           return this.jmapClient;
         } catch (error) {
-          throw new Error(`Token refresh failed: ${error instanceof Error ? error.message : 'Unknown error'}. Please re-authorize.`);
+          if (error instanceof OAuthReauthorizationRequiredError) {
+            throw error;
+          }
+          if (error instanceof Error && isPermanentGrantFailure(error)) {
+            throw new OAuthReauthorizationRequiredError('Refresh token rejected by the authorization server');
+          }
+          throw error;
         }
       } else {
-        throw new Error('Token expired. Please re-authorize.');
+        throw new OAuthReauthorizationRequiredError('Token expired and no refresh token is stored');
       }
     }
 
     this.jmapClient = new JMAPClient(
       this.config.baseUrl,
-      '',
       token.accessToken,
-      this.config.accountId,
-      'bearer'
+      this.config.accountId
     );
 
     return this.jmapClient;
   }
 
+  /**
+   * Run one JMAP request, refreshing the token once if the server rejects it.
+   *
+   * Args:
+   *   requestFn: Callback that performs the request with the built client.
+   *
+   * Returns:
+   *   Whatever `requestFn` returns.
+   *
+   * Raises:
+   *   OAuthReauthorizationRequiredError: The token is gone, the refresh was
+   *     refused for good, or the server still rejects the refreshed token.
+   *   Error: Any other failure, left as it came so a transient one can retry.
+   */
   async handleJMAPRequest<T>(
     requestFn: (client: JMAPClient) => Promise<T>
   ): Promise<T> {
     let client = await this.getJMAPClient();
-    
+
     try {
       return await requestFn(client);
-    } catch (error: any) {
-      if (error?.message?.includes('401') || error?.message?.includes('403') || error?.message?.includes('Unauthorized')) {
-        const token = await this.tokenStore.getToken(this.config.accountId);
-        
-        if (token?.refreshToken) {
-          try {
-            await this.refreshToken();
-            client = await this.getJMAPClient(true);
-            return await requestFn(client);
-          } catch {
-            throw new Error('Token refresh failed. Please re-authorize.');
-          }
-        } else {
-          throw new Error('Token expired. Please re-authorize.');
-        }
+    } catch (error) {
+      if (!isCredentialRejection(error)) {
+        throw error;
       }
-      throw error;
+
+      const token = await this.tokenStore.getToken(this.config.accountId);
+
+      if (!token?.refreshToken) {
+        throw new OAuthReauthorizationRequiredError('Stored token was rejected and no refresh token exists');
+      }
+
+      try {
+        await this.refreshToken();
+      } catch (refreshError) {
+        if (refreshError instanceof OAuthReauthorizationRequiredError) {
+          throw refreshError;
+        }
+        if (refreshError instanceof Error && isPermanentGrantFailure(refreshError)) {
+          throw new OAuthReauthorizationRequiredError('Refresh token rejected by the authorization server');
+        }
+        throw refreshError;
+      }
+
+      client = await this.getJMAPClient(true);
+
+      try {
+        return await requestFn(client);
+      } catch (retryError) {
+        if (isCredentialRejection(retryError)) {
+          throw new OAuthReauthorizationRequiredError('Refreshed token was rejected by the server');
+        }
+        throw retryError;
+      }
     }
   }
 

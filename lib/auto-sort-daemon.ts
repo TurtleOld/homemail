@@ -3,8 +3,7 @@ import { processNewMessage } from '@/lib/process-new-message';
 import { sendPushNotification } from '@/lib/ntfy';
 import { OAuthTokenStore } from '@/lib/oauth-token-store';
 import { claimNextPendingJob, markJobCompleted, markJobFailed, cleanupOldJobs, resetStuckProcessingJobs, type FilterJob } from '@/lib/filter-job-queue';
-import { readStorage, writeStorage, withStorageLock, loadCredentials } from '@/lib/storage';
-import { getAuthMode } from '@/lib/auth-config';
+import { readStorage, writeStorage, withStorageLock } from '@/lib/storage';
 import { loadRules } from '@/lib/filter-rules-store';
 import type { AutoSortRule, FilterGroup } from '@/lib/types';
 import { checkMessageMatchesRule, applyRuleActions } from '@/lib/apply-auto-sort-rules';
@@ -1083,7 +1082,6 @@ async function startAutoSortDaemon(): Promise<void> {
     try {
       const accountIds = new Set<string>();
 
-      // Get accounts from OAuth tokens (OAuth-only mode).
       // Invalidate cache first — tokens may have been saved by a different
       // Next.js worker or process since our last check.
       try {
@@ -1095,19 +1093,6 @@ async function startAutoSortDaemon(): Promise<void> {
         }
       } catch (e) {
         logger.error('[auto-sort-daemon] Failed to load OAuth tokens:', e);
-      }
-
-      // Basic auth keeps accounts in credentials.enc instead of OAuth tokens,
-      // so include them to keep rules running with no browser tabs open.
-      if (getAuthMode() === 'basic') {
-        try {
-          const credentials = await loadCredentials();
-          for (const accountId of credentials.keys()) {
-            accountIds.add(accountId);
-          }
-        } catch (e) {
-          logger.error('[auto-sort-daemon] Failed to load stored credentials:', e);
-        }
       }
 
       if (accountIds.size === 0) {

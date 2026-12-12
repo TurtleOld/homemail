@@ -12,7 +12,6 @@ services:
       - STALWART_SMTP_HOST=stalwart
       - STALWART_SMTP_PORT=465
       - STALWART_SMTP_SECURE=true
-      - STALWART_AUTH_MODE=oauth
     env_file:
       - .env.production
     volumes:

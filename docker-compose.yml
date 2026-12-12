@@ -14,7 +14,6 @@ services:
       - STALWART_SMTP_HOST=stalwart
       - STALWART_SMTP_PORT=587
       - STALWART_SMTP_SECURE=false
-      - STALWART_AUTH_MODE=basic
     env_file:
       - .env
     volumes:

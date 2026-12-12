@@ -6,15 +6,16 @@
 
 ```bash
 # 1. Создайте файл конфигурации
-cp env.production.example .env.production
+cp .env.production.example .env.production
 
 # 2. Отредактируйте настройки
 nano .env.production
 
 # 3. Запустите
-docker-compose up -d --build
+docker compose -f docker-compose.production.yml up -d
 
-# Готово! Приложение на http://localhost:3000
+# Готово! Приложение отвечает на Nginx: http://localhost:1080
+# Снаружи его публикует HTTPS-прокси по вашему домену.
 ```
 
 ### Вариант 2: Автоматический скрипт
@@ -42,7 +43,7 @@ pm2 start npm --name "mailclient" -- start
 1. **Переменные окружения** (`.env.production`):
    - `STALWART_BASE_URL` - URL вашего Stalwart сервера
    - `STALWART_SMTP_HOST` - SMTP хост
-   - И другие настройки (см. `env.production.example`)
+   - И другие настройки (см. `.env.production.example`)
 
 2. **Nginx** (опционально, для HTTPS):
    - Используйте `nginx.conf.example` как шаблон
@@ -65,15 +66,15 @@ pm2 start npm --name "mailclient" -- start
 ## Проверка работы
 
 ```bash
-# Health check
-curl http://localhost:3000/api/health
+# Health check на хосте (через Nginx)
+curl http://localhost:1080/api/health
 
 # Должен вернуть JSON с status: "ok"
 ```
 
 ## Проблемы?
 
-1. Проверьте логи: `docker-compose logs` или `pm2 logs`
+1. Проверьте логи: `docker compose -f docker-compose.production.yml logs` или `pm2 logs`
 2. Проверьте переменные окружения
-3. Убедитесь, что порт 3000 свободен
+3. Убедитесь, что порты 1080 и 8443 свободны
 4. См. раздел Troubleshooting в PRODUCTION.md

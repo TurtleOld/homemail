@@ -114,7 +114,7 @@ HTML письма рендерятся через **sandboxed iframe** по сл
 #### API защита
 
 - **CSRF**: проверка Origin/Referer для state-changing запросов
-- **Rate limiting**: на login (5 запросов/15 мин) и bulk операциях (10 запросов/мин)
+- **Rate limiting**: на API-запросах (100 запросов/мин) и bulk операциях (10 запросов/мин)
 - **Cookie**: HttpOnly, SameSite=Lax, Secure в production
 - **Валидация**: все входные данные валидируются через Zod
 
@@ -157,10 +157,14 @@ npm install
 2. Настройте переменные окружения в `.env.local`:
 ```env
 STALWART_BASE_URL=https://example.com
+STALWART_PUBLIC_URL=https://example.com
 STALWART_SMTP_HOST=example.com
 STALWART_SMTP_PORT=587
 STALWART_SMTP_SECURE=false
-STALWART_AUTH_MODE=basic
+OAUTH_CLIENT_ID=mailclient
+OAUTH_REDIRECT_URI=https://example.com/api/auth/oauth/callback
+# Сгенерируйте: openssl rand -base64 32
+SESSION_SECRET=
 ```
 
 3. Проверьте соединение:
@@ -168,7 +172,13 @@ STALWART_AUTH_MODE=basic
 curl https://example.com/.well-known/jmap
 ```
 
-4. Войдите с реальными учетными данными - все должно работать автоматически.
+4. Войдите через OAuth: приложение перенаправит вас на сервер Stalwart
+   (OAuth 2.1 + PKCE) и вернёт обратно после авторизации. Пароль почтового
+   ящика приложение не хранит.
+
+Вход возможен только через OAuth 2.1 + PKCE: OAuth-клиент заводится в WebUI Stalwart,
+а приложению нужны `STALWART_PUBLIC_URL`, `OAUTH_CLIENT_ID` и `OAUTH_REDIRECT_URI` -
+см. [DEPLOYMENT.md](./DEPLOYMENT.md#oauth-клиент-для-веб-клиента).
 
 **Подробная документация:** См. `providers/stalwart-jmap/README.md`
 
@@ -266,7 +276,7 @@ npm run lint
 
 ### Основные шаги:
 
-1. Установите переменные окружения (см. `env.production.example`)
+1. Установите переменные окружения (см. `.env.production.example`)
 2. Настройте SSL сертификат (Let's Encrypt)
 3. Настройте Nginx reverse proxy (см. `nginx.conf.example`)
 4. Запустите приложение через Docker, PM2 или Systemd

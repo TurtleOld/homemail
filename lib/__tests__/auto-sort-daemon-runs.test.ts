@@ -9,7 +9,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const mocks = vi.hoisted(() => ({
   invalidateCache: vi.fn(),
   loadTokens: vi.fn(),
-  loadCredentials: vi.fn(),
   readStorage: vi.fn(),
   writeStorage: vi.fn(),
   withStorageLock: vi.fn(),
@@ -39,7 +38,6 @@ vi.mock('@/lib/storage', () => ({
   readStorage: mocks.readStorage,
   writeStorage: mocks.writeStorage,
   withStorageLock: mocks.withStorageLock,
-  loadCredentials: mocks.loadCredentials,
 }));
 vi.mock('@/lib/get-provider', () => ({
   getMailProviderForAccount: mocks.getProviderForAccount,
@@ -92,7 +90,6 @@ function storedUnder(key: string): Record<string, number> {
 beforeEach(() => {
   vi.resetAllMocks();
   vi.useFakeTimers();
-  process.env.STALWART_AUTH_MODE = 'basic';
 
   globalThis.__autoSortDaemonStarted = false;
   globalThis.__autoSortDaemonUnsubscribes = new Map();
@@ -103,9 +100,8 @@ beforeEach(() => {
   globalThis.__autoSortDaemonMessageHandlers = new Map();
   globalThis.__autoSortDaemonSpilledBacklog = new Set();
 
-  mocks.loadTokens.mockResolvedValue(new Map());
-  mocks.loadCredentials.mockResolvedValue(
-    new Map([['acc-1', { accountId: 'acc-1', email: 'user@example.test', password: 'secret' }]])
+  mocks.loadTokens.mockResolvedValue(
+    new Map([['acc-1', { accessToken: 'access-token', tokenType: 'Bearer' }]])
   );
   store = {};
   mocks.readStorage.mockImplementation(async (key: string, fallback: unknown) =>
@@ -195,7 +191,7 @@ describe('auto-sort daemon periodic runs', () => {
     await startAutoSortDaemon();
     expect(mocks.loadTokens).toHaveBeenCalledTimes(1);
 
-    mocks.loadCredentials.mockReturnValueOnce(new Promise(() => {}));
+    mocks.loadTokens.mockReturnValueOnce(new Promise(() => {}));
 
     await vi.advanceTimersByTimeAsync(60_000);
     await vi.advanceTimersByTimeAsync(60_000);
