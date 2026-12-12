@@ -23,6 +23,28 @@ function providerWithClient(client: unknown) {
   return provider;
 }
 
+/**
+ * Builds an email the mapper cannot read.
+ *
+ * Args:
+ *   id: Id of the message.
+ *
+ * Returns:
+ *   An Email/get object whose recipient list is not the array JMAP requires.
+ */
+function unreadableEmail(id: string) {
+  return {
+    id,
+    threadId: 'thread-1',
+    mailboxIds: { 'jmap-account': true },
+    keywords: {},
+    size: 42,
+    receivedAt: '2026-07-18T10:00:00Z',
+    subject: 'Broken message',
+    to: 'not-a-list',
+  };
+}
+
 describe('StalwartJMAPProvider getMessage failures', () => {
   it('returns null only when the server reports no such message', async () => {
     const provider = providerWithClient({
@@ -41,6 +63,17 @@ describe('StalwartJMAPProvider getMessage failures', () => {
 
     await expect(provider.getMessage('login@example.test', 'message-1')).rejects.toThrow(
       'JMAP request failed'
+    );
+  });
+
+  it('propagates a message it cannot map instead of reporting it as missing', async () => {
+    const provider = providerWithClient({
+      getSession: vi.fn().mockResolvedValue(SESSION),
+      getEmails: vi.fn().mockResolvedValue([unreadableEmail('message-1')]),
+    });
+
+    await expect(provider.getMessage('login@example.test', 'message-1')).rejects.toBeInstanceOf(
+      TypeError
     );
   });
 

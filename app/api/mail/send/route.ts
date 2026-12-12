@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { getSession } from '@/lib/session';
 import { getMailProviderForAccount } from '@/lib/get-provider';
 import { logger } from '@/lib/logger';
+import { oauthReauthorizationResponse } from '@/lib/mail-route-errors';
 import { writeStorage, encryptData, decryptData } from '@/lib/storage';
 import { updateScheduledMessages } from '@/lib/scheduled-messages';
 import { validateEmailList, sanitizeEmail } from '@/lib/email-validator';
@@ -303,6 +304,11 @@ export async function POST(request: NextRequest) {
 
     return NextResponse.json({ success: true, messageId });
   } catch (error) {
+    const reauthorization = oauthReauthorizationResponse(error);
+    if (reauthorization) {
+      return reauthorization;
+    }
+
     if (error instanceof z.ZodError) {
       return NextResponse.json({ error: 'Invalid input', details: error.issues }, { status: 400 });
     }
@@ -310,7 +316,6 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: 'Invalid input', message: error.message }, { status: 400 });
     }
     logger.error('Send message error:', error);
-
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }

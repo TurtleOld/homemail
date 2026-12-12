@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getSession } from '@/lib/session';
 import { getMailProviderForAccount } from '@/lib/get-provider';
 import { processNewMessage } from '@/lib/process-new-message';
+import { oauthReauthorizationResponse } from '@/lib/mail-route-errors';
 
 const EXCLUDED_FOLDER_ROLES = new Set(['sent', 'trash', 'drafts']);
 
@@ -49,6 +50,11 @@ export async function POST(request: NextRequest) {
 
     return NextResponse.json({ success: true });
   } catch (error) {
+    const reauthorization = oauthReauthorizationResponse(error);
+    if (reauthorization) {
+      return reauthorization;
+    }
+
     console.error('[process-message] Error processing message:', error);
     return NextResponse.json(
       { error: 'Failed to process message', message: error instanceof Error ? error.message : 'Unknown error' },

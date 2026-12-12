@@ -3,6 +3,7 @@ import { getSession } from '@/lib/session';
 import { getMailProviderForAccount } from '@/lib/get-provider';
 import { readStorage } from '@/lib/storage';
 import { logger } from '@/lib/logger';
+import { oauthReauthorizationResponse } from '@/lib/mail-route-errors';
 
 function formatEmailAddress(addr: { email: string; name?: string }): string {
   if (addr.name) {
@@ -120,6 +121,11 @@ export async function GET(
 
     return NextResponse.json({ error: 'Invalid format' }, { status: 400 });
   } catch (error) {
+    const reauthorization = oauthReauthorizationResponse(error);
+    if (reauthorization) {
+      return reauthorization;
+    }
+
     logger.error('[Export] Error:', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }

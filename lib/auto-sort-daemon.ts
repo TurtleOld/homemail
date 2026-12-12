@@ -2,6 +2,7 @@ import { getMailProviderForAccount } from '@/lib/get-provider';
 import { processNewMessage } from '@/lib/process-new-message';
 import { sendPushNotification } from '@/lib/ntfy';
 import { OAuthTokenStore } from '@/lib/oauth-token-store';
+import { OAuthReauthorizationRequiredError } from '@/lib/oauth-errors';
 import { claimNextPendingJob, markJobCompleted, markJobFailed, cleanupOldJobs, resetStuckProcessingJobs, type FilterJob } from '@/lib/filter-job-queue';
 import { readStorage, writeStorage, withStorageLock } from '@/lib/storage';
 import { loadRules } from '@/lib/filter-rules-store';
@@ -77,11 +78,17 @@ const MAX_DEFERRED_EVENTS_PER_ACCOUNT = 2_000;
 // stays bounded while no message is lost.
 const SPILLED_EVENTS_KEY_PREFIX = 'autoSortOverflowEvents';
 
+// Every failed attempt pauses the queue processor, so the limit spans roughly a
+// minute of a temporary outage; past it the periodic full scan is what picks the
+// message up again.
+const MAX_SPILLED_EVENT_ATTEMPTS = 10;
+
 declare global {
   var __autoSortDaemonFolderCache: Map<string, FolderCache> | undefined;
   var __autoSortDaemonDeferredEvents: Map<string, IncomingMessageEvent[]> | undefined;
   var __autoSortDaemonMessageHandlers: Map<string, NewMessageHandler> | undefined;
   var __autoSortDaemonSpilledBacklog: Set<string> | undefined;
+  var __autoSortDaemonSpilledAttempts: Map<string, number> | undefined;
 }
 
 function deferredEventsStore(): Map<string, IncomingMessageEvent[]> {
@@ -103,6 +110,41 @@ function spilledBacklogStore(): Set<string> {
     globalThis.__autoSortDaemonSpilledBacklog = new Set();
   }
   return globalThis.__autoSortDaemonSpilledBacklog;
+}
+
+function spilledAttemptsStore(): Map<string, number> {
+  if (!globalThis.__autoSortDaemonSpilledAttempts) {
+    globalThis.__autoSortDaemonSpilledAttempts = new Map();
+  }
+  return globalThis.__autoSortDaemonSpilledAttempts;
+}
+
+/**
+ * Counts one failed attempt at a spilled event.
+ *
+ * Args:
+ *   accountId: Account the event belongs to.
+ *   messageId: Id of the event that just failed.
+ *
+ * Returns:
+ *   How many attempts the event has cost so far.
+ */
+function countSpilledAttempt(accountId: string, messageId: string): number {
+  const key = `${accountId}:${messageId}`;
+  const attempts = (spilledAttemptsStore().get(key) ?? 0) + 1;
+  spilledAttemptsStore().set(key, attempts);
+  return attempts;
+}
+
+/**
+ * Forgets the attempts of an event that left the spill slot.
+ *
+ * Args:
+ *   accountId: Account the event belonged to.
+ *   messageId: Id of the event that is gone.
+ */
+function forgetSpilledAttempts(accountId: string, messageId: string): void {
+  spilledAttemptsStore().delete(`${accountId}:${messageId}`);
 }
 
 function spilledEventsKey(accountId: string): string {
@@ -816,12 +858,35 @@ async function takeDeferredTask(
 
   for (const event of await readSpilledEvents(accountId)) {
     queue.push(async () => {
-      await handle(event, { spilled: true });
+      try {
+        await handle(event, { spilled: true });
+      } catch (error) {
+        const attempts = countSpilledAttempt(accountId, event.messageId);
+
+        // A credential that needs a new authorization, and a message that keeps
+        // failing for any other reason, would otherwise come back every few
+        // seconds for as long as the slot holds them.
+        if (
+          !(error instanceof OAuthReauthorizationRequiredError) &&
+          attempts < MAX_SPILLED_EVENT_ATTEMPTS
+        ) {
+          throw error;
+        }
+
+        logger.warn('[auto-sort-daemon] Giving up on a spilled event:', {
+          accountId,
+          messageId: event.messageId,
+          attempts,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+
       // Only a handled event leaves the slot: a temporary failure keeps it for
       // the next drain.
       await removeSpilledEvent(accountId, event.messageId).catch((error) =>
         logger.error('[auto-sort-daemon] Failed to drop a handled spilled event:', error)
       );
+      forgetSpilledAttempts(accountId, event.messageId);
     });
   }
   return queue.shift();
@@ -1052,6 +1117,46 @@ async function startWatchingAccount(accountId: string): Promise<void> {
   logger.debug('[auto-sort-daemon] Watching account for new messages:', accountId);
 }
 
+/**
+ * Drops the spilled events kept for an account.
+ *
+ * Without its watcher nothing drains the slot any more, so the events would
+ * outlive the account and be delivered as new notifications if it is ever
+ * authorized again.
+ *
+ * Args:
+ *   accountId: Account whose spill slot is cleared.
+ */
+async function clearSpilledEvents(accountId: string): Promise<void> {
+  const key = spilledEventsKey(accountId);
+
+  await withStorageLock(key, async () => {
+    await writeStorage(key, []);
+  }).catch((error: unknown) =>
+    logger.error('[auto-sort-daemon] Failed to clear the spilled events of a removed account:', error)
+  );
+  spilledBacklogStore().delete(accountId);
+}
+
+/**
+ * Stops watching an account and forgets everything kept for it.
+ *
+ * An account whose token left the store can no longer be authorized, so its
+ * subscription and cached state are only work spent on a mailbox no request can
+ * reach.
+ *
+ * Args:
+ *   accountId: Account that is no longer configured.
+ */
+async function stopWatchingAccount(accountId: string): Promise<void> {
+  globalThis.__autoSortDaemonUnsubscribes?.get(accountId)?.();
+  globalThis.__autoSortDaemonUnsubscribes?.delete(accountId);
+  messageHandlerStore().delete(accountId);
+  folderCacheStore().delete(accountId);
+  deferredEventsStore().delete(accountId);
+  await clearSpilledEvents(accountId);
+}
+
 async function startAutoSortDaemon(): Promise<void> {
   if (globalThis.__autoSortDaemonStarted) {
     return;
@@ -1092,12 +1197,23 @@ async function startAutoSortDaemon(): Promise<void> {
           accountIds.add(accountId);
         }
       } catch (e) {
+        // A store that cannot be read says nothing about which accounts exist,
+        // so the watchers are left as they are rather than torn down by it.
         logger.error('[auto-sort-daemon] Failed to load OAuth tokens:', e);
+        return;
       }
 
       if (accountIds.size === 0) {
         logger.debug('[auto-sort-daemon] No accounts found to watch');
-        return;
+      }
+
+      // Accounts are reconciled before the new ones start, so an account that
+      // lost its token stops being watched even when no account is left at all.
+      for (const accountId of [...(globalThis.__autoSortDaemonUnsubscribes?.keys() ?? [])]) {
+        if (!accountIds.has(accountId)) {
+          await stopWatchingAccount(accountId);
+          logger.debug('[auto-sort-daemon] Stopped watching an account without a token:', accountId);
+        }
       }
 
       for (const accountId of accountIds) {

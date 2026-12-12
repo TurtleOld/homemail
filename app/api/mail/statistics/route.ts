@@ -3,6 +3,7 @@ import { getSession } from '@/lib/session';
 import { getMailProviderForAccount } from '@/lib/get-provider';
 import { readStorage } from '@/lib/storage';
 import { logger } from '@/lib/logger';
+import { oauthReauthorizationResponse } from '@/lib/mail-route-errors';
 import type { MessageFilter, MessageListItem } from '@/lib/types';
 import type { MailProvider } from '@/providers/mail-provider';
 
@@ -167,6 +168,11 @@ export async function GET() {
       })),
     });
   } catch (error) {
+    const reauthorization = oauthReauthorizationResponse(error);
+    if (reauthorization) {
+      return reauthorization;
+    }
+
     logger.warn('[Statistics] Read-only statistics request failed', {
       errorType: error instanceof Error ? error.name : 'unknown',
     });

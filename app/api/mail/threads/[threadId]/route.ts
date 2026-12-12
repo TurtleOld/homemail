@@ -4,6 +4,7 @@ import { getMailProviderForAccount } from '@/lib/get-provider';
 import { getSession } from '@/lib/session';
 import { logger } from '@/lib/logger';
 import { protectMessageForDelivery } from '@/lib/protected-message-content';
+import { oauthReauthorizationResponse } from '@/lib/mail-route-errors';
 
 const paramsSchema = z.object({
   threadId: z.string().min(1).max(512),
@@ -40,6 +41,11 @@ export async function GET(
       parsedQuery.data.limit
     );
   } catch (error) {
+    const reauthorization = oauthReauthorizationResponse(error);
+    if (reauthorization) {
+      return reauthorization;
+    }
+
     logger.error('[ThreadRoute] Failed to load thread', {
       threadId: parsedParams.data.threadId,
       error: error instanceof Error ? error.message : String(error),

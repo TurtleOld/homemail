@@ -1,7 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import { getSession } from '@/lib/session';
-import { getMailProviderForAccount } from '@/lib/get-provider';
 import { readStorage, writeStorage, withStorageLock } from '@/lib/storage';
 
 const updateLabelsSchema = z.object({

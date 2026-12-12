@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { getSession } from '@/lib/session';
 import { getMailProviderForAccount } from '@/lib/get-provider';
 import { FilterQueryParser, resolveQuerySearch } from '@/lib/filter-parser';
+import { oauthReauthorizationResponse } from '@/lib/mail-route-errors';
 import type { FilterGroup, MessageFilter } from '@/lib/types';
 
 const querySchema = z.object({
@@ -56,6 +57,11 @@ export async function GET(request: NextRequest) {
 
     return NextResponse.json({ ids, total: ids.length });
   } catch (error) {
+    const reauthorization = oauthReauthorizationResponse(error);
+    if (reauthorization) {
+      return reauthorization;
+    }
+
     if (error instanceof z.ZodError) {
       return NextResponse.json(
         { error: 'Invalid query parameters', details: error.issues },

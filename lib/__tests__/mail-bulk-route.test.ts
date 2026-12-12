@@ -72,4 +72,33 @@ describe('bulk message route', () => {
       action: 'markRead',
     });
   });
+
+  it('moves messages into the folder the request names', async () => {
+    const response = await POST(
+      bulkRequest({ ids: ['msg-1'], action: 'move', payload: { folderId: 'archive-id' } })
+    );
+
+    expect(response.status).toBe(200);
+    expect(mocks.bulkUpdateMessages).toHaveBeenCalledWith('account-1', {
+      ids: ['msg-1'],
+      action: 'move',
+      payload: { folderId: 'archive-id' },
+    });
+  });
+
+  it('refuses a move without a destination folder', async () => {
+    const response = await POST(bulkRequest({ ids: ['msg-1'], action: 'move' }));
+
+    expect(response.status).toBe(400);
+    expect(mocks.bulkUpdateMessages).not.toHaveBeenCalled();
+  });
+
+  it('refuses a move into an empty destination folder id', async () => {
+    const response = await POST(
+      bulkRequest({ ids: ['msg-1'], action: 'move', payload: { folderId: '  ' } })
+    );
+
+    expect(response.status).toBe(400);
+    expect(mocks.bulkUpdateMessages).not.toHaveBeenCalled();
+  });
 });

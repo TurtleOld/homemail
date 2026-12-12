@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSession } from '@/lib/session';
 import { getMailProviderForAccount } from '@/lib/get-provider';
+import { oauthReauthorizationResponse } from '@/lib/mail-route-errors';
 import type { Folder } from '@/lib/types';
 import { z } from 'zod';
 
@@ -47,6 +48,11 @@ export async function GET() {
 
     return NextResponse.json(sortedFolders);
   } catch (error) {
+    const reauthorization = oauthReauthorizationResponse(error);
+    if (reauthorization) {
+      return reauthorization;
+    }
+
     console.error('[folders] Error fetching folders:', error);
     
     const isConnectionError = error instanceof Error && (
@@ -101,6 +107,11 @@ export async function POST(request: NextRequest) {
 
     return NextResponse.json(folder);
   } catch (error) {
+    const reauthorization = oauthReauthorizationResponse(error);
+    if (reauthorization) {
+      return reauthorization;
+    }
+
     if (error instanceof z.ZodError) {
       return NextResponse.json({ error: 'Invalid input', details: error.issues }, { status: 400 });
     }
@@ -133,6 +144,11 @@ export async function DELETE(request: NextRequest) {
 
     return NextResponse.json({ success: true });
   } catch (error) {
+    const reauthorization = oauthReauthorizationResponse(error);
+    if (reauthorization) {
+      return reauthorization;
+    }
+
     console.error('[folders] Error deleting folder:', error);
     return NextResponse.json(
       { error: 'Failed to delete folder', message: error instanceof Error ? error.message : 'Unknown error' },

@@ -5,6 +5,7 @@ import { logger } from '@/lib/logger';
 import { checkRateLimit } from '@/lib/rate-limit';
 import { getClientIp } from '@/lib/client-ip';
 import { AttachmentMissingError } from '@/providers/mail-provider';
+import { oauthReauthorizationResponse } from '@/lib/mail-route-errors';
 
 // ─── MIME whitelist ───────────────────────────────────────────────────────────
 //
@@ -154,6 +155,11 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
     try {
       attachment = await provider.getAttachmentStream(session.accountId, messageId, id);
     } catch (error) {
+      const reauthorization = oauthReauthorizationResponse(error);
+      if (reauthorization) {
+        return reauthorization;
+      }
+
       logger.error('[AttachmentDownload] Failed to look up attachment', {
         attachmentId: id,
         error: error instanceof Error ? error.message : String(error),
@@ -189,6 +195,11 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
     try {
       stream = await attachment.openStream();
     } catch (error) {
+      const reauthorization = oauthReauthorizationResponse(error);
+      if (reauthorization) {
+        return reauthorization;
+      }
+
       if (error instanceof AttachmentMissingError) {
         logger.warn('[AttachmentDownload] Attachment content is gone', { attachmentId: id });
         return NextResponse.json({ error: 'Attachment not found' }, { status: 404 });
@@ -202,6 +213,11 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
 
     return new NextResponse(stream, { headers });
   } catch (error) {
+    const reauthorization = oauthReauthorizationResponse(error);
+    if (reauthorization) {
+      return reauthorization;
+    }
+
     logger.error('[AttachmentDownload] Internal error', {
       error: error instanceof Error ? error.message : String(error),
     });

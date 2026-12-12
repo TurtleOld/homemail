@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getSession } from '@/lib/session';
 import { getMailProviderForAccount } from '@/lib/get-provider';
 import { logger } from '@/lib/logger';
+import { oauthReauthorizationResponse } from '@/lib/mail-route-errors';
 import { checkRateLimit } from '@/lib/rate-limit';
 import { getClientIp } from '@/lib/client-ip';
 
@@ -31,6 +32,11 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
   try {
     source = await provider.getMessageSource(session.accountId, id);
   } catch (error) {
+    const reauthorization = oauthReauthorizationResponse(error);
+    if (reauthorization) {
+      return reauthorization;
+    }
+
     logger.error('[MessageSourceDiagnostics] Failed to resolve message source', {
       error: error instanceof Error ? error.message : String(error),
     });
