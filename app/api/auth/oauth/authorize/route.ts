@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { OAuthDiscovery } from '@/lib/oauth-discovery';
+import { OAuthDiscovery, resolveOAuthDiscoveryUrls } from '@/lib/oauth-discovery';
 import {
   generateCodeVerifier,
   generateCodeChallenge,
@@ -14,10 +14,6 @@ import { getClientIp } from '@/lib/client-ip';
 import { isSafeRedirectPath } from '@/lib/safe-redirect';
 import { checkRateLimit } from '@/lib/rate-limit';
 import { SecurityLogger } from '@/lib/security-logger';
-
-function uniqueUrls(urls: Array<string | undefined | null>): string[] {
-  return Array.from(new Set(urls.filter((url): url is string => !!url)));
-}
 
 /**
  * GET /api/auth/oauth/authorize
@@ -44,7 +40,6 @@ export async function GET(request: NextRequest) {
 
   try {
     // 1. Get configuration from environment (NEVER hardcode!)
-    const baseUrl = process.env.STALWART_BASE_URL || 'http://stalwart:8080';
     const publicUrl = process.env.STALWART_PUBLIC_URL;
     const clientId = process.env.OAUTH_CLIENT_ID;
     const redirectUri = process.env.OAUTH_REDIRECT_URI;
@@ -58,22 +53,13 @@ export async function GET(request: NextRequest) {
       return NextResponse.json({ error: 'OAuth configuration error' }, { status: 500 });
     }
 
-    // 2. Determine discovery URL (internal for server-side requests)
-    const isInternalBaseUrl = baseUrl.includes('stalwart') ||
-                              baseUrl.includes('localhost') ||
-                              baseUrl.includes('127.0.0.1') ||
-                              /^http:\/\/\d+\.\d+\.\d+\.\d+/.test(baseUrl);
+    // 2. Determine discovery URLs (internal for server-side requests)
+    const discoveryUrls = resolveOAuthDiscoveryUrls();
 
-    const internalDiscoveryUrl = `${baseUrl.replace(/\/$/, '')}/.well-known/oauth-authorization-server`;
-    const publicDiscoveryUrl = `${publicUrl.replace(/\/$/, '')}/.well-known/oauth-authorization-server`;
-    const explicitDiscoveryUrl = process.env.OAUTH_DISCOVERY_URL && !process.env.OAUTH_DISCOVERY_URL.includes('example.com')
-      ? process.env.OAUTH_DISCOVERY_URL
-      : undefined;
-    const discoveryUrls = uniqueUrls([
-      explicitDiscoveryUrl,
-      isInternalBaseUrl ? internalDiscoveryUrl : publicDiscoveryUrl,
-      publicDiscoveryUrl,
-    ]);
+    if (discoveryUrls.length === 0) {
+      logger.error('[OAuth Authorize] No OAuth discovery URL configured — check OAUTH_DISCOVERY_URL, STALWART_BASE_URL, STALWART_PUBLIC_URL');
+      return NextResponse.json({ error: 'OAuth configuration error' }, { status: 500 });
+    }
 
     logger.info('[OAuth Authorize] Using discovery URLs', { discoveryUrls });
 

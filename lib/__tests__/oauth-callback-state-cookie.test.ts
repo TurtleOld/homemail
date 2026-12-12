@@ -38,17 +38,21 @@ vi.mock('@/lib/oauth-state-store', () => ({
   isStateRecentlyConsumed: mocks.isStateRecentlyConsumed,
 }));
 
-vi.mock('@/lib/oauth-discovery', () => ({
-  OAuthDiscovery: class {
-    async discover() {
-      return {
-        issuer: 'https://mail.example.test',
-        authorization_endpoint: 'https://mail.example.test/oauth/authorize',
-        token_endpoint: 'https://mail.example.test/oauth/token',
-      };
-    }
-  },
-}));
+vi.mock('@/lib/oauth-discovery', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/oauth-discovery')>();
+  return {
+    ...actual,
+    OAuthDiscovery: class {
+      async discover() {
+        return {
+          issuer: 'https://mail.example.test',
+          authorization_endpoint: 'https://mail.example.test/oauth/authorize',
+          token_endpoint: 'https://mail.example.test/oauth/token',
+        };
+      }
+    },
+  };
+});
 
 vi.mock('@/lib/logger', () => ({
   logger: { info: mocks.info, warn: mocks.warn, error: mocks.error, debug: vi.fn() },

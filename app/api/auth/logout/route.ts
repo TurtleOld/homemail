@@ -3,6 +3,7 @@ import { deleteSession, getSession } from '@/lib/session';
 import { loadSessions } from '@/lib/storage';
 import { OAuthTokenStore, withAccountTokenLock } from '@/lib/oauth-token-store';
 import { OAuthJMAPClient } from '@/lib/oauth-jmap-client';
+import { resolveOAuthDiscoveryUrls } from '@/lib/oauth-discovery';
 import { validateOrigin } from '@/lib/csrf';
 import { logger } from '@/lib/logger';
 
@@ -41,7 +42,10 @@ export async function POST(request: NextRequest) {
         // The account token is shared, so it may only go once no other device
         // is signed in.
         if (otherSessions === 0) {
-          const discoveryUrl = process.env.STALWART_DISCOVERY_URL || `${process.env.STALWART_BASE_URL}/.well-known/oauth-authorization-server`;
+          // The resolver is shared with sign-in and with the OAuth callback, so
+          // revocation reaches the same authorization server they registered
+          // the client at.
+          const [discoveryUrl] = resolveOAuthDiscoveryUrls();
           const clientId = process.env.OAUTH_CLIENT_ID || 'mailclient';
 
           const tokenStore = new OAuthTokenStore();
@@ -50,7 +54,7 @@ export async function POST(request: NextRequest) {
           const revokedToken = await tokenStore.getToken(session.accountId);
 
           // Best-effort token revocation at the authorization server
-          if (revokedToken) {
+          if (revokedToken && discoveryUrl) {
             try {
               const oauthClient = new OAuthJMAPClient({
                 discoveryUrl,
@@ -62,6 +66,8 @@ export async function POST(request: NextRequest) {
             } catch {
               // Non-fatal: proceed with local cleanup regardless
             }
+          } else if (revokedToken) {
+            logger.warn('[logout] No OAuth discovery URL configured, skipping token revocation');
           }
 
           await tokenStore.deleteTokenIfMatches(session.accountId, revokedToken);

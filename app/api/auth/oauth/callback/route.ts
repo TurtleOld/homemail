@@ -1,8 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import { OAuthDiscovery } from '@/lib/oauth-discovery';
+import { OAuthDiscovery, resolveOAuthDiscoveryUrls } from '@/lib/oauth-discovery';
 import { consumeOAuthState, isStateRecentlyConsumed } from '@/lib/oauth-state-store';
 import { OAuthTokenStore, withAccountTokenLock } from '@/lib/oauth-token-store';
+import { clearRefreshFailureCache } from '@/lib/oauth-jmap-client';
 import { JMAPClient } from '@/providers/stalwart-jmap/jmap-client';
 import { resolveActualAccountId } from '@/lib/jmap-account-id';
 import { createSession, getSession } from '@/lib/session';
@@ -245,15 +246,14 @@ export async function GET(request: NextRequest) {
       return NextResponse.redirect(loginUrl);
     }
 
-    // 4. Discover token endpoint
-    const isInternalBaseUrl = baseUrl.includes('stalwart') || 
-                              baseUrl.includes('localhost') || 
-                              baseUrl.includes('127.0.0.1') || 
-                              /^http:\/\/\d+\.\d+\.\d+\.\d+/.test(baseUrl);
-    
-    const discoveryUrl = isInternalBaseUrl 
-      ? `${baseUrl.replace(/\/$/, '')}/.well-known/oauth-authorization-server`
-      : `${publicUrl.replace(/\/$/, '')}/.well-known/oauth-authorization-server`;
+    // 4. Discover token endpoint. The URL comes from the shared resolver so
+    // this route fetches the same document the authorize route used to register
+    // the code.
+    const [discoveryUrl] = resolveOAuthDiscoveryUrls();
+
+    if (!discoveryUrl) {
+      throw new Error('No OAuth discovery URL configured — check OAUTH_DISCOVERY_URL, STALWART_BASE_URL, STALWART_PUBLIC_URL');
+    }
 
     const discovery = new OAuthDiscovery(discoveryUrl);
     const endpoints = await discovery.discover();
@@ -353,6 +353,11 @@ export async function GET(request: NextRequest) {
         refreshToken: tokenData.refresh_token,
         scopes: tokenData.scope?.split(' ') ?? [...STALWART_OAUTH_SCOPES],
       });
+
+      // The grant the previous token belonged to is gone; a failure recorded
+      // against it would keep refusing this new token for the rest of its
+      // cooldown.
+      clearRefreshFailureCache(accountId);
 
       // Verify token was saved correctly
       const savedToken = await tokenStore.getToken(accountId);

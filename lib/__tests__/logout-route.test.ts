@@ -89,6 +89,11 @@ describe('POST /api/auth/logout', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mocks.currentSessionId = '';
+    // Revocation needs an authorization server to talk to: the route resolves
+    // it from the same environment sign-in and callback use.
+    process.env.STALWART_PUBLIC_URL = 'https://mail.example.test';
+    delete process.env.STALWART_BASE_URL;
+    delete process.env.OAUTH_DISCOVERY_URL;
     mocks.withAccountTokenLock.mockImplementation(
       async (_accountId: string, fn: () => Promise<unknown>) => fn()
     );

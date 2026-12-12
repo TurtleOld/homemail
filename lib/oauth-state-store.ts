@@ -2,26 +2,33 @@
  * Temporary storage for OAuth state and PKCE verifiers
  * Used during Authorization Code Flow to prevent CSRF and validate PKCE
  *
- * Uses file-based locking to handle concurrent requests across multiple
- * Node.js worker processes (Next.js production spawns several workers).
+ * Next.js production runs several worker processes that all read and write the
+ * same slot, so every read-modify-write cycle runs under the storage lock from
+ * `lib/storage.ts` and the file itself is replaced atomically. Two workers
+ * finishing the same callback, or two sign-ins starting at once, therefore
+ * cannot drop each other's state.
  */
 
-import fs from 'node:fs/promises';
-import { openSync, closeSync, unlinkSync } from 'node:fs';
-import path from 'node:path';
-import { encryptData, decryptData } from './storage';
+import {
+  readEncryptedStorage,
+  writeEncryptedStorage,
+  withStorageLock,
+} from './storage';
 
-const DATA_DIR = process.env.DATA_DIR || (process.env.NODE_ENV === 'production' ? '/app/data' : path.join(process.cwd(), 'data'));
-const STATE_FILE = path.join(DATA_DIR, 'oauth_states.enc');
-const LOCK_FILE = path.join(DATA_DIR, 'oauth_states.lock');
+/**
+ * Storage key of the encrypted state slot. It doubles as the lock key: the
+ * storage lock is a `.lock` file recorded next to the slot, so the two files
+ * stay together and no other collection's key is taken.
+ */
+const STATES_STORAGE_KEY = 'oauth-states';
 
 // States are short-lived (10 minutes max)
 const STATE_TTL = 10 * 60 * 1000; // 10 minutes
 
-// Lock acquisition parameters
-const LOCK_RETRY_INTERVAL = 20; // ms between retries
-const LOCK_MAX_WAIT = 5000; // ms max wait for lock
-const LOCK_STALE_AFTER = 10000; // ms after which a lock is considered stale
+// A consumed state is kept briefly with its marker, so that a duplicate
+// request arriving within that window gets null (not an error) and the callback
+// handler can check the session instead.
+const CONSUMED_STATE_TTL = 30 * 1000;
 
 export interface OAuthState {
   state: string;
@@ -33,103 +40,49 @@ export interface OAuthState {
   redirectTo?: string;
 }
 
-async function ensureDataDir(): Promise<void> {
-  try {
-    await fs.mkdir(DATA_DIR, { recursive: true });
-  } catch {
-    // Directory already exists
-  }
+/**
+ * Read the state slot as it is on disk.
+ *
+ * Returns:
+ *   Every stored record, expired and consumed ones included, so a mutation can
+ *   prune what it sees and rewrite the slot only when something changed.
+ *
+ * Raises:
+ *   StorageReadError: The slot exists but cannot be decrypted or parsed. Every
+ *     state it holds would otherwise read as unknown.
+ */
+async function readStoredStates(): Promise<Record<string, OAuthState>> {
+  return readEncryptedStorage<Record<string, OAuthState>>(STATES_STORAGE_KEY, {});
 }
 
 /**
- * Acquire an exclusive file lock.
- * Uses O_EXCL (exclusive create) which is atomic on all POSIX filesystems.
+ * Keep the records that are still inside their lifetime.
+ *
+ * Args:
+ *   stored: Records as they are on disk.
+ *
+ * Returns:
+ *   Live states keyed by the state value.
  */
-async function acquireLock(): Promise<void> {
-  await ensureDataDir();
-  const deadline = Date.now() + LOCK_MAX_WAIT;
-
-  while (Date.now() < deadline) {
-    try {
-      // O_EXCL ensures atomic creation - only one process succeeds
-      const fd = openSync(LOCK_FILE, 'wx');
-      // Write PID + timestamp for stale detection
-      const { writeSync } = await import('node:fs');
-      writeSync(fd, JSON.stringify({ pid: process.pid, at: Date.now() }));
-      closeSync(fd);
-      return;
-    } catch {
-      // Lock file exists - check if stale or corrupt
-      try {
-        const raw = await fs.readFile(LOCK_FILE, 'utf-8');
-        const lockData = JSON.parse(raw);
-        if (Date.now() - lockData.at > LOCK_STALE_AFTER) {
-          // Stale lock - remove and retry immediately
-          try { unlinkSync(LOCK_FILE); } catch { /* ignore */ }
-          continue;
-        }
-      } catch {
-        // Lock file is unreadable, empty, or corrupt — treat as stale
-        try { unlinkSync(LOCK_FILE); } catch { /* ignore */ }
-        continue;
-      }
-      // Wait before retrying
-      await new Promise((resolve) => setTimeout(resolve, LOCK_RETRY_INTERVAL));
+function liveStates(stored: Record<string, OAuthState>): Map<string, OAuthState> {
+  const now = Date.now();
+  const states = new Map<string, OAuthState>();
+  for (const [state, data] of Object.entries(stored)) {
+    if (data.expiresAt > now) {
+      states.set(state, data);
     }
   }
-
-  throw new Error('Timeout waiting for OAuth state lock');
-}
-
-function releaseLock(): void {
-  try {
-    unlinkSync(LOCK_FILE);
-  } catch {
-    // Already removed - fine
-  }
+  return states;
 }
 
 /**
- * Read states directly from file (bypasses cache, for cross-process consistency)
+ * Replace the state slot with the given records.
+ *
+ * Args:
+ *   states: Live records to persist; anything else is dropped.
  */
-async function readStatesFromFile(): Promise<Map<string, OAuthState>> {
-  const map = new Map<string, OAuthState>();
-  try {
-    const encryptedData = await fs.readFile(STATE_FILE, 'utf-8');
-    const decryptedData = decryptData(encryptedData);
-    if (decryptedData) {
-      const states = JSON.parse(decryptedData) as Record<string, OAuthState>;
-      const now = Date.now();
-      for (const [state, data] of Object.entries(states)) {
-        if (data.expiresAt > now) {
-          map.set(state, data);
-        }
-      }
-    }
-  } catch {
-    // File doesn't exist or corrupted - start fresh
-  }
-  return map;
-}
-
-/**
- * Write states to file atomically: write temp file then rename.
- */
-async function writeStatesToFile(states: Map<string, OAuthState>): Promise<void> {
-  await ensureDataDir();
-  const statesObj: Record<string, OAuthState> = {};
-  for (const [state, data] of states.entries()) {
-    statesObj[state] = data;
-  }
-  const encryptedData = encryptData(JSON.stringify(statesObj));
-  const tmp = `${STATE_FILE}.tmp.${process.pid}.${Date.now()}`;
-  try {
-    await fs.writeFile(tmp, encryptedData, 'utf-8');
-    await fs.rename(tmp, STATE_FILE);
-  } catch (err) {
-    try { await fs.unlink(tmp); } catch { /* ignore */ }
-    throw err;
-  }
+async function writeStates(states: Map<string, OAuthState>): Promise<void> {
+  await writeEncryptedStorage(STATES_STORAGE_KEY, Object.fromEntries(states));
 }
 
 /**
@@ -146,9 +99,8 @@ export async function storeOAuthState(
   codeVerifier: string,
   redirectTo?: string
 ): Promise<void> {
-  await acquireLock();
-  try {
-    const states = await readStatesFromFile();
+  await withStorageLock(STATES_STORAGE_KEY, async () => {
+    const states = liveStates(await readStoredStates());
     const now = Date.now();
     states.set(state, {
       state,
@@ -157,35 +109,27 @@ export async function storeOAuthState(
       expiresAt: now + STATE_TTL,
       ...(redirectTo ? { redirectTo } : {}),
     });
-    await writeStatesToFile(states);
-  } finally {
-    releaseLock();
-  }
+    await writeStates(states);
+  });
 }
 
 /**
  * Check if a state was recently consumed (by another worker).
- * Returns true if the state exists and has a consumedAt timestamp.
+ *
+ * Returns:
+ *   True if the state still exists and carries a consumedAt timestamp.
  */
 export async function isStateRecentlyConsumed(state: string): Promise<boolean> {
-  await acquireLock();
-  try {
-    const states = await readStatesFromFile();
-    const data = states.get(state);
-    return data !== undefined && data.consumedAt !== undefined;
-  } finally {
-    releaseLock();
-  }
+  // A pure read needs no lock: writes replace the slot atomically, so a reader
+  // observes either the previous content or the new one, never a partial file.
+  return liveStates(await readStoredStates()).get(state)?.consumedAt !== undefined;
 }
 
 /**
  * Retrieve and consume OAuth state (one-time use).
  *
- * Uses file locking to be safe across multiple Node.js worker processes.
- *
- * "Already consumed" states are kept for 30 seconds with consumedAt set,
- * so that a duplicate request arriving within that window gets null (not
- * an error) and the callback handler can check the session instead.
+ * The read and the write share one lock, so two workers cannot both claim the
+ * same state.
  *
  * Args:
  *   state: State carried back by the authorization server.
@@ -197,12 +141,12 @@ export async function isStateRecentlyConsumed(state: string): Promise<boolean> {
 export async function consumeOAuthState(
   state: string
 ): Promise<{ codeVerifier: string; redirectTo?: string } | null> {
-  await acquireLock();
-  try {
-    const states = await readStatesFromFile();
+  return withStorageLock(STATES_STORAGE_KEY, async () => {
+    const states = liveStates(await readStoredStates());
     const data = states.get(state);
 
     if (!data) {
+      // Unknown or expired: nothing to claim and nothing worth writing.
       return null;
     }
 
@@ -212,48 +156,34 @@ export async function consumeOAuthState(
       return null;
     }
 
-    // Expired
-    if (data.expiresAt <= Date.now()) {
-      states.delete(state);
-      await writeStatesToFile(states);
-      return null;
-    }
-
     const { codeVerifier, redirectTo } = data;
 
-    // Mark as consumed (keep for 30s so duplicate requests can detect it)
-    states.set(state, { ...data, consumedAt: Date.now(), expiresAt: Date.now() + 30_000 });
-    await writeStatesToFile(states);
+    states.set(state, {
+      ...data,
+      consumedAt: Date.now(),
+      expiresAt: Date.now() + CONSUMED_STATE_TTL,
+    });
+    await writeStates(states);
 
     return { codeVerifier, redirectTo };
-  } finally {
-    releaseLock();
-  }
+  });
 }
 
 /**
- * Clean up expired and old consumed states (called periodically)
+ * Clean up expired and old consumed states (called periodically).
  */
 export async function cleanupExpiredStates(): Promise<void> {
-  await acquireLock();
-  try {
-    const states = await readStatesFromFile();
-    const now = Date.now();
-    let hasChanges = false;
+  await withStorageLock(STATES_STORAGE_KEY, async () => {
+    const stored = await readStoredStates();
+    const states = liveStates(stored);
 
-    for (const [state, data] of states.entries()) {
-      if (data.expiresAt <= now) {
-        states.delete(state);
-        hasChanges = true;
-      }
+    // Nothing to prune: a rewrite would only cost a write.
+    if (states.size === Object.keys(stored).length) {
+      return;
     }
 
-    if (hasChanges) {
-      await writeStatesToFile(states);
-    }
-  } finally {
-    releaseLock();
-  }
+    await writeStates(states);
+  });
 }
 
 // Cleanup expired states every 5 minutes
