@@ -139,7 +139,18 @@ async function createBackup(): Promise<string> {
     const backupData = await fs.readFile(tempArchivePath);
     const encryptedData = await encryptBackup(backupData, key);
 
-    await fs.writeFile(backupPath, encryptedData);
+    // Written through a temp file and renamed: the archive carries every secret
+    // of the instance, so it must never exist with a umask-derived mode nor be
+    // readable while half written.
+    const tempBackupPath = `${backupPath}.tmp.${process.pid}.${crypto.randomUUID()}`;
+    try {
+      await fs.writeFile(tempBackupPath, encryptedData, { mode: 0o600 });
+      await fs.chmod(tempBackupPath, 0o600);
+      await fs.rename(tempBackupPath, backupPath);
+    } catch (error) {
+      await fs.rm(tempBackupPath, { force: true });
+      throw error;
+    }
 
     console.log(`Backup created: ${backupPath}`);
     return backupPath;

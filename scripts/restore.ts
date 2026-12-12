@@ -15,6 +15,10 @@ const IV_LENGTH = 16;
 const TAG_LENGTH = 16;
 const MIN_ENCRYPTION_KEY_LENGTH = 32;
 
+/** Modes applied to what a restore writes, matching docker-entrypoint.sh. */
+const RESTORED_FILE_MODE = 0o600;
+const RESTORED_DIR_MODE = 0o700;
+
 function getEncryptionKey(): Buffer {
   const secret = process.env.BACKUP_ENCRYPTION_KEY || process.env.SESSION_SECRET;
   if (!secret) {
@@ -57,6 +61,90 @@ async function listBackups(): Promise<string[]> {
 }
 
 /**
+ * Restrict a freshly extracted archive tree to its owner.
+ *
+ * `tar` restores the modes stored in the archive, and an archive written before
+ * the application made its data files owner-only carries `0644` entries, so
+ * leaving them as packed would make sessions, OAuth tokens and account settings
+ * readable by every local user despite the runtime writing `0600` since. The
+ * modes match what `docker-entrypoint.sh` applies to the data volume.
+ *
+ * Called on the staging tree, where every entry came from the archive: files the
+ * data directory already held keep the permissions their owner gave them.
+ *
+ * Args:
+ *   dir: Directory to restrict, walked recursively.
+ */
+async function restrictRestoredPermissions(dir: string): Promise<void> {
+  const entries = await fs.readdir(dir, { withFileTypes: true });
+
+  for (const entry of entries) {
+    const entryPath = path.join(dir, entry.name);
+
+    if (entry.isDirectory()) {
+      await fs.chmod(entryPath, RESTORED_DIR_MODE);
+      await restrictRestoredPermissions(entryPath);
+    } else {
+      await fs.chmod(entryPath, RESTORED_FILE_MODE);
+    }
+  }
+}
+
+/**
+ * Move an already restricted archive tree into the data directory.
+ *
+ * Restored entries replace the ones the data directory holds under the same
+ * name, which is what extracting the archive over it did before, while anything
+ * the archive does not contain is left alone. Every replacement lands through a
+ * rename, so a live file is never removed before its successor is complete and
+ * a failed restore leaves the data it was replacing in place.
+ *
+ * Args:
+ *   sourceDir: Staging directory holding the extracted archive.
+ *   targetDir: Data directory to move the entries into.
+ */
+async function moveRestoredEntries(sourceDir: string, targetDir: string): Promise<void> {
+  const entries = await fs.readdir(sourceDir, { withFileTypes: true });
+
+  for (const entry of entries) {
+    const source = path.join(sourceDir, entry.name);
+    const target = path.join(targetDir, entry.name);
+
+    if (entry.isDirectory()) {
+      await fs.mkdir(target, { recursive: true, mode: RESTORED_DIR_MODE });
+      // mkdir leaves an existing directory's mode untouched, and a directory the
+      // archive restores must end up as restricted as one it creates.
+      await fs.chmod(target, RESTORED_DIR_MODE);
+      await moveRestoredEntries(source, target);
+      continue;
+    }
+
+    try {
+      // Renaming over an existing name replaces it atomically.
+      await fs.rename(source, target);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EXDEV') throw error;
+      // The staging directory sits under the OS temp directory, which is often a
+      // different filesystem from the data volume, and rename cannot cross one.
+      // The copy is staged beside its destination and renamed into place for the
+      // same reason: a copy that fails partway must not become the live file. It
+      // is chmod'ed explicitly because a copy takes its mode from the umask
+      // rather than from the source.
+      const tempTarget = `${target}.tmp.${process.pid}.${crypto.randomUUID()}`;
+      try {
+        await fs.copyFile(source, tempTarget);
+        await fs.chmod(tempTarget, RESTORED_FILE_MODE);
+        await fs.rename(tempTarget, target);
+      } catch (copyError) {
+        await fs.rm(tempTarget, { force: true });
+        throw copyError;
+      }
+      await fs.unlink(source);
+    }
+  }
+}
+
+/**
  * Restores an encrypted backup into the data directory.
  *
  * The archive contains only HomeMail's local `DATA_DIR`. Mailboxes, Sieve
@@ -88,9 +176,17 @@ async function restoreBackup(backupFileName: string): Promise<void> {
     const decryptedData = await decryptBackup(encryptedData);
 
     const tempArchivePath = path.join(tempDir, 'restore.tar.gz');
-    await fs.writeFile(tempArchivePath, decryptedData);
+    await fs.writeFile(tempArchivePath, decryptedData, { mode: 0o600 });
 
-    await execFileAsync('tar', ['-xzf', tempArchivePath, '-C', DATA_DIR]);
+    // Extracted beside the data directory rather than into it: an archive packed
+    // with 0644 entries must never appear inside DATA_DIR with a readable mode,
+    // not even between the extraction and the chmod that follows it.
+    const stagingDir = path.join(tempDir, 'staged');
+    await fs.mkdir(stagingDir, { mode: RESTORED_DIR_MODE });
+
+    await execFileAsync('tar', ['-xzf', tempArchivePath, '-C', stagingDir]);
+    await restrictRestoredPermissions(stagingDir);
+    await moveRestoredEntries(stagingDir, DATA_DIR);
 
     console.log(`Backup restored from: ${backupFileName}`);
   } catch (error) {

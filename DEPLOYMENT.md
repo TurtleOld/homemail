@@ -11,7 +11,7 @@ docker compose -f docker-compose.production.yml up -d
 ### Образы
 
 - `ghcr.io/turtleold/homemail:latest` - веб-клиент
-- `ghcr.io/turtleold/homemail-nginx:latest` - Nginx reverse proxy
+- `nginx:stable-alpine` - Nginx reverse proxy
 - `stalwartlabs/stalwart:v0.16.27` - Stalwart Mail Server (официальный образ, в compose закреплён по digest)
 
 ### Настройка
@@ -131,6 +131,20 @@ Nginx принимает `X-Forwarded-Proto` от loopback (`127.0.0.1/32`, `::1
 заголовок, а не добавлять свой: склеенное значение вида `https, http` не пройдёт
 проверку и приложение увидит `http`.
 
+IP клиента Nginx берёт из `X-Forwarded-For` (модуль `realip`, `real_ip_recursive on`),
+поэтому внешний прокси обязан перезаписывать и этот заголовок - тем же `$remote_addr`,
+что и `X-Forwarded-Proto`, а не `$proxy_add_x_forwarded_for`:
+
+```nginx
+proxy_set_header X-Forwarded-For $remote_addr;
+```
+
+Дописанная цепочка оставляет слева адрес, который клиент прислал сам. Пока клиент
+приходит из публичной сети, он проигрывает правому адресу от доверенного прокси, но
+для клиента из доверенной приватной подсети (`10/8`, `172.16/12`, `192.168/16`)
+рекурсивный поиск пропустит и его, и выберет подложенный адрес - а вместе с ним и
+чужую корзину rate limit.
+
 Само приложение читает эти заголовки только при `TRUST_PROXY=true` (см.
 `.env.production.example`); без него оно игнорирует и `X-Forwarded-Proto`, и
 `X-Forwarded-For`.
@@ -139,8 +153,11 @@ Nginx принимает `X-Forwarded-Proto` от loopback (`127.0.0.1/32`, `::1
 
 ```bash
 # только после перехода на 0.16; для установки с 0.15 сначала выполните шаги ниже
-docker compose -f docker-compose.production.yml pull
-docker compose -f docker-compose.production.yml up -d
+COMPOSE="docker compose -f docker-compose.production.yml"
+# Файл остаётся после завершённой миграции и подменяет имя тома данных.
+[ -f docker-compose.migrate.yml ] && COMPOSE="$COMPOSE -f docker-compose.migrate.yml"
+$COMPOSE pull
+$COMPOSE up -d
 ```
 
 > ⚠️ На существующей установке Stalwart 0.15 команда `pull && up -d` из этого блока
@@ -269,6 +286,25 @@ docker compose -f docker-compose.production.yml up -d
 
 `npm run backup` и `npm run restore` требуют `BACKUP_ENCRYPTION_KEY` (или
 `SESSION_SECRET`) длиной не менее 32 символов и без него завершаются ошибкой.
+
+В Docker-развёртывании `backup` и `restore` запускаются внутри контейнера от
+`nextjs`. Контейнер стартует от `root` (entrypoint меняет владельца тома данных и
+сбрасывает права), а `docker compose exec` его не запускает, поэтому без `-u nextjs`
+команды создают файлы `root:root`, которые рабочий процесс `nextjs` прочитать не
+сможет:
+
+```bash
+docker compose -f docker-compose.production.yml exec -u nextjs webmail npm run backup
+docker compose -f docker-compose.production.yml exec -u nextjs webmail npm run restore -- <файл>
+```
+
+Бэкап, скопированный с другого хоста, должен принадлежать `uid 1001` (`nextjs:nodejs`)
+и иметь права `0600` - иначе `restore` под `nextjs` его не прочитает:
+
+```bash
+docker compose -f docker-compose.production.yml exec webmail chown 1001:1001 /app/data/backups/<файл>
+docker compose -f docker-compose.production.yml exec webmail chmod 600 /app/data/backups/<файл>
+```
 
 Бэкапы, созданные сборкой с ключом-заглушкой `default-key-change-in-production`,
 зашифрованы этим известным ключом: считайте их несекретными. Восстановить их можно,

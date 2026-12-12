@@ -122,8 +122,8 @@ sudo certbot --nginx -d your-domain.com
 STALWART_BASE_URL=https://example.com
 STALWART_PUBLIC_URL=https://example.com
 STALWART_SMTP_HOST=example.com
-STALWART_SMTP_PORT=587
-STALWART_SMTP_SECURE=false
+STALWART_SMTP_PORT=465
+STALWART_SMTP_SECURE=true
 OAUTH_CLIENT_ID=mailclient
 OAUTH_REDIRECT_URI=https://your-domain.com/api/auth/oauth/callback
 # Сгенерируйте: openssl rand -base64 32
