@@ -56,7 +56,7 @@ describe('Workspace shell', () => {
 
     renderWithQueryClient(
       <Sidebar
-        folders={[{ id: 'inbox-id', name: 'Primary inbox', role: 'inbox', unreadCount: 4 }]}
+        folders={[{ id: 'inbox-id', name: 'Primary inbox', role: 'inbox', unreadCount: 4, totalCount: 40 }]}
         selectedFolderId="inbox-id"
         onFolderSelect={onFolderSelect}
         onCompose={vi.fn()}

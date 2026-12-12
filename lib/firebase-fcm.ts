@@ -51,6 +51,13 @@ function getFirebaseApp() {
   );
 }
 
+/**
+ * Wakes sleeping clients so they poll the ntfy topic of their account.
+ *
+ * Args:
+ *   topic: Topic shared by ntfy and Firebase; `derivePushTopic` produces a name
+ *     both services accept, and the payload repeats it so clients poll exactly it.
+ */
 export async function sendWakeUpPing({ topic }: { topic: string }): Promise<void> {
   const normalizedTopic = topic.trim();
   if (!normalizedTopic) {

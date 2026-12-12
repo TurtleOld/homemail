@@ -1,11 +1,10 @@
 import { sendWakeUpPing } from '@/lib/firebase-fcm';
+import { derivePushTopic } from '@/lib/push-topic';
+
+const NTFY_REQUEST_TIMEOUT_MS = 10_000;
 
 function trimTrailingSlashes(value: string): string {
   return value.replace(/\/+$/, '');
-}
-
-function buildNtfyTopic(accountId: string, topicPattern: string): string {
-  return topicPattern.replace('{accountId}', accountId);
 }
 
 function buildAuthorizationHeader(): string | null {
@@ -37,14 +36,13 @@ export async function sendPushNotification({
   fromName: string;
 }): Promise<void> {
   const baseUrl = process.env.NTFY_URL?.trim();
-  const topicPattern = process.env.NTFY_TOPIC_PATTERN?.trim() || 'homemail-user-{accountId}';
   const authorization = buildAuthorizationHeader();
 
   if (!baseUrl || !authorization || !accountId.trim() || !messageId.trim()) {
     return;
   }
 
-  const topic = buildNtfyTopic(accountId.trim(), topicPattern);
+  const topic = derivePushTopic(accountId);
   const url = `${trimTrailingSlashes(baseUrl)}/${encodeURIComponent(topic)}`;
   const normalizedSubject = (subject || '(No subject)').trim() || '(No subject)';
   const title = (fromName || 'New message').trim() || 'New message';
@@ -64,6 +62,7 @@ export async function sendPushNotification({
       Tags: 'email',
     },
     body: payload,
+    signal: AbortSignal.timeout(NTFY_REQUEST_TIMEOUT_MS),
   });
 
   const responseText = await response.text();

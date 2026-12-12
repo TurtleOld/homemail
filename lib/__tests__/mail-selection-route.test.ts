@@ -2,7 +2,9 @@
  * Behaviour of the select-all route.
  *
  * Selecting every message of a folder needs the message ids, so the route asks
- * the provider for ids alone instead of paging full message lists.
+ * the provider for ids alone instead of paging full message lists, and a
+ * structured query such as `from:a OR from:b` is parsed into a message filter
+ * before the ids are resolved.
  */
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -22,6 +24,15 @@ vi.mock('@/lib/get-provider', () => ({
 
 import { GET } from '@/app/api/mail/messages/selection/route';
 
+/**
+ * Builds a select-all request.
+ *
+ * Args:
+ *   query: Query string of the request.
+ *
+ * Returns:
+ *   The request the mail workspace sends before a bulk action.
+ */
 function request(query: string) {
   return new NextRequest(`https://app.example.test/api/mail/messages/selection${query}`);
 }
@@ -78,5 +89,34 @@ describe('message selection route', () => {
 
     expect(response.status).toBe(400);
     expect(mocks.getMessageIds).not.toHaveBeenCalled();
+  });
+
+  it('keeps plain words as a text search', async () => {
+    await GET(request('?folderId=inbox-1&q=invoice'));
+
+    expect(mocks.getMessageIds).toHaveBeenCalledWith(
+      'current-account',
+      'inbox-1',
+      expect.objectContaining({ q: 'invoice', messageFilter: undefined })
+    );
+  });
+
+  it('selects through a structured query instead of searching it as text', async () => {
+    await GET(
+      request(
+        '?folderId=inbox-1&q=from%3Aalice%40example.test%20OR%20from%3Abob%40example.test'
+      )
+    );
+
+    expect(mocks.getMessageIds).toHaveBeenCalledWith(
+      'current-account',
+      'inbox-1',
+      expect.objectContaining({
+        q: undefined,
+        messageFilter: expect.objectContaining({
+          filterGroup: expect.objectContaining({ logic: 'OR' }),
+        }),
+      })
+    );
   });
 });

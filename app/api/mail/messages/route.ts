@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import { getSession } from '@/lib/session';
 import { getMailProviderForAccount } from '@/lib/get-provider';
-import { FilterQueryParser } from '@/lib/filter-parser';
+import { FilterQueryParser, resolveQuerySearch } from '@/lib/filter-parser';
 import { readStorage } from '@/lib/storage';
 import type { FilterGroup, MessageFilter } from '@/lib/types';
 
@@ -51,17 +51,16 @@ export async function GET(request: NextRequest) {
           };
         }
       }
-      // params.q is passed directly to the provider for simple text search
-
+      const search = resolveQuerySearch(params.q, messageFilter);
 
       const provider = getMailProviderForAccount(session.accountId);
 
       const result = await provider.getMessages(session.accountId, params.folderId, {
         cursor: params.cursor,
         limit: params.limit,
-        q: params.q,
+        q: search.q,
         filter: params.filter,
-        messageFilter,
+        messageFilter: search.messageFilter,
       });
       
       const messageLabels = await readStorage<Record<string, string[]>>(
@@ -75,12 +74,6 @@ export async function GET(request: NextRequest) {
         }
       }
       
-      console.error('[messages] API result:', { 
-        messagesCount: result?.messages?.length || 0, 
-        hasNextCursor: !!result?.nextCursor,
-        firstMessageId: result?.messages?.[0]?.id,
-      });
-
       if (!result || !result.messages || result.messages.length === 0) {
         console.warn(`[messages] Empty messages array for accountId: ${session.accountId}, folderId: ${params.folderId}`);
       }

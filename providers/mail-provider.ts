@@ -47,6 +47,10 @@ export class SendUnknownError extends Error {
 
 export interface MailProvider {
   getAccount(accountId: string): Promise<Account | null>;
+  /** Addresses the server itself reports as identities of the account. */
+  getIdentityEmails(accountId: string): Promise<string[]>;
+  /** Number of distinct messages the account holds across all its mailboxes. */
+  getAccountMessageTotal(accountId: string): Promise<number>;
   getFolders(accountId: string): Promise<Folder[]>;
   getMessages(
     accountId: string,

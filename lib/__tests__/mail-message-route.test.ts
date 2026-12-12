@@ -43,4 +43,28 @@ describe('mail message protected-content boundary', () => {
       remoteImagesEnabled: true,
     });
   });
+
+  it('answers 404 only when the provider reports the message as absent', async () => {
+    mocks.getMessage.mockResolvedValue(null);
+
+    const response = await GET(
+      new NextRequest('https://app.example.test/api/mail/messages/missing'),
+      { params: Promise.resolve({ id: 'missing' }) }
+    );
+
+    expect(response.status).toBe(404);
+    await expect(response.json()).resolves.toEqual({ error: 'Message not found' });
+  });
+
+  it('answers a server error, not 404, when the lookup fails', async () => {
+    mocks.getMessage.mockRejectedValue(new Error('JMAP request failed: 502 Bad Gateway'));
+
+    const response = await GET(
+      new NextRequest('https://app.example.test/api/mail/messages/message-1'),
+      { params: Promise.resolve({ id: 'message-1' }) }
+    );
+
+    expect(response.status).toBe(500);
+    expect(mocks.protectMessage).not.toHaveBeenCalled();
+  });
 });
