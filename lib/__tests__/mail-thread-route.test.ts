@@ -20,6 +20,10 @@ vi.mock('@/lib/get-provider', () => ({
   getMailProviderForAccount: mocks.getMailProviderForAccount,
 }));
 
+vi.mock('@/lib/logger', () => ({
+  logger: { error: vi.fn(), warn: vi.fn(), info: vi.fn() },
+}));
+
 import { GET } from '@/app/api/mail/threads/[threadId]/route';
 
 function request(query = '') {
@@ -65,6 +69,22 @@ describe('mail thread route', () => {
 
     expect(response.status).toBe(400);
     expect(mocks.getThread).not.toHaveBeenCalled();
+  });
+
+  it('reports a missing thread as not found', async () => {
+    mocks.getThread.mockResolvedValue(null);
+
+    const response = await GET(request(), { params: Promise.resolve({ threadId: 'thread-1' }) });
+
+    expect(response.status).toBe(404);
+  });
+
+  it('reports a failed load as a server error instead of a missing thread', async () => {
+    mocks.getThread.mockRejectedValue(new Error('JMAP request failed'));
+
+    const response = await GET(request(), { params: Promise.resolve({ threadId: 'thread-1' }) });
+
+    expect(response.status).toBe(502);
   });
 
   it('protects every message in the response', async () => {

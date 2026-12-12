@@ -33,6 +33,11 @@ import {
   mergeReopenedAttachments,
 } from '@/lib/draft-attachments';
 import { createSaveQueue } from '@/lib/draft-save-queue';
+import {
+  MAX_ATTACHMENT_BYTES,
+  MAX_ATTACHMENT_COUNT,
+  MAX_ATTACHMENT_TOTAL_BYTES,
+} from '@/lib/mail-request-limits';
 import { ContactAutocomplete } from './contact-autocomplete';
 import {
   DropdownMenu,
@@ -89,6 +94,26 @@ export interface SavedDraftTab {
   subject: string;
   html: string;
   attachments: DraftAttachment[];
+}
+
+let attachmentIdCounter = 0;
+
+/**
+ * Returns an id that no other attachment row of this session shares.
+ *
+ * A timestamp is not unique on its own: two files added within the same
+ * millisecond used to get one id, and the rows keyed by it lost one file.
+ *
+ * Returns:
+ *   The row id.
+ */
+function createAttachmentId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+
+  attachmentIdCounter += 1;
+  return `attachment-${Date.now()}-${attachmentIdCounter}`;
 }
 
 interface AttachmentFile extends DraftAttachment {
@@ -254,6 +279,8 @@ export function Compose({
   const revisionRef = useRef(0);
   const isDirtyRef = useRef(false);
   const sessionIdRef = useRef(0);
+  const attachmentsRef = useRef(attachments);
+  const fileAddQueueRef = useRef<Promise<void>>(Promise.resolve());
   const sendInProgressRef = useRef(false);
   const tabIdRef = useRef('');
   const draftStateRef = useRef({ draftId, to, cc, bcc, showCc, showBcc, subject, attachments });
@@ -265,7 +292,11 @@ export function Compose({
   const [forwardQuoteExpanded, setForwardQuoteExpanded] = useState(false);
   const composerRef = useRef<HTMLDivElement>(null);
 
-  const MAX_FILE_SIZE = 25 * 1024 * 1024;
+  // File additions are checked against this list, which every other change to
+  // the attachments keeps up to date.
+  useEffect(() => {
+    attachmentsRef.current = attachments;
+  }, [attachments]);
 
   const getCsrfToken = useCallback(async (): Promise<string> => {
     const match = document.cookie.match(/(?:^|;\s*)csrf_token=([^;]+)/);
@@ -827,20 +858,36 @@ export function Compose({
     });
   };
 
-  const handleFileSelect = async (files: FileList | null) => {
-    if (!files || files.length === 0) return;
-
+  const addFiles = async (files: File[]) => {
     const session = sessionIdRef.current;
     const newAttachments: AttachmentFile[] = [];
+    const existing = attachmentsRef.current;
+    let totalBytes = existing.reduce((total, attachment) => total + (attachment.size ?? 0), 0);
+    let count = existing.length;
 
     for (let i = 0; i < files.length; i++) {
       const file = files[i];
 
-      if (file.size > MAX_FILE_SIZE) {
+      if (file.size > MAX_ATTACHMENT_BYTES) {
         toast.error(
-          t('fileTooLarge', { filename: file.name, size: (MAX_FILE_SIZE / 1024 / 1024).toFixed(0) })
+          t('fileTooLarge', {
+            filename: file.name,
+            size: (MAX_ATTACHMENT_BYTES / 1024 / 1024).toFixed(0),
+          })
         );
         continue;
+      }
+
+      if (count >= MAX_ATTACHMENT_COUNT) {
+        toast.error(t('tooManyAttachments', { count: MAX_ATTACHMENT_COUNT }));
+        break;
+      }
+
+      if (totalBytes + file.size > MAX_ATTACHMENT_TOTAL_BYTES) {
+        toast.error(
+          t('attachmentsTooLarge', { size: (MAX_ATTACHMENT_TOTAL_BYTES / 1024 / 1024).toFixed(0) })
+        );
+        break;
       }
 
       try {
@@ -848,7 +895,7 @@ export function Compose({
         // Another draft may have been opened while the file was read; a file
         // picked for one draft must not land in another.
         if (sessionIdRef.current !== session) return;
-        const id = `${Date.now()}-${i}`;
+        const id = createAttachmentId();
         newAttachments.push({
           id,
           clientId: id,
@@ -857,6 +904,8 @@ export function Compose({
           data,
           mime: file.type || 'application/octet-stream',
         });
+        totalBytes += file.size;
+        count += 1;
       } catch (error) {
         console.error('Error reading file:', error);
         toast.error(t('fileReadError', { filename: file.name }));
@@ -864,13 +913,33 @@ export function Compose({
     }
 
     if (newAttachments.length > 0) {
-      setAttachments((prev) => [...prev, ...newAttachments]);
+      attachmentsRef.current = [...existing, ...newAttachments];
+      setAttachments(attachmentsRef.current);
       markDirty();
     }
   };
 
+  /**
+   * Adds picked files one batch at a time.
+   *
+   * A drop and a dialog pick can arrive together, and each would otherwise
+   * count the limits against the list the other one is about to replace.
+   *
+   * Args:
+   *   files: Files the user picked or dropped.
+   */
+  const handleFileSelect = (files: FileList | null): Promise<void> => {
+    if (!files || files.length === 0) return Promise.resolve();
+
+    const picked = Array.from(files);
+    fileAddQueueRef.current = fileAddQueueRef.current
+      .then(() => addFiles(picked))
+      .catch(() => {});
+    return fileAddQueueRef.current;
+  };
+
   const handleFileInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    handleFileSelect(e.target.files);
+    void handleFileSelect(e.target.files);
     if (fileInputRef.current) {
       fileInputRef.current.value = '';
     }
@@ -1155,7 +1224,7 @@ export function Compose({
               {t('dropzone')}
             </span>
             <span className="flex-shrink-0 text-xs text-muted-foreground/70 max-md:hidden">
-              {t('maxFileSize', { size: (MAX_FILE_SIZE / 1024 / 1024).toFixed(0) })}
+              {t('maxFileSize', { size: (MAX_ATTACHMENT_BYTES / 1024 / 1024).toFixed(0) })}
             </span>
           </label>
         </div>

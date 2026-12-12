@@ -3,14 +3,17 @@ import { z } from 'zod';
 import { getSession } from '@/lib/session';
 import { getMailProviderForAccount } from '@/lib/get-provider';
 import { checkRateLimit } from '@/lib/rate-limit';
+import { getClientIp } from '@/lib/client-ip';
+import { MAX_BULK_MESSAGE_IDS } from '@/lib/mail-request-limits';
 import { ArchiveFolderUnavailableError } from '@/providers/stalwart-jmap/stalwart-provider';
 
 const bulkActionSchema = z.object({
-  ids: z.array(z.string()).min(1),
+  ids: z.array(z.string().min(1).max(512)).min(1).max(MAX_BULK_MESSAGE_IDS),
   action: z.enum(['markRead', 'markUnread', 'move', 'delete', 'spam', 'star', 'unstar', 'markImportant', 'unmarkImportant', 'archive']),
   payload: z
     .object({
-      folderId: z.string().optional(),
+      folderId: z.string().max(512).optional(),
+      sourceFolderId: z.string().max(512).optional(),
     })
     .optional(),
 });
@@ -22,8 +25,7 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   }
 
-  const ip = request.headers.get('x-forwarded-for') || request.headers.get('x-real-ip') || session.accountId;
-  const rateLimit = checkRateLimit(ip, 'bulk');
+  const rateLimit = checkRateLimit(`${session.accountId}:${getClientIp(request)}`, 'bulk', request);
 
   if (!rateLimit.allowed) {
     return NextResponse.json(

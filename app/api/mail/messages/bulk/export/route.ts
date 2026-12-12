@@ -2,120 +2,157 @@ import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import { getSession } from '@/lib/session';
 import { getMailProviderForAccount } from '@/lib/get-provider';
-import { readStorage } from '@/lib/storage';
 import { logger } from '@/lib/logger';
-import JSZip from 'jszip';
+import { Zip, ZipPassThrough } from 'fflate';
+import type { MessageSourceHandle } from '@/lib/types';
+import { MAX_BULK_EXPORT_IDS } from '@/lib/mail-request-limits';
 
-const exportSchema = z.object({
-  messageIds: z.array(z.string()).min(1).max(100),
-  format: z.enum(['eml', 'zip']).default('zip'),
-});
+const exportSchema = z
+  .object({
+    messageIds: z.array(z.string().min(1).max(512)).min(1).max(MAX_BULK_EXPORT_IDS),
+    format: z.enum(['eml', 'zip']).default('zip'),
+  })
+  .refine((data) => data.format !== 'eml' || data.messageIds.length === 1, {
+    message: 'EML export takes exactly one message',
+    path: ['messageIds'],
+  });
 
-function formatEmailAddress(addr: { email: string; name?: string }): string {
-  if (addr.name) {
-    return `${addr.name} <${addr.email}>`;
-  }
-  return addr.email;
+// Leaves room inside the 255-byte file name limit for the suffix and counter.
+const MAX_ENTRY_NAME_LENGTH = 180;
+
+/**
+ * Reduces a message part to characters that are safe in a file name.
+ *
+ * Args:
+ *   raw: Subject or id of the message.
+ *   fallback: Name to use when nothing printable remains.
+ *
+ * Returns:
+ *   The sanitized part, at most MAX_ENTRY_NAME_LENGTH characters.
+ */
+function sanitizeNamePart(raw: string, fallback: string): string {
+  const cleaned = raw
+    .normalize('NFC')
+    .replace(/[^a-zA-Z0-9._-]/g, '_')
+    .replace(/^[._]+/, '')
+    .substring(0, MAX_ENTRY_NAME_LENGTH);
+  return cleaned || fallback;
 }
 
-function formatDateForEmail(date: Date): string {
-  return date.toUTCString();
+/**
+ * Builds a file name no other message of the same export can take.
+ *
+ * The message id is part of the name so that messages of one thread, which
+ * usually share the subject, stay apart. Sanitizing can still make two
+ * different ids look alike, and archives are frequently unpacked on a
+ * case-insensitive file system, so taken names are compared without case and a
+ * collision gets a counter instead of replacing the message that held it.
+ *
+ * Args:
+ *   subject: Subject of the message.
+ *   messageId: Id of the message.
+ *   taken: Names already used by this export, extended with the returned name.
+ *
+ * Returns:
+ *   The file name of the message.
+ */
+function exportFileName(subject: string, messageId: string, taken: Set<string> = new Set()): string {
+  const base = `${sanitizeNamePart(subject.trim(), 'message').substring(0, 120)}_${sanitizeNamePart(
+    messageId,
+    'message'
+  ).substring(0, 40)}`;
+  let name = `${base}.eml`;
+
+  for (let index = 2; taken.has(name.toLowerCase()); index += 1) {
+    name = `${base}_${index}.eml`;
+  }
+
+  taken.add(name.toLowerCase());
+  return name;
 }
 
-function encodeHeader(value: string): string {
-  if (/^[\x20-\x7E]*$/.test(value)) {
-    return value;
-  }
-  return `=?UTF-8?B?${Buffer.from(value, 'utf-8').toString('base64')}?=`;
-}
+/**
+ * Builds the archive of an export as a stream.
+ *
+ * Each message is read only when the consumer asks for more, so the archive of
+ * a large selection is never held in memory: one message, one compressed entry
+ * and one chunk of the archive exist at a time.
+ *
+ * Args:
+ *   entries: Names and sources of the messages to export, in archive order.
+ *
+ * Returns:
+ *   The ZIP archive as a byte stream.
+ */
+function createZipStream(
+  entries: Array<{ name: string; source: MessageSourceHandle }>
+): ReadableStream<Uint8Array> {
+  const pending: Uint8Array[] = [];
+  let finished = false;
+  let failure: unknown = null;
 
-function createEML(message: any): string {
-  const lines: string[] = [];
+  const zip = new Zip((error, data, final) => {
+    if (error) {
+      failure = error;
+      return;
+    }
+    pending.push(data);
+    if (final) finished = true;
+  });
 
-  lines.push(`From: ${formatEmailAddress(message.from)}`);
-  if (message.to && message.to.length > 0) {
-    lines.push(`To: ${message.to.map(formatEmailAddress).join(', ')}`);
-  }
-  if (message.cc && message.cc.length > 0) {
-    lines.push(`Cc: ${message.cc.map(formatEmailAddress).join(', ')}`);
-  }
-  if (message.bcc && message.bcc.length > 0) {
-    lines.push(`Bcc: ${message.bcc.map(formatEmailAddress).join(', ')}`);
-  }
-  lines.push(`Subject: ${encodeHeader(message.subject || '')}`);
-  lines.push(`Date: ${formatDateForEmail(new Date(message.date))}`);
-  if (message.headers) {
-    for (const [key, value] of Object.entries(message.headers)) {
-      if (!['from', 'to', 'cc', 'bcc', 'subject', 'date'].includes(key.toLowerCase())) {
-        lines.push(`${key}: ${value}`);
+  let index = 0;
+  let current: ZipPassThrough | null = null;
+  let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        while (pending.length === 0) {
+          if (failure) {
+            controller.error(failure);
+            return;
+          }
+
+          if (finished) {
+            controller.close();
+            return;
+          }
+
+          if (reader && current) {
+            const { done, value } = await reader.read();
+            if (done) {
+              current.push(new Uint8Array(0), true);
+              reader = null;
+              current = null;
+              continue;
+            }
+            current.push(value, false);
+            continue;
+          }
+
+          const next = entries[index];
+          if (!next) {
+            zip.end();
+            continue;
+          }
+
+          index += 1;
+          current = new ZipPassThrough(next.name);
+          zip.add(current);
+          reader = (await next.source.openStream()).getReader();
+        }
+
+        controller.enqueue(pending.shift()!);
+      } catch (error) {
+        controller.error(error);
       }
-    }
-  }
-  lines.push('MIME-Version: 1.0');
+    },
 
-  const hasAttachments = message.attachments && message.attachments.length > 0;
-  const hasHtml = message.body?.html;
-  const hasText = message.body?.text;
-
-  if (hasAttachments || (hasHtml && hasText)) {
-    const boundary = `----=_Part_${Date.now()}_${Math.random().toString(36).substring(2, 11)}`;
-    lines.push(`Content-Type: multipart/mixed; boundary="${boundary}"`);
-    lines.push('');
-    lines.push(`--${boundary}`);
-
-    if (hasHtml && hasText) {
-      const altBoundary = `----=_Part_Alt_${Date.now()}_${Math.random().toString(36).substring(2, 11)}`;
-      lines.push(`Content-Type: multipart/alternative; boundary="${altBoundary}"`);
-      lines.push('');
-      lines.push(`--${altBoundary}`);
-      lines.push('Content-Type: text/plain; charset=UTF-8');
-      lines.push('Content-Transfer-Encoding: quoted-printable');
-      lines.push('');
-      lines.push(message.body.text);
-      lines.push(`--${altBoundary}`);
-      lines.push('Content-Type: text/html; charset=UTF-8');
-      lines.push('Content-Transfer-Encoding: quoted-printable');
-      lines.push('');
-      lines.push(message.body.html);
-      lines.push(`--${altBoundary}--`);
-    } else if (hasText) {
-      lines.push('Content-Type: text/plain; charset=UTF-8');
-      lines.push('Content-Transfer-Encoding: quoted-printable');
-      lines.push('');
-      lines.push(message.body.text);
-    } else if (hasHtml) {
-      lines.push('Content-Type: text/html; charset=UTF-8');
-      lines.push('Content-Transfer-Encoding: quoted-printable');
-      lines.push('');
-      lines.push(message.body.html);
-    }
-
-    if (hasAttachments) {
-      for (const att of message.attachments) {
-        lines.push(`--${boundary}`);
-        lines.push(`Content-Type: ${att.mime}`);
-        lines.push('Content-Transfer-Encoding: base64');
-        lines.push(`Content-Disposition: attachment; filename="${encodeHeader(att.filename)}"`);
-        lines.push('');
-        lines.push('[Attachment data would be here in base64]');
-      }
-      lines.push(`--${boundary}--`);
-    }
-  } else {
-    if (hasHtml) {
-      lines.push('Content-Type: text/html; charset=UTF-8');
-      lines.push('Content-Transfer-Encoding: quoted-printable');
-      lines.push('');
-      lines.push(message.body.html);
-    } else if (hasText) {
-      lines.push('Content-Type: text/plain; charset=UTF-8');
-      lines.push('Content-Transfer-Encoding: quoted-printable');
-      lines.push('');
-      lines.push(message.body.text);
-    }
-  }
-
-  return lines.join('\r\n');
+    cancel(reason) {
+      // Stops the download of the message that was being streamed.
+      reader?.cancel(reason).catch(() => {});
+    },
+  });
 }
 
 export async function POST(request: NextRequest) {
@@ -131,45 +168,50 @@ export async function POST(request: NextRequest) {
 
     const provider = getMailProviderForAccount(session.accountId);
 
-    const messageLabels = await readStorage<Record<string, string[]>>(
-      `messageLabels:${session.accountId}`,
-      {}
-    );
+    if (data.format === 'eml') {
+      const [messageId] = data.messageIds;
+      const source = await provider.getMessageSource(session.accountId, messageId);
 
-    const messages: any[] = [];
-    for (const messageId of data.messageIds) {
-      const message = await provider.getMessage(session.accountId, messageId);
-      if (message) {
-        message.labels = messageLabels[messageId] || [];
-        messages.push(message);
+      if (!source) {
+        return NextResponse.json({ error: 'Message not found' }, { status: 404 });
       }
+
+      const headers = new Headers();
+      headers.set('Content-Type', 'message/rfc822');
+      headers.set(
+        'Content-Disposition',
+        `attachment; filename="${exportFileName(source.diagnostics.subject, messageId)}"`
+      );
+      headers.set('X-Content-Type-Options', 'nosniff');
+      headers.set('Cache-Control', 'private, no-store');
+
+      return new NextResponse(await source.openStream(), { headers });
     }
 
-    if (messages.length === 0) {
+    // Every source is resolved before the first byte goes out: the reply has
+    // to carry the real number of exported messages, and a message deleted
+    // since the selection is left out of the archive.
+    const names = new Set<string>();
+    const entries: Array<{ name: string; source: MessageSourceHandle }> = [];
+
+    for (const messageId of data.messageIds) {
+      const source = await provider.getMessageSource(session.accountId, messageId);
+      if (!source) continue;
+      entries.push({ name: exportFileName(source.diagnostics.subject, messageId, names), source });
+    }
+
+    if (entries.length === 0) {
       return NextResponse.json({ error: 'No messages found' }, { status: 404 });
     }
 
-    if (data.format === 'zip') {
-      const zip = new JSZip();
+    const filename = `messages_export_${Date.now()}.zip`;
+    const headers = new Headers();
+    headers.set('Content-Type', 'application/zip');
+    headers.set('Content-Disposition', `attachment; filename="${filename}"`);
+    headers.set('X-Exported-Count', String(entries.length));
+    headers.set('Cache-Control', 'private, no-store');
 
-      for (const message of messages) {
-        const emlContent = createEML(message);
-        const filename = `${message.subject || 'message'}.eml`.replaceAll(/[^a-zA-Z0-9._-]/g, '_');
-        zip.file(filename, emlContent);
-      }
-
-      const zipBuffer = await zip.generateAsync({ type: 'nodebuffer' });
-      const filename = `messages_export_${Date.now()}.zip`;
-
-      return new NextResponse(new Uint8Array(zipBuffer), {
-        headers: {
-          'Content-Type': 'application/zip',
-          'Content-Disposition': `attachment; filename="${filename}"`,
-        },
-      });
-    }
-
-    return NextResponse.json({ error: 'Invalid format' }, { status: 400 });
+    return new NextResponse(createZipStream(entries), { headers });
   } catch (error) {
     if (error instanceof z.ZodError) {
       return NextResponse.json({ error: 'Invalid input', details: error.issues }, { status: 400 });

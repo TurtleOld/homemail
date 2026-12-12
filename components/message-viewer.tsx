@@ -504,29 +504,14 @@ export function MessageViewer({
                 variant="ghost"
                 size="icon"
                 className="h-7 w-7"
-                onClick={async () => {
-                  try {
-                    const url = `/api/mail/attachments/${att.id}/download?messageId=${message.id}`;
-                    const response = await fetch(url);
-                    if (!response.ok) {
-                      const downloadError = await response
-                        .json()
-                        .catch(() => ({ error: 'Failed to download' }));
-                      toast.error(downloadError.error || t('downloadError'));
-                      return;
-                    }
-                    const blob = await response.blob();
-                    const downloadUrl = window.URL.createObjectURL(blob);
-                    const link = document.createElement('a');
-                    link.href = downloadUrl;
-                    link.download = att.filename;
-                    document.body.appendChild(link);
-                    link.click();
-                    document.body.removeChild(link);
-                    window.URL.revokeObjectURL(downloadUrl);
-                  } catch {
-                    toast.error(t('downloadError'));
-                  }
+                onClick={() => {
+                  // The browser downloads straight to disk, so an attachment
+                  // never has to pass through memory here.
+                  const link = document.createElement('a');
+                  link.href = `/api/mail/attachments/${encodeURIComponent(att.id)}/download?messageId=${encodeURIComponent(message.id)}`;
+                  document.body.appendChild(link);
+                  link.click();
+                  document.body.removeChild(link);
                 }}
                 title={t('download')}
               >

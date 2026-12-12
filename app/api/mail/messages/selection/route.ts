@@ -47,24 +47,10 @@ export async function GET(request: NextRequest) {
     const provider =
       getMailProviderForAccount(session.accountId);
 
-    const ids: string[] = [];
-    let cursor: string | undefined;
-
-    for (let page = 0; page < 100; page++) {
-      const result = await provider.getMessages(session.accountId, params.folderId, {
-        cursor,
-        limit: 100,
-        q: params.q,
-        messageFilter,
-      });
-
-      if (!result?.messages?.length) break;
-
-      ids.push(...result.messages.map((message) => message.id));
-
-      if (!result.nextCursor) break;
-      cursor = result.nextCursor;
-    }
+    const ids = await provider.getMessageIds(session.accountId, params.folderId, {
+      q: params.q,
+      messageFilter,
+    });
 
     return NextResponse.json({ ids, total: ids.length });
   } catch (error) {

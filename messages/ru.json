@@ -69,11 +69,13 @@
     "selectMessages": "Выберите письма",
     "actionError": "Ошибка выполнения действия",
     "archiveFolderUnavailable": "Не удалось архивировать: папка «Архив» недоступна",
+    "actionPartiallyApplied": "Выполнено для {applied} из {total} писем",
     "actionSuccess": "Действие выполнено",
     "connectionError": "Ошибка соединения",
     "moveError": "Ошибка перемещения письма",
     "moveSuccess": "Письмо перемещено",
     "selectForExport": "Выберите письма для экспорта",
+    "exportTooMany": "За один экспорт можно выгрузить не более {count} писем",
     "exportError": "Ошибка экспорта писем",
     "exportSuccess": "Экспортировано {count} писем",
     "exportErrorGeneric": "Ошибка экспорта",
@@ -250,6 +252,8 @@
     "sent": "Письмо отправлено",
     "sendError": "Ошибка отправки",
     "fileTooLarge": "Файл \"{filename}\" слишком большой. Максимальный размер: {size}MB",
+    "tooManyAttachments": "Максимальное число вложений в письме: {count}",
+    "attachmentsTooLarge": "Вложения в сумме больше {size}MB",
     "fileReadError": "Ошибка чтения файла \"{filename}\""
   },
   "sidebar": {

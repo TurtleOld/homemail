@@ -76,7 +76,7 @@ interface JMAPIdentity {
   email: string;
 }
 
-interface JMAPEmail {
+export interface JMAPEmail {
   id: string;
   blobId?: string;
   threadId: string;

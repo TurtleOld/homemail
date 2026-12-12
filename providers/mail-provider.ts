@@ -6,6 +6,7 @@ import type {
   MessageThreadDetail,
   Draft,
   Attachment,
+  AttachmentHandle,
   MessageFilter,
   MessageSourceHandle,
   OutgoingAttachment,
@@ -24,6 +25,19 @@ export type ProviderDraft = Omit<Draft, 'attachments'> & {
  * Retrying such a send could deliver the message twice, so callers must treat
  * the delivery result as unknown rather than as a normal failure.
  */
+/**
+ * Raised when an attachment is still listed in a message but its content is gone.
+ *
+ * A caller distinguishes this from a failed request: the attachment will not
+ * appear again, while a failed download may succeed when retried.
+ */
+export class AttachmentMissingError extends Error {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = 'AttachmentMissingError';
+  }
+}
+
 export class SendUnknownError extends Error {
   constructor(message: string, options?: ErrorOptions) {
     super(message, options);
@@ -46,6 +60,16 @@ export interface MailProvider {
     }
   ): Promise<{ messages: MessageListItem[]; nextCursor?: string }>;
   getMessage(accountId: string, messageId: string): Promise<MessageDetail | null>;
+  // Ids a folder listing would show, resolved without fetching message content.
+  getMessageIds(
+    accountId: string,
+    folderId: string,
+    options?: {
+      q?: string;
+      filter?: 'unread' | 'starred' | 'attachments';
+      messageFilter?: MessageFilter;
+    }
+  ): Promise<string[]>;
   // Exact server-provided RFC 822/MIME source of one message. Never
   // reconstructed from MessageDetail; the blob is resolved server-side
   // from the authenticated JMAP account, not accepted from the client.
@@ -61,7 +85,10 @@ export interface MailProvider {
     action: {
       ids: string[];
       action: 'markRead' | 'markUnread' | 'move' | 'delete' | 'spam' | 'star' | 'unstar' | 'markImportant' | 'unmarkImportant' | 'archive';
-      payload?: { folderId?: string };
+      // Folder the action was started from. A delete only destroys messages
+      // permanently when it came from the trash itself, so a retried request
+      // cannot turn the trash it just filled into a permanent delete.
+      payload?: { folderId?: string; sourceFolderId?: string };
     }
   ): Promise<void>;
   sendMessage(
@@ -82,6 +109,11 @@ export interface MailProvider {
   getDraft(accountId: string, draftId: string): Promise<Draft | null>;
   deleteDraft(accountId: string, draftId: string): Promise<void>;
   getAttachment(accountId: string, messageId: string, attachmentId: string): Promise<Attachment & { data: Buffer } | null>;
+  getAttachmentStream(
+    accountId: string,
+    messageId: string,
+    attachmentId: string
+  ): Promise<AttachmentHandle | null>;
   createFolder(accountId: string, name: string, parentId?: string): Promise<Folder>;
   updateFolder?(accountId: string, folderId: string, updates: { name?: string; parentId?: string | null }): Promise<Folder>;
   deleteFolder(accountId: string, folderId: string): Promise<void>;

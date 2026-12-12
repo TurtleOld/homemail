@@ -66,6 +66,8 @@ import { useSwipeable } from 'react-swipeable';
 import { useHotkeys } from 'react-hotkeys-hook';
 import { getMailViewport } from '@/lib/mail-responsive';
 import { getLocalizedFolderName } from '@/lib/folder-name';
+import { MAX_BULK_EXPORT_IDS, MAX_BULK_MESSAGE_IDS } from '@/lib/mail-request-limits';
+import { saveResponseBody } from '@/lib/save-response';
 import { cn, parseEmailList } from '@/lib/utils';
 import type { MinimizedDraft, SavedDraftTab } from '@/components/compose';
 import {
@@ -675,7 +677,7 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
 
   const handleBulkAction = async (
     action: string,
-    payload?: { folderId?: string },
+    payload?: { folderId?: string; sourceFolderId?: string },
     messageIds: ReadonlySet<string> = selectedIds
   ): Promise<boolean> => {
     if (messageIds.size === 0) {
@@ -683,20 +685,51 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
       return false;
     }
 
-    try {
-      const res = await fetch('/api/mail/messages/bulk', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ids: Array.from(messageIds), action, payload }),
-      });
+    const ids = Array.from(messageIds);
+    // A delete has to know where it came from: one started inside the trash
+    // empties it, one started elsewhere may only move messages into it.
+    const requestPayload =
+      action === 'delete' && !payload?.sourceFolderId
+        ? { ...payload, sourceFolderId: selectedFolderId }
+        : payload;
+    let applied = 0;
+    let failure: 'error' | 'archive' | null = null;
 
-      if (!res.ok) {
-        const errorData: { code?: string } | null = await res.json().catch(() => null);
-        toast.error(
-          errorData?.code === 'archive_folder_unavailable'
-            ? t('archiveFolderUnavailable')
-            : t('actionError')
-        );
+    try {
+      // Select-all can span more messages than one request may carry, so the
+      // action is applied in batches instead of being refused.
+      for (let index = 0; index < ids.length; index += MAX_BULK_MESSAGE_IDS) {
+        const batch = ids.slice(index, index + MAX_BULK_MESSAGE_IDS);
+        const res = await fetch('/api/mail/messages/bulk', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ids: batch, action, payload: requestPayload }),
+        });
+
+        if (!res.ok) {
+          const errorData: { code?: string } | null = await res.json().catch(() => null);
+          failure = errorData?.code === 'archive_folder_unavailable' ? 'archive' : 'error';
+          break;
+        }
+
+        applied += batch.length;
+        // Applied batches leave the selection, so a retry cannot act on them
+        // twice.
+        if (messageIds === selectedIds) {
+          setSelectedIds((current) => {
+            const next = new Set(current);
+            for (const id of batch) next.delete(id);
+            return next;
+          });
+        }
+      }
+
+      if (failure) {
+        if (applied > 0) {
+          toast.error(t('actionPartiallyApplied', { applied, total: ids.length }));
+        } else {
+          toast.error(failure === 'archive' ? t('archiveFolderUnavailable') : t('actionError'));
+        }
         return false;
       }
 
@@ -706,15 +739,18 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
         setSelectedIds(new Set());
       }
 
+      return true;
+    } catch (error) {
+      toast.error(applied > 0 ? t('actionPartiallyApplied', { applied, total: ids.length }) : t('connectionError'));
+      return false;
+    } finally {
+      // A failed batch can follow applied ones, so the lists are refreshed on
+      // every outcome instead of only when the whole action succeeded.
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ['messages'] }),
         queryClient.invalidateQueries({ queryKey: ['folders'] }),
       ]);
       refetchFolders();
-      return true;
-    } catch (error) {
-      toast.error(t('connectionError'));
-      return false;
     }
   };
 
@@ -748,6 +784,11 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
       return;
     }
 
+    if (selectedIds.size > MAX_BULK_EXPORT_IDS) {
+      toast.error(t('exportTooMany', { count: MAX_BULK_EXPORT_IDS }));
+      return;
+    }
+
     try {
       const res = await fetch('/api/mail/messages/bulk/export', {
         method: 'POST',
@@ -760,17 +801,13 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
         return;
       }
 
-      const blob = await res.blob();
-      const url = window.URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = `messages_export_${Date.now()}.zip`;
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
-      window.URL.revokeObjectURL(url);
+      const exported = Number(res.headers.get('x-exported-count') ?? selectedIds.size);
 
-      toast.success(t('exportSuccess', { count: selectedIds.size }));
+      await saveResponseBody(res, `messages_export_${Date.now()}.zip`);
+
+      toast.success(
+        t('exportSuccess', { count: Number.isFinite(exported) ? exported : selectedIds.size })
+      );
     } catch (error) {
       toast.error(t('exportErrorGeneric'));
     }
