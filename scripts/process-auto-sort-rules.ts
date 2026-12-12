@@ -2,7 +2,6 @@ import { logger } from '../lib/logger';
 import { getMailProviderForAccount } from '../lib/get-provider';
 import { checkMessageMatchesRule, applyRuleActions } from '../lib/apply-auto-sort-rules';
 import type { MessageListItem, Folder } from '../lib/types';
-import { readStorage } from '../lib/storage';
 import { flushProcessedMessages, loadProcessedMessages } from '../lib/auto-sort-processed-cache';
 import { loadRules } from '../lib/filter-rules-store';
 import { OAuthTokenStore } from '../lib/oauth-token-store';
@@ -141,7 +140,8 @@ export async function processAutoSortRules(): Promise<void> {
   logger.info('[auto-sort] Starting auto-sort rules processing');
 
   try {
-    // Primary: load account IDs from OAuth token store (OAuth-only mode)
+    // OAuth is the only account source: a stale accounts list on disk names
+    // accounts nobody has authorized any more.
     const accountIds = new Set<string>();
 
     try {
@@ -153,18 +153,6 @@ export async function processAutoSortRules(): Promise<void> {
       }
     } catch (e) {
       logger.error('[auto-sort] Failed to load OAuth tokens:', e);
-    }
-
-    // Fallback: try storage-based accounts list (legacy)
-    if (accountIds.size === 0) {
-      try {
-        const accounts = await readStorage<any[]>('accounts', []);
-        for (const account of accounts) {
-          if (account?.id) accountIds.add(account.id);
-        }
-      } catch (e) {
-        logger.error('[auto-sort] Failed to load accounts from storage:', e);
-      }
     }
 
     if (accountIds.size === 0) {

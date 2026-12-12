@@ -88,4 +88,72 @@ describe('auto-sort daemon account discovery', () => {
     expect(mocks.subscribeToUpdates).toHaveBeenCalledWith('first@example.test', expect.any(Function));
     expect(mocks.subscribeToUpdates).toHaveBeenCalledWith('second@example.test', expect.any(Function));
   });
+
+  it('stops watching an account whose token disappeared', async () => {
+    const unsubscribes = [vi.fn(), vi.fn()];
+    mocks.subscribeToUpdates
+      .mockReturnValueOnce(unsubscribes[0])
+      .mockReturnValueOnce(unsubscribes[1]);
+
+    await startAutoSortDaemon();
+    expect(globalThis.__autoSortDaemonUnsubscribes?.size).toBe(2);
+
+    mocks.loadTokens.mockResolvedValue(
+      new Map([['first@example.test', { accessToken: 'first-token', tokenType: 'Bearer' }]])
+    );
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect(unsubscribes[1]).toHaveBeenCalled();
+    expect(globalThis.__autoSortDaemonUnsubscribes?.has('second@example.test')).toBe(false);
+    expect(globalThis.__autoSortDaemonUnsubscribes?.has('first@example.test')).toBe(true);
+    // Nothing drains the spill slot of an account without a watcher any more.
+    expect(mocks.writeStorage).toHaveBeenCalledWith('autoSortOverflowEvents:second@example.test', []);
+    expect(mocks.writeStorage).not.toHaveBeenCalledWith('autoSortOverflowEvents:first@example.test', []);
+  });
+
+  it('stops every watcher once no account holds a token', async () => {
+    const unsubscribes = [vi.fn(), vi.fn()];
+    mocks.subscribeToUpdates
+      .mockReturnValueOnce(unsubscribes[0])
+      .mockReturnValueOnce(unsubscribes[1]);
+
+    await startAutoSortDaemon();
+
+    mocks.loadTokens.mockResolvedValue(new Map());
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect(unsubscribes[0]).toHaveBeenCalled();
+    expect(unsubscribes[1]).toHaveBeenCalled();
+    expect(globalThis.__autoSortDaemonUnsubscribes?.size).toBe(0);
+  });
+
+  it('starts without an account and picks one up when its token arrives', async () => {
+    mocks.loadTokens.mockResolvedValue(new Map());
+
+    await startAutoSortDaemon();
+    expect(mocks.getProviderForAccount).not.toHaveBeenCalled();
+
+    mocks.loadTokens.mockResolvedValue(
+      new Map([['first@example.test', { accessToken: 'first-token', tokenType: 'Bearer' }]])
+    );
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect(mocks.subscribeToUpdates).toHaveBeenCalledWith('first@example.test', expect.any(Function));
+  });
+
+  it('leaves the watchers alone when the token store cannot be read', async () => {
+    const unsubscribe = vi.fn();
+    mocks.subscribeToUpdates.mockReturnValue(unsubscribe);
+    mocks.loadTokens.mockResolvedValue(
+      new Map([['first@example.test', { accessToken: 'first-token', tokenType: 'Bearer' }]])
+    );
+
+    await startAutoSortDaemon();
+
+    mocks.loadTokens.mockRejectedValue(new Error('storage is unreadable'));
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect(unsubscribe).not.toHaveBeenCalled();
+    expect(globalThis.__autoSortDaemonUnsubscribes?.has('first@example.test')).toBe(true);
+  });
 });

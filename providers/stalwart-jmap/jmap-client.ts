@@ -126,6 +126,28 @@ export function getJmapSessionCacheSize(): number {
 }
 
 /**
+ * Describes a failed HTTP response for an error message.
+ *
+ * HTTP/2 carries no reason phrase, so the numeric status is the only part that
+ * always names the failure, and the credential check in `lib/oauth-errors`
+ * keys on it to tell a dead token from a transient server error.
+ *
+ * Args:
+ *   action: What the client was doing.
+ *   response: Response the server rejected.
+ *
+ * Returns:
+ *   A message naming the status and, when the server sent one, its reason.
+ */
+function describeHttpFailure(
+  action: string,
+  response: { status: number; statusText: string }
+): string {
+  const reason = response.statusText ? ` ${response.statusText}` : '';
+  return `${action}: ${response.status}${reason}`;
+}
+
+/**
  * Throws when Email/set rejected individual messages.
  *
  * Email/set resolves without a top-level error even when the server refuses
@@ -572,7 +594,7 @@ export class JMAPClient {
     });
 
     if (!response.ok) {
-      throw new Error(`JMAP request failed: ${response.statusText}`);
+      throw new Error(describeHttpFailure('JMAP request failed', response));
     }
 
     const jsonResponse: JMAPResponse = await response.json();
@@ -616,7 +638,7 @@ export class JMAPClient {
         methodCalls: methodCalls.map((m) => m[0]),
         errorBody: errorText,
       });
-      throw new Error(`JMAP request failed: ${response.status} ${response.statusText}`);
+      throw new Error(describeHttpFailure('JMAP request failed', response));
     }
 
     const jsonResponse = await response.json();
@@ -1220,7 +1242,7 @@ export class JMAPClient {
         url: resolvedUrl,
         errorText,
       });
-      throw new Error(`Blob upload failed: ${response.statusText} - ${errorText}`);
+      throw new Error(`${describeHttpFailure('Blob upload failed', response)} - ${errorText}`);
     }
 
     const uploadData = await response.json();
@@ -1379,7 +1401,7 @@ export class JMAPClient {
       type: 'application/sieve',
     });
     if (!res.ok) {
-      throw new Error(`Failed to download Sieve script blob: ${res.statusText}`);
+      throw new Error(describeHttpFailure('Failed to download Sieve script blob', res));
     }
     return res.text();
   }

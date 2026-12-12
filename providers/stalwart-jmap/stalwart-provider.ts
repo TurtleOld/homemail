@@ -618,6 +618,44 @@ function hasMoreAfterPage(
   return page.ids.length > returned;
 }
 
+/**
+ * Wraps a JMAP client so every call retries once through a token refresh.
+ *
+ * The stored expiry of an access token is a claim, not a fact: a token revoked,
+ * or expired earlier than recorded, only fails once a request reaches the
+ * server. Routing each call through `handleJMAPRequest` turns that failure into
+ * one token refresh and one repeat of the same call, and keeps the decision
+ * there: a reauthorization only when the credential stays refused, and no retry
+ * at all for a network or server failure.
+ *
+ * Args:
+ *   oauthClient: Client that owns the account's token and can refresh it.
+ *   client: Client built from the account's current token.
+ *
+ * Returns:
+ *   A client whose methods behave like the ones of `client`, each retried once
+ *   when the server rejects the credential.
+ */
+function withTokenRefreshRetry(oauthClient: OAuthJMAPClient, client: JMAPClient): JMAPClient {
+  return new Proxy(client, {
+    get(target, property, receiver) {
+      const value: unknown = Reflect.get(target, property, receiver);
+      if (typeof value !== 'function') {
+        return value;
+      }
+
+      return (...args: unknown[]) =>
+        oauthClient.handleJMAPRequest(async (refreshedClient) => {
+          const method = (refreshedClient as unknown as Record<PropertyKey, unknown>)[property];
+          return (method as (...methodArgs: unknown[]) => Promise<unknown>).apply(
+            refreshedClient,
+            args
+          );
+        });
+    },
+  });
+}
+
 export class StalwartJMAPProvider implements MailProvider {
   /**
    * Build the OAuth client for an account.
@@ -665,6 +703,10 @@ export class StalwartJMAPProvider implements MailProvider {
   /**
    * Build a JMAP client for an account from its stored OAuth token.
    *
+   * Every call made through the returned client recovers from a token the
+   * server rejects, so a token revoked before its stored expiry costs one
+   * refresh instead of failing the operation.
+   *
    * Args:
    *   accountId: Account whose token is used.
    *
@@ -678,7 +720,7 @@ export class StalwartJMAPProvider implements MailProvider {
   private async getClient(accountId: string): Promise<JMAPClient> {
     const oauthClient = await this.getOAuthClient(accountId);
     await this.requireGrant(oauthClient);
-    return await oauthClient.getJMAPClient();
+    return withTokenRefreshRetry(oauthClient, await oauthClient.getJMAPClient());
   }
 
   async syncAliases(
@@ -1217,7 +1259,9 @@ export class StalwartJMAPProvider implements MailProvider {
       const client = await this.getClient(accountId);
       const session = await client.getSession();
       const actualAccountId = resolveActualAccountId(session, accountId);
-      const [message] = await this.loadMessageDetails(client, actualAccountId, [messageId]);
+      const [message] = await this.loadMessageDetails(client, actualAccountId, [messageId], {
+        throwOnMappingError: true,
+      });
       return message ?? null;
     } catch (error) {
       // A failed lookup is not an absent message: the caller must be able to
@@ -1237,14 +1281,23 @@ export class StalwartJMAPProvider implements MailProvider {
    *   client: Client of the account.
    *   actualAccountId: JMAP account the messages belong to.
    *   messageIds: Messages to load, in the order the caller wants them back.
+   *   options: How a message the mapper cannot read is handled. A thread load
+   *     skips it, since the rest of the conversation is still worth showing;
+   *     a single-message load rethrows, because reporting it as absent would
+   *     answer a failed read with a 404 its user would trust.
    *
    * Returns:
-   *   Details of the messages the server still has, in the order given.
+   *   Details of the messages the server still has and the mapper could read,
+   *   in the order given.
+   *
+   * Raises:
+   *   Error: A message could not be mapped and `throwOnMappingError` is set.
    */
   private async loadMessageDetails(
     client: JMAPClient,
     actualAccountId: string,
-    messageIds: string[]
+    messageIds: string[],
+    options: { throwOnMappingError?: boolean } = {}
   ): Promise<MessageDetail[]> {
     if (messageIds.length === 0) return [];
 
@@ -1289,6 +1342,7 @@ export class StalwartJMAPProvider implements MailProvider {
           messageId: email.id,
           error: error instanceof Error ? error.message : String(error),
         });
+        if (options.throwOnMappingError) throw error;
       }
     }
 
@@ -1733,19 +1787,20 @@ export class StalwartJMAPProvider implements MailProvider {
 
             for (const id of action.ids) {
               const email = emailMap.get(id);
-              if (email) {
-                const currentMailboxIds = email.mailboxIds || {};
-                const isInTrash = currentMailboxIds[trashMailbox.id] === true;
+              // An id the server no longer lists is already gone, and asking it
+              // to destroy a message it cannot see is what made a retried
+              // delete fail with notDestroyed.
+              if (!email) continue;
 
-                if (isInTrash && deletingFromTrash) {
-                  emailsToDestroy.push(id);
-                } else {
-                  const newMailboxIds: Record<string, boolean> = {};
-                  newMailboxIds[trashMailbox.id] = true;
-                  emailsToMove[id] = { mailboxIds: newMailboxIds };
-                }
-              } else {
+              const currentMailboxIds = email.mailboxIds || {};
+              const isInTrash = currentMailboxIds[trashMailbox.id] === true;
+
+              if (isInTrash && deletingFromTrash) {
                 emailsToDestroy.push(id);
+              } else {
+                const newMailboxIds: Record<string, boolean> = {};
+                newMailboxIds[trashMailbox.id] = true;
+                emailsToMove[id] = { mailboxIds: newMailboxIds };
               }
             }
 

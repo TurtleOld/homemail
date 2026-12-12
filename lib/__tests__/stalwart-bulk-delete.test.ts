@@ -91,6 +91,37 @@ describe('StalwartJMAPProvider bulk delete', () => {
     expect(client.bulkSetEmails).not.toHaveBeenCalled();
   });
 
+  it('skips a message the server no longer has instead of destroying it', async () => {
+    const client = deleteClient([{ id: 'message-1', mailboxIds: { 'inbox-1': true } }]);
+    const provider = providerWithClient(client);
+
+    await provider.bulkUpdateMessages('account-1', {
+      ids: ['message-1', 'message-gone'],
+      action: 'delete',
+      payload: { sourceFolderId: 'inbox-1' },
+    });
+
+    expect(client.destroyEmails).not.toHaveBeenCalled();
+    expect(client.bulkSetEmails).toHaveBeenCalledWith(
+      { 'message-1': { mailboxIds: { 'trash-1': true } } },
+      'account-1'
+    );
+  });
+
+  it('does not ask to destroy a message the trash no longer holds', async () => {
+    const client = deleteClient([]);
+    const provider = providerWithClient(client);
+
+    await provider.bulkUpdateMessages('account-1', {
+      ids: ['message-gone'],
+      action: 'delete',
+      payload: { sourceFolderId: 'trash-1' },
+    });
+
+    expect(client.destroyEmails).not.toHaveBeenCalled();
+    expect(client.bulkSetEmails).not.toHaveBeenCalled();
+  });
+
   it('treats a delete without a source folder as a move, never as a purge', async () => {
     const client = deleteClient([{ id: 'message-1', mailboxIds: { 'trash-1': true } }]);
     const provider = providerWithClient(client);

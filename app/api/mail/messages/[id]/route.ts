@@ -4,6 +4,7 @@ import { getMailProviderForAccount } from '@/lib/get-provider';
 import { readStorage } from '@/lib/storage';
 import { logger } from '@/lib/logger';
 import { protectMessageForDelivery } from '@/lib/protected-message-content';
+import { oauthReauthorizationResponse } from '@/lib/mail-route-errors';
 
 export async function GET(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   const session = await getSession();
@@ -32,6 +33,11 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
       protectMessageForDelivery(message, session.accountId, { remoteImagesEnabled: true })
     );
   } catch (error) {
+    const reauthorization = oauthReauthorizationResponse(error);
+    if (reauthorization) {
+      return reauthorization;
+    }
+
     logger.error('[Message] Error:', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }

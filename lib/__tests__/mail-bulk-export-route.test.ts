@@ -306,6 +306,44 @@ describe('bulk export route', () => {
     expect(response.status).toBe(404);
   });
 
+  it('cancels a message stream that was still opening when the export was cancelled', async () => {
+    const upstreamCancel = vi.fn();
+    let signalOpened = () => {};
+    const opening = new Promise<void>((resolve) => {
+      signalOpened = resolve;
+    });
+    let releaseOpen = () => {};
+    const opened = new Promise<ReadableStream<Uint8Array>>((resolve) => {
+      releaseOpen = () => resolve(
+        new ReadableStream<Uint8Array>({
+          start() {},
+          cancel: upstreamCancel,
+        })
+      );
+    });
+
+    mocks.getMessageSource.mockResolvedValue({
+      ...source('Report', 'mail-a'),
+      openStream: vi.fn().mockImplementation(() => {
+        signalOpened();
+        return opened;
+      }),
+    });
+
+    const response = await POST(exportRequest({ messageIds: ['message-1'] }));
+    const reader = response.body!.getReader();
+    const firstRead = reader.read();
+
+    await opening;
+    await reader.cancel();
+    releaseOpen();
+    await firstRead.catch(() => {});
+
+    // Nobody reads the archive any more, so the stream opened after the cancel
+    // has to be stopped by the route itself.
+    await vi.waitFor(() => expect(upstreamCancel).toHaveBeenCalled());
+  });
+
   it('requires an authenticated session', async () => {
     mocks.getSession.mockResolvedValue(null);
 

@@ -6,17 +6,23 @@ import { checkRateLimit } from '@/lib/rate-limit';
 import { getClientIp } from '@/lib/client-ip';
 import { MAX_BULK_MESSAGE_IDS } from '@/lib/mail-request-limits';
 import { ArchiveFolderUnavailableError } from '@/providers/stalwart-jmap/stalwart-provider';
+import { oauthReauthorizationResponse } from '@/lib/mail-route-errors';
 
-const bulkActionSchema = z.object({
-  ids: z.array(z.string().min(1).max(512)).min(1).max(MAX_BULK_MESSAGE_IDS),
-  action: z.enum(['markRead', 'markUnread', 'move', 'delete', 'spam', 'star', 'unstar', 'markImportant', 'unmarkImportant', 'archive']),
-  payload: z
-    .object({
-      folderId: z.string().max(512).optional(),
-      sourceFolderId: z.string().max(512).optional(),
-    })
-    .optional(),
-});
+const bulkActionSchema = z
+  .object({
+    ids: z.array(z.string().min(1).max(512)).min(1).max(MAX_BULK_MESSAGE_IDS),
+    action: z.enum(['markRead', 'markUnread', 'move', 'delete', 'spam', 'star', 'unstar', 'markImportant', 'unmarkImportant', 'archive']),
+    payload: z
+      .object({
+        folderId: z.string().max(512).optional(),
+        sourceFolderId: z.string().max(512).optional(),
+      })
+      .optional(),
+  })
+  .refine((data) => data.action !== 'move' || Boolean(data.payload?.folderId?.trim()), {
+    message: 'A move needs the id of the destination folder in payload.folderId',
+    path: ['payload', 'folderId'],
+  });
 
 export async function POST(request: NextRequest) {
   const session = await getSession();
@@ -43,6 +49,11 @@ export async function POST(request: NextRequest) {
 
     return NextResponse.json({ success: true });
   } catch (error) {
+    const reauthorization = oauthReauthorizationResponse(error);
+    if (reauthorization) {
+      return reauthorization;
+    }
+
     if (error instanceof z.ZodError) {
       return NextResponse.json({ error: 'Invalid input', details: error.issues }, { status: 400 });
     }

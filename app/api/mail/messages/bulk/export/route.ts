@@ -6,6 +6,7 @@ import { logger } from '@/lib/logger';
 import { Zip, ZipPassThrough } from 'fflate';
 import type { MessageSourceHandle } from '@/lib/types';
 import { MAX_BULK_EXPORT_IDS } from '@/lib/mail-request-limits';
+import { oauthReauthorizationResponse } from '@/lib/mail-route-errors';
 
 const exportSchema = z
   .object({
@@ -90,6 +91,7 @@ function createZipStream(
   const pending: Uint8Array[] = [];
   let finished = false;
   let failure: unknown = null;
+  let cancelled = false;
 
   const zip = new Zip((error, data, final) => {
     if (error) {
@@ -139,16 +141,30 @@ function createZipStream(
           index += 1;
           current = new ZipPassThrough(next.name);
           zip.add(current);
-          reader = (await next.source.openStream()).getReader();
+          const opened = (await next.source.openStream()).getReader();
+
+          // The consumer may have left while the upstream stream was opening:
+          // cancel() then had no reader to stop, so the one just opened is the
+          // only thing that can still be stopped here.
+          if (cancelled) {
+            current = null;
+            await opened.cancel().catch(() => {});
+            return;
+          }
+
+          reader = opened;
         }
 
         controller.enqueue(pending.shift()!);
       } catch (error) {
+        await reader?.cancel().catch(() => {});
+        reader = null;
         controller.error(error);
       }
     },
 
     cancel(reason) {
+      cancelled = true;
       // Stops the download of the message that was being streamed.
       reader?.cancel(reason).catch(() => {});
     },
@@ -213,6 +229,11 @@ export async function POST(request: NextRequest) {
 
     return new NextResponse(createZipStream(entries), { headers });
   } catch (error) {
+    const reauthorization = oauthReauthorizationResponse(error);
+    if (reauthorization) {
+      return reauthorization;
+    }
+
     if (error instanceof z.ZodError) {
       return NextResponse.json({ error: 'Invalid input', details: error.issues }, { status: 400 });
     }

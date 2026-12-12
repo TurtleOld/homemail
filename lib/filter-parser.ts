@@ -8,6 +8,21 @@ import type {
 } from './types';
 
 /**
+ * Quick-filter predicates keyed by the value a query token lifts to.
+ *
+ * The values follow the `status` field convention the rule engine evaluates, so
+ * one condition shape covers both the search box and saved rules, and a typed
+ * predicate can join an active quick filter as an ordinary condition.
+ */
+const QUICK_FILTER_PREDICATES: Record<QuickFilterType, FilterCondition> = {
+  unread: { field: 'status', operator: 'equals', value: 'unread' },
+  read: { field: 'status', operator: 'equals', value: 'read' },
+  starred: { field: 'status', operator: 'equals', value: 'starred' },
+  important: { field: 'status', operator: 'equals', value: 'important' },
+  hasAttachments: { field: 'attachment', operator: 'equals', value: 'true' },
+};
+
+/**
  * Routes a free-text query either to the provider as text or through the parser.
  *
  * Clients send structured expressions such as `from:a OR from:b` in the same
@@ -38,6 +53,31 @@ export function resolveQuerySearch(
 
   if (messageFilter?.filterGroup && parsed.filterGroup) {
     return { q: query, messageFilter };
+  }
+
+  const sidebarQuickFilter = messageFilter?.quickFilter;
+
+  // The sidebar slot holds one quick filter, so a different predicate typed into
+  // the query would replace the one the user picked. Both become conditions of
+  // the same AND group instead, and the group already in the request keeps its
+  // own logic as a nested group.
+  if (sidebarQuickFilter && parsed.quickFilter && sidebarQuickFilter !== parsed.quickFilter) {
+    const existingGroup = parsed.filterGroup ?? messageFilter?.filterGroup;
+
+    return {
+      messageFilter: {
+        ...messageFilter,
+        quickFilter: undefined,
+        filterGroup: {
+          logic: 'AND',
+          conditions: [
+            QUICK_FILTER_PREDICATES[sidebarQuickFilter],
+            QUICK_FILTER_PREDICATES[parsed.quickFilter],
+          ],
+          ...(existingGroup ? { groups: [existingGroup] } : {}),
+        },
+      },
+    };
   }
 
   return {
@@ -86,12 +126,12 @@ export class FilterQueryParser {
    * so one condition shape covers both the search box and saved rules.
    */
   private static readonly QUICK_FILTER_CONDITIONS: Record<string, FilterCondition> = {
-    'is:unread': { field: 'status', operator: 'equals', value: 'unread' },
-    'is:read': { field: 'status', operator: 'equals', value: 'read' },
-    'is:starred': { field: 'status', operator: 'equals', value: 'starred' },
-    'is:important': { field: 'status', operator: 'equals', value: 'important' },
-    'has:attachment': { field: 'attachment', operator: 'equals', value: 'true' },
-    'has:attachments': { field: 'attachment', operator: 'equals', value: 'true' },
+    'is:unread': QUICK_FILTER_PREDICATES.unread,
+    'is:read': QUICK_FILTER_PREDICATES.read,
+    'is:starred': QUICK_FILTER_PREDICATES.starred,
+    'is:important': QUICK_FILTER_PREDICATES.important,
+    'has:attachment': QUICK_FILTER_PREDICATES.hasAttachments,
+    'has:attachments': QUICK_FILTER_PREDICATES.hasAttachments,
   };
 
   /**
