@@ -2,12 +2,17 @@
  * Behaviour of the wire schema for attachments.
  *
  * Covers the two shapes the composer sends (base64 content and stored blob id),
- * the rejection of malformed content, and a realistic multi-megabyte file whose
- * size used to overflow the stack of the base64 check.
+ * the rejection of malformed content, a multi-megabyte file, and the size and
+ * count bounds one message may carry.
  */
 
 import { describe, expect, it } from 'vitest';
-import { attachmentInputSchema, toOutgoingAttachments } from '@/lib/attachment-input';
+import { attachmentInputSchema, attachmentListSchema, toOutgoingAttachments } from '@/lib/attachment-input';
+import {
+  MAX_ATTACHMENT_BYTES,
+  MAX_ATTACHMENT_COUNT,
+  MAX_ATTACHMENT_TOTAL_BYTES,
+} from '@/lib/mail-request-limits';
 
 function parse(data: string) {
   return attachmentInputSchema.safeParse({
@@ -49,5 +54,60 @@ describe('attachmentInputSchema', () => {
         { filename: 'report.pdf', mime: 'application/pdf', data: bytes.toString('base64') },
       ])
     ).toEqual([{ filename: 'report.pdf', mime: 'application/pdf', data: bytes }]);
+  });
+});
+
+describe('attachmentListSchema', () => {
+  function attachment(index: number, bytes: number) {
+    return {
+      filename: `file-${index}.pdf`,
+      mime: 'application/pdf',
+      data: Buffer.alloc(bytes, 0x41).toString('base64'),
+    };
+  }
+
+  it('accepts a message at the attachment count limit', () => {
+    const attachments = Array.from({ length: MAX_ATTACHMENT_COUNT }, (_, index) =>
+      attachment(index, 16)
+    );
+
+    expect(attachmentListSchema.safeParse(attachments).success).toBe(true);
+  });
+
+  it('rejects a message above the attachment count limit', () => {
+    const attachments = Array.from({ length: MAX_ATTACHMENT_COUNT + 1 }, (_, index) =>
+      attachment(index, 16)
+    );
+
+    expect(attachmentListSchema.safeParse(attachments).success).toBe(false);
+  });
+
+  it('rejects content above the per-attachment size limit', () => {
+    expect(attachmentListSchema.safeParse([attachment(0, MAX_ATTACHMENT_BYTES)]).success).toBe(
+      true
+    );
+    expect(attachmentListSchema.safeParse([attachment(0, MAX_ATTACHMENT_BYTES + 1)]).success).toBe(
+      false
+    );
+  });
+
+  it('rejects attachments whose content totals more than the message limit', () => {
+    const half = Math.floor(MAX_ATTACHMENT_TOTAL_BYTES / 2);
+
+    expect(attachmentListSchema.safeParse([attachment(0, half), attachment(1, half)]).success).toBe(
+      true
+    );
+    expect(
+      attachmentListSchema.safeParse([attachment(0, half), attachment(1, half + 1)]).success
+    ).toBe(false);
+  });
+
+  it('counts a restored attachment by its reference, not by content it does not carry', () => {
+    const attachments = [
+      { filename: 'report.pdf', mime: 'application/pdf', blobId: 'blob-report' },
+      attachment(0, 1024),
+    ];
+
+    expect(attachmentListSchema.safeParse(attachments).success).toBe(true);
   });
 });

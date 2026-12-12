@@ -152,6 +152,12 @@ export type Attachment = {
   disposition?: 'attachment' | 'inline';
 };
 
+// Result of MailProvider.getAttachmentStream. The blob stream is opened lazily
+// so a caller that only needs the metadata never downloads the content.
+export type AttachmentHandle = Attachment & {
+  openStream(): Promise<ReadableStream<Uint8Array>>;
+};
+
 /**
  * An attachment of a draft as the composer hands it to the API.
  *

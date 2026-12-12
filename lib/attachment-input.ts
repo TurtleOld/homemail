@@ -9,6 +9,11 @@
 
 import { z } from 'zod';
 import type { OutgoingAttachment } from '@/lib/types';
+import {
+  MAX_ATTACHMENT_BYTES,
+  MAX_ATTACHMENT_COUNT,
+  MAX_ATTACHMENT_TOTAL_BYTES,
+} from '@/lib/mail-request-limits';
 
 /**
  * Checks that a string is padded standard base64, without recursing over it.
@@ -46,6 +51,20 @@ function isBase64(value: string): boolean {
   return true;
 }
 
+/**
+ * Returns the number of bytes a base64 string decodes to.
+ *
+ * Args:
+ *   value: Padded base64 content.
+ *
+ * Returns:
+ *   The decoded size, which the padding rounds down.
+ */
+export function decodedBase64Size(value: string): number {
+  const padding = value.endsWith('==') ? 2 : value.endsWith('=') ? 1 : 0;
+  return (value.length / 4) * 3 - padding;
+}
+
 /** Fields shared by both attachment shapes. */
 const attachmentFile = {
   filename: z.string().min(1).max(255),
@@ -55,15 +74,39 @@ const attachmentFile = {
 export const attachmentInputSchema = z.union([
   z.object({
     ...attachmentFile,
-    data: z.string().refine(isBase64, {
-      message: 'Attachment content must be base64',
-    }),
+    data: z
+      .string()
+      .refine(isBase64, {
+        message: 'Attachment content must be base64',
+      })
+      .refine((value) => decodedBase64Size(value) <= MAX_ATTACHMENT_BYTES, {
+        message: `Attachment content must be at most ${MAX_ATTACHMENT_BYTES / (1024 * 1024)} MiB`,
+      }),
   }),
   z.object({
     ...attachmentFile,
     blobId: z.string().min(1).max(255),
   }),
 ]);
+
+/**
+ * Attachments of one outgoing message, bounded by count and total content.
+ *
+ * The routes share this list so a payload the draft accepts cannot be rejected
+ * by send, or the other way round.
+ */
+export const attachmentListSchema = z
+  .array(attachmentInputSchema)
+  .max(MAX_ATTACHMENT_COUNT)
+  .refine(
+    (attachments) =>
+      attachments.reduce(
+        (total, attachment) =>
+          total + ('data' in attachment ? decodedBase64Size(attachment.data) : 0),
+        0
+      ) <= MAX_ATTACHMENT_TOTAL_BYTES,
+    { message: `Attachments must total ${MAX_ATTACHMENT_TOTAL_BYTES / (1024 * 1024)} MiB or less` }
+  );
 
 export type AttachmentInputPayload = z.infer<typeof attachmentInputSchema>;
 

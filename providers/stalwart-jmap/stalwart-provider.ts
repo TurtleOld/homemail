@@ -1,4 +1,4 @@
-import type { MailProvider, ProviderDraft } from '../mail-provider';
+import { AttachmentMissingError, type MailProvider, type ProviderDraft } from '../mail-provider';
 import { withInProcessLock } from '@/lib/in-process-lock';
 import type {
   Account,
@@ -9,6 +9,7 @@ import type {
   Draft,
   DraftAttachment,
   Attachment,
+  AttachmentHandle,
   MessageSourceHandle,
   MessageSourceDiagnostics,
   SourceAuthResult,
@@ -18,7 +19,7 @@ import type {
 } from '@/lib/types';
 import { draftAttachmentsFromMessage } from '@/lib/draft-attachments';
 import { logger } from '@/lib/logger';
-import { JMAPClient } from './jmap-client';
+import { JMAPClient, type JMAPEmail } from './jmap-client';
 import { resolveActualAccountId } from '@/lib/jmap-account-id';
 import { convertFilterToJMAP } from '@/lib/filter-to-jmap';
 import { OAuthJMAPClient } from '@/lib/oauth-jmap-client';
@@ -518,6 +519,102 @@ async function resolveArchiveMailbox(
   throw new ArchiveFolderUnavailableError();
 }
 
+const MESSAGE_ID_PAGE_SIZE = 500;
+const MESSAGE_ID_QUERY_LIMIT = 10_000;
+// Pages can repeat ids when messages move between requests, so termination
+// counts what the server returned rather than what was kept.
+const MESSAGE_ID_SCAN_LIMIT = 50_000;
+const QUICK_FILTER_SCAN_LIMIT = 1000;
+const QUICK_FILTER_KEYS = new Set(['inMailbox', 'hasKeyword', 'notKeyword', 'hasAttachment']);
+
+/**
+ * Builds the JMAP filter for one folder listing.
+ *
+ * Args:
+ *   folderId: Folder the listing is scoped to.
+ *   options: Search text, quick filter and the structured message filter.
+ *
+ * Returns:
+ *   The mailbox the query is scoped to and the filter to send to the server.
+ */
+function buildEmailQueryFilter(
+  folderId: string,
+  options: {
+    q?: string;
+    filter?: 'unread' | 'starred' | 'attachments';
+    messageFilter?: import('@/lib/types').MessageFilter;
+  }
+): { mailboxId: string; cleanFilter: Record<string, any> } {
+  let filter: any = {
+    inMailbox: folderId,
+  };
+
+  if (options.messageFilter) {
+    const jmapFilter = convertFilterToJMAP(
+      options.messageFilter.filterGroup,
+      options.messageFilter.quickFilter,
+      options.messageFilter.securityFilter,
+      folderId
+    );
+    filter = { ...filter, ...jmapFilter };
+    if (!filter.inMailbox) {
+      filter.inMailbox = folderId;
+    }
+  }
+
+  if (options.filter === 'unread') {
+    filter.notKeyword = '$seen';
+  } else if (options.filter === 'starred') {
+    filter.hasKeyword = '$flagged';
+  } else if (options.filter === 'attachments') {
+    filter.hasAttachment = true;
+  }
+
+  const mailboxId = filter.inMailbox || folderId;
+  const cleanFilter: any = {
+    inMailbox: mailboxId,
+  };
+  if (filter.text) cleanFilter.text = filter.text;
+  if (filter.hasAttachment !== undefined) cleanFilter.hasAttachment = filter.hasAttachment;
+  if (filter.hasKeyword) cleanFilter.hasKeyword = filter.hasKeyword;
+  if (filter.notKeyword) cleanFilter.notKeyword = filter.notKeyword;
+  if (filter.from) cleanFilter.from = filter.from;
+  if (filter.to) cleanFilter.to = filter.to;
+  if (filter.cc) cleanFilter.cc = filter.cc;
+  if (filter.bcc) cleanFilter.bcc = filter.bcc;
+  if (filter.subject) cleanFilter.subject = filter.subject;
+  if (filter.after) cleanFilter.after = filter.after;
+  if (filter.before) cleanFilter.before = filter.before;
+  if (filter.minSize !== undefined) cleanFilter.minSize = filter.minSize;
+  if (filter.maxSize !== undefined) cleanFilter.maxSize = filter.maxSize;
+  if (filter.header && filter.header.length > 0) cleanFilter.header = filter.header;
+
+  if (!options.q) {
+    return { mailboxId, cleanFilter };
+  }
+
+  // The search text is one more condition rather than a filter of its own, so
+  // a quick filter the user left on cannot drop it.
+  return {
+    mailboxId,
+    cleanFilter: {
+      operator: 'AND',
+      conditions: [
+        cleanFilter,
+        {
+          operator: 'OR',
+          conditions: [
+            { from: options.q },
+            { to: options.q },
+            { subject: options.q },
+            { body: options.q },
+          ],
+        },
+      ],
+    },
+  };
+}
+
 export class StalwartJMAPProvider implements MailProvider {
   private async getClient(accountId: string): Promise<JMAPClient> {
     if (getAuthMode() === 'basic') {
@@ -671,81 +768,24 @@ export class StalwartJMAPProvider implements MailProvider {
 
       let position = 0;
       let queryState: string | undefined;
+      let clientFilterOffset: number | undefined;
 
       if (options.cursor) {
         try {
           const cursorData = JSON.parse(Buffer.from(options.cursor, 'base64url').toString('utf-8'));
           position = cursorData.position || 0;
           queryState = cursorData.queryState;
+          clientFilterOffset =
+            typeof cursorData.clientFilterOffset === 'number'
+              ? cursorData.clientFilterOffset
+              : undefined;
         } catch {
           position = 0;
         }
       }
 
-      let filter: any = {
-        inMailbox: folderId,
-      };
-
-      if (options.messageFilter) {
-        const jmapFilter = convertFilterToJMAP(
-          options.messageFilter.filterGroup,
-          options.messageFilter.quickFilter,
-          options.messageFilter.securityFilter,
-          folderId
-        );
-        filter = { ...filter, ...jmapFilter };
-        if (!filter.inMailbox) {
-          filter.inMailbox = folderId;
-        }
-      }
-
-      const isSimpleTextSearch = options.q && !options.messageFilter && !options.filter;
-
-      if (options.filter === 'unread') {
-        filter.notKeyword = '$seen';
-      } else if (options.filter === 'starred') {
-        filter.hasKeyword = '$flagged';
-      } else if (options.filter === 'attachments') {
-        filter.hasAttachment = true;
-      }
-
-      const mailboxIdToQuery = filter.inMailbox || folderId;
+      const { mailboxId: mailboxIdToQuery, cleanFilter } = buildEmailQueryFilter(folderId, options);
       const limit = options.limit || 50;
-
-      let cleanFilter: any;
-
-      if (isSimpleTextSearch) {
-        // Simple text search: use JMAP FilterOperator to search across all fields
-        const q = options.q!;
-        cleanFilter = {
-          operator: 'AND',
-          conditions: [
-            { inMailbox: mailboxIdToQuery },
-            {
-              operator: 'OR',
-              conditions: [{ from: q }, { to: q }, { subject: q }, { body: q }],
-            },
-          ],
-        };
-      } else {
-        cleanFilter = {
-          inMailbox: mailboxIdToQuery,
-        };
-        if (filter.text) cleanFilter.text = filter.text;
-        if (filter.hasAttachment !== undefined) cleanFilter.hasAttachment = filter.hasAttachment;
-        if (filter.hasKeyword) cleanFilter.hasKeyword = filter.hasKeyword;
-        if (filter.notKeyword) cleanFilter.notKeyword = filter.notKeyword;
-        if (filter.from) cleanFilter.from = filter.from;
-        if (filter.to) cleanFilter.to = filter.to;
-        if (filter.cc) cleanFilter.cc = filter.cc;
-        if (filter.bcc) cleanFilter.bcc = filter.bcc;
-        if (filter.subject) cleanFilter.subject = filter.subject;
-        if (filter.after) cleanFilter.after = filter.after;
-        if (filter.before) cleanFilter.before = filter.before;
-        if (filter.minSize !== undefined) cleanFilter.minSize = filter.minSize;
-        if (filter.maxSize !== undefined) cleanFilter.maxSize = filter.maxSize;
-        if (filter.header && filter.header.length > 0) cleanFilter.header = filter.header;
-      }
 
       logger.debug('[StalwartProvider] getMessages called:', {
         accountId,
@@ -758,101 +798,53 @@ export class StalwartJMAPProvider implements MailProvider {
           filter: options.filter,
           messageFilter: options.messageFilter ? JSON.stringify(options.messageFilter) : undefined,
         },
-        originalFilter: JSON.stringify(filter, null, 2),
         cleanFilter: JSON.stringify(cleanFilter, null, 2),
       });
-
-      const queryResult = await client.queryEmails(mailboxIdToQuery, {
-        accountId: actualAccountId,
-        position,
-        limit: limit + 1,
-        filter: cleanFilter,
-        sort: [{ property: 'receivedAt', isAscending: false }],
-      });
-
-      logger.debug('[StalwartProvider] Query result:', {
-        idsCount: queryResult.ids.length,
-        total: queryResult.total,
-        position: queryResult.position,
-        firstFewIds: queryResult.ids.slice(0, 5),
-      });
-
-      let emailIds = queryResult.ids.slice(0, limit);
-      let hasMore = queryResult.ids.length > limit;
 
       const parsedMessageFilter =
         typeof options.messageFilter === 'string'
           ? JSON.parse(options.messageFilter)
           : options.messageFilter;
 
-      const hasQuickFilter =
-        cleanFilter.hasAttachment !== undefined ||
-        cleanFilter.hasKeyword !== undefined ||
-        cleanFilter.notKeyword !== undefined ||
-        (parsedMessageFilter && parsedMessageFilter.quickFilter);
+      const quickFilter = parsedMessageFilter?.quickFilter;
+      let emailIds: string[];
+      let hasMore: boolean;
+      let nextClientFilterOffset: number | undefined;
+      let nextQueryState = queryState;
 
-      logger.debug('[StalwartProvider] Checking fallback:', {
-        emailIdsCount: emailIds.length,
-        hasQuickFilter,
-        cleanFilterHasAttachment: cleanFilter.hasAttachment,
-        cleanFilterHasKeyword: cleanFilter.hasKeyword,
-        cleanFilterNotKeyword: cleanFilter.notKeyword,
-        messageFilterQuickFilter: parsedMessageFilter?.quickFilter,
-      });
-
-      if (emailIds.length === 0 && hasQuickFilter) {
-        logger.debug(
-          '[StalwartProvider] Server-side quick filter returned 0 results, trying client-side filtering'
+      if (clientFilterOffset !== undefined) {
+        // A page that already comes from the client-side scan continues there:
+        // the server position would skip the messages the scan had to filter.
+        const scan = await this.scanQuickFilteredIds(
+          client,
+          actualAccountId,
+          mailboxIdToQuery,
+          cleanFilter,
+          quickFilter
         );
-        const allEmailsQuery = await client.queryEmails(mailboxIdToQuery, {
-          accountId: actualAccountId,
-          position: 0,
-          limit: 1000,
-          filter: {
-            inMailbox: mailboxIdToQuery,
-          },
-          sort: [{ property: 'receivedAt', isAscending: false }],
+        emailIds = scan.ids.slice(clientFilterOffset, clientFilterOffset + limit);
+        hasMore = scan.ids.length > clientFilterOffset + limit;
+        nextClientFilterOffset = hasMore ? clientFilterOffset + limit : undefined;
+      } else {
+        const queryResult = await this.queryEmailIds(
+          client,
+          actualAccountId,
+          mailboxIdToQuery,
+          cleanFilter,
+          { position, limit: limit + 1, quickFilter }
+        );
+
+        logger.debug('[StalwartProvider] Query result:', {
+          idsCount: queryResult.ids.length,
+          total: queryResult.total,
+          position: queryResult.position,
+          firstFewIds: queryResult.ids.slice(0, 5),
         });
 
-        const allEmailIds = allEmailsQuery.ids;
-        if (allEmailIds.length > 0) {
-          const quickFilterType = parsedMessageFilter?.quickFilter;
-          const properties = ['id', 'hasAttachment', 'keywords'];
-
-          const allEmails = await client.getEmails(allEmailIds, {
-            accountId: actualAccountId,
-            properties: properties as any,
-          });
-
-          let filteredEmails = allEmails;
-
-          if (cleanFilter.hasAttachment === true || quickFilterType === 'hasAttachments') {
-            filteredEmails = filteredEmails.filter((email) => email.hasAttachment === true);
-          }
-
-          if (cleanFilter.hasKeyword) {
-            filteredEmails = filteredEmails.filter((email) => {
-              return email.keywords?.[cleanFilter.hasKeyword] === true;
-            });
-          }
-
-          if (cleanFilter.notKeyword) {
-            filteredEmails = filteredEmails.filter((email) => {
-              return email.keywords?.[cleanFilter.notKeyword] !== true;
-            });
-          }
-
-          const filteredIds = filteredEmails.map((email) => email.id);
-          emailIds = filteredIds.slice(0, limit);
-          hasMore = filteredIds.length > limit;
-
-          logger.debug('[StalwartProvider] Client-side filtering result:', {
-            totalEmails: allEmailIds.length,
-            filteredCount: filteredIds.length,
-            returnedCount: emailIds.length,
-            quickFilterType,
-          });
-        }
+        emailIds = queryResult.ids.slice(0, limit);
+        hasMore = queryResult.ids.length > limit;
+        nextQueryState = queryResult.queryState;
+        nextClientFilterOffset = queryResult.filteredByClient && hasMore ? limit : undefined;
       }
 
       if (emailIds.length === 0) {
@@ -915,11 +907,11 @@ export class StalwartJMAPProvider implements MailProvider {
 
       let nextCursor: string | undefined;
       if (hasMore) {
-        const nextPosition = position + limit;
         nextCursor = Buffer.from(
           JSON.stringify({
-            position: nextPosition,
-            queryState: queryResult.queryState,
+            position: clientFilterOffset === undefined ? position + limit : position,
+            queryState: nextQueryState,
+            clientFilterOffset: nextClientFilterOffset,
             folderId,
             q: options.q,
             filter: options.filter,
@@ -948,234 +940,476 @@ export class StalwartJMAPProvider implements MailProvider {
     }
   }
 
+  /**
+   * Lists the ids of the messages a folder listing would show, without their content.
+   *
+   * Args:
+   *   accountId: Account to read.
+   *   folderId: Folder the listing is scoped to.
+   *   options: Search text, quick filter and the structured message filter.
+   *
+   * Returns:
+   *   Matching message ids, most recent first, at most MESSAGE_ID_QUERY_LIMIT.
+   */
+  async getMessageIds(
+    accountId: string,
+    folderId: string,
+    options: {
+      q?: string;
+      filter?: 'unread' | 'starred' | 'attachments';
+      messageFilter?: import('@/lib/types').MessageFilter;
+    } = {}
+  ): Promise<string[]> {
+    const client = await this.getClient(accountId);
+    const session = await client.getSession();
+    const actualAccountId = resolveActualAccountId(session, accountId);
+    const { mailboxId, cleanFilter } = buildEmailQueryFilter(folderId, options);
+
+    const ids = new Set<string>();
+    let position = 0;
+    let scanned = 0;
+
+    while (ids.size < MESSAGE_ID_QUERY_LIMIT && scanned < MESSAGE_ID_SCAN_LIMIT) {
+      const page = await this.queryEmailIds(client, actualAccountId, mailboxId, cleanFilter, {
+        position,
+        limit: MESSAGE_ID_PAGE_SIZE,
+        quickFilter: options.messageFilter?.quickFilter,
+      });
+
+      for (const id of page.ids) ids.add(id);
+      position += page.ids.length;
+      scanned += page.ids.length;
+
+      // A server may return fewer ids than asked for (RFC 8620 §5.5), so only
+      // an empty page, the reported total or the client-side fallback ends it.
+      if (page.ids.length === 0 || page.filteredByClient) break;
+      if (page.total !== undefined && position >= page.total) break;
+    }
+
+    return [...ids].slice(0, MESSAGE_ID_QUERY_LIMIT);
+  }
+
+  /**
+   * Runs one Email/query page and returns the ids it matches.
+   *
+   * A quick filter that yields nothing server-side is applied here instead:
+   * Stalwart ignores filters it cannot evaluate, and an empty listing would
+   * otherwise hide the matching messages from the folder view.
+   *
+   * Args:
+   *   client: Client of the account.
+   *   actualAccountId: JMAP account to query.
+   *   mailboxId: Mailbox the filter is scoped to.
+   *   cleanFilter: Filter to send to the server.
+   *   options: Page to read and the quick filter to fall back to.
+   *
+   * Returns:
+   *   The matching ids, the page the server reports and whether the ids came
+   *   from the client-side fallback.
+   */
+  private async queryEmailIds(
+    client: JMAPClient,
+    actualAccountId: string,
+    mailboxId: string,
+    cleanFilter: Record<string, any>,
+    options: { position?: number; limit: number; quickFilter?: string }
+  ): Promise<{
+    ids: string[];
+    position?: number;
+    total?: number;
+    queryState?: string;
+    filteredByClient?: boolean;
+  }> {
+    const result = await client.queryEmails(mailboxId, {
+      accountId: actualAccountId,
+      position: options.position,
+      limit: options.limit,
+      filter: cleanFilter,
+      sort: [{ property: 'receivedAt', isAscending: false }],
+    });
+
+    // Only a filter made of quick filter predicates alone may be reapplied
+    // here: dropping any other predicate would widen the result to messages
+    // the caller never asked for, and an empty answer stays authoritative.
+    const quickFilterOnly =
+      Object.keys(cleanFilter).every((key) => QUICK_FILTER_KEYS.has(key)) &&
+      (cleanFilter.hasAttachment !== undefined ||
+        cleanFilter.hasKeyword !== undefined ||
+        cleanFilter.notKeyword !== undefined ||
+        options.quickFilter !== undefined);
+
+    if (result.ids.length > 0 || !quickFilterOnly || (options.position || 0) > 0) {
+      return result;
+    }
+
+    logger.debug(
+      '[StalwartProvider] Server-side quick filter returned 0 results, trying client-side filtering'
+    );
+
+    const scan = await this.scanQuickFilteredIds(
+      client,
+      actualAccountId,
+      mailboxId,
+      cleanFilter,
+      options.quickFilter
+    );
+
+    return { ids: scan.ids, filteredByClient: true };
+  }
+
+  /**
+   * Rebuilds one page from a quick filter the server did not apply.
+   *
+   * The newest messages of the mailbox are requested without the filter and
+   * the predicates are reapplied here over a bounded scan, so this path costs
+   * an Email/get for the scanned ids rather than a query alone.
+   *
+   * Args:
+   *   client: Client of the account.
+   *   actualAccountId: JMAP account to query.
+   *   mailboxId: Mailbox the filter is scoped to.
+   *   cleanFilter: Filter whose quick-filter predicates are reapplied.
+   *   quickFilter: Named quick filter of the listing, when there is one.
+   *
+   * Returns:
+   *   Matching ids newest first and whether the scan stopped at its bound.
+   */
+  private async scanQuickFilteredIds(
+    client: JMAPClient,
+    actualAccountId: string,
+    mailboxId: string,
+    cleanFilter: Record<string, any>,
+    quickFilter?: string
+  ): Promise<{ ids: string[]; scanLimited: boolean }> {
+    const unfiltered = await client.queryEmails(mailboxId, {
+      accountId: actualAccountId,
+      position: 0,
+      limit: QUICK_FILTER_SCAN_LIMIT,
+      filter: { inMailbox: mailboxId },
+      sort: [{ property: 'receivedAt', isAscending: false }],
+    });
+
+    if (unfiltered.ids.length === 0) {
+      return { ids: [], scanLimited: false };
+    }
+
+    const emails = await client.getEmails(unfiltered.ids, {
+      accountId: actualAccountId,
+      properties: ['id', 'hasAttachment', 'keywords'],
+    });
+
+    let filteredEmails = emails;
+
+    if (cleanFilter.hasAttachment === true || quickFilter === 'hasAttachments') {
+      filteredEmails = filteredEmails.filter((email) => email.hasAttachment === true);
+    }
+
+    if (cleanFilter.hasKeyword) {
+      filteredEmails = filteredEmails.filter((email) => {
+        return email.keywords?.[cleanFilter.hasKeyword] === true;
+      });
+    }
+
+    if (cleanFilter.notKeyword) {
+      filteredEmails = filteredEmails.filter((email) => {
+        return email.keywords?.[cleanFilter.notKeyword] !== true;
+      });
+    }
+
+    const scanLimited = unfiltered.ids.length >= QUICK_FILTER_SCAN_LIMIT;
+    if (scanLimited) {
+      logger.warn(
+        '[StalwartProvider] Quick filter scan reached its bound; older matches may be missing',
+        { mailboxId, scanned: unfiltered.ids.length }
+      );
+    }
+
+    logger.debug('[StalwartProvider] Client-side filtering result:', {
+      totalEmails: unfiltered.ids.length,
+      filteredCount: filteredEmails.length,
+      quickFilterType: quickFilter,
+    });
+
+    return { ids: filteredEmails.map((email) => email.id), scanLimited };
+  }
+
   async getMessage(accountId: string, messageId: string): Promise<MessageDetail | null> {
     try {
       const client = await this.getClient(accountId);
       const session = await client.getSession();
       const actualAccountId = resolveActualAccountId(session, accountId);
-
-      const emails = await client.getEmails([messageId], {
-        accountId: actualAccountId,
-        properties: [
-          'id',
-          'threadId',
-          'mailboxIds',
-          'keywords',
-          'from',
-          'to',
-          'cc',
-          'bcc',
-          'subject',
-          'receivedAt',
-          'messageId',
-          'inReplyTo',
-          'references',
-          'bodyStructure',
-          'bodyValues',
-          'textBody',
-          'htmlBody',
-          'hasAttachment',
-          'size',
-          'header:Authentication-Results:asText',
-          'header:Received-SPF:asText',
-          'header:DKIM-Signature:asText',
-          'header:List-Unsubscribe:asText',
-          'header:List-Unsubscribe-Post:asText',
-        ],
-        fetchTextBodyValues: true,
-        fetchHTMLBodyValues: true,
-      });
-
-      if (emails.length === 0) {
-        return null;
-      }
-
-      const email = emails[0];
-      const from = email.from?.[0] || { email: 'unknown' };
-
-      const attachments: Attachment[] = email.bodyStructure
-        ? extractAttachmentsFromBodyStructure(email.bodyStructure)
-        : [];
-
-      let textBody: string | undefined;
-      let htmlBody: string | undefined;
-
-      if (email.bodyValues && Object.keys(email.bodyValues).length > 0) {
-        const hasTextBodyParts = email.textBody && email.textBody.length > 0;
-        const hasHtmlBodyParts = email.htmlBody && email.htmlBody.length > 0;
-
-        if (hasTextBodyParts || hasHtmlBodyParts) {
-          for (const [partId, bodyValue] of Object.entries(email.bodyValues)) {
-            const value = bodyValue as {
-              value: string;
-              isEncodingProblem?: boolean;
-              isTruncated?: boolean;
-            };
-            if (value.value) {
-              if (hasTextBodyParts && email.textBody?.some((tb) => tb.partId === partId)) {
-                textBody = value.value;
-              }
-              if (hasHtmlBodyParts && email.htmlBody?.some((hb) => hb.partId === partId)) {
-                htmlBody = value.value;
-              }
-            }
-          }
-        }
-
-        if (!textBody && !htmlBody) {
-          for (const bodyValue of Object.values(email.bodyValues)) {
-            const value = bodyValue as {
-              value: string;
-              isEncodingProblem?: boolean;
-              isTruncated?: boolean;
-            };
-            if (value?.value && value.value.trim().length > 0) {
-              const content = value.value.trim();
-              const looksLikeHtml =
-                content.startsWith('<') &&
-                (content.includes('<html') ||
-                  content.includes('<body') ||
-                  content.includes('<div') ||
-                  content.includes('<p'));
-
-              if (looksLikeHtml && !htmlBody) {
-                htmlBody = value.value;
-              } else if (!looksLikeHtml && !textBody) {
-                textBody = value.value;
-              }
-            }
-          }
-        }
-      }
-
-      if ((!textBody || !htmlBody) && email.bodyStructure) {
-        const extractBodyFromStructure = (
-          part: any,
-          targetType: 'text' | 'html'
-        ): string | undefined => {
-          if (!part) return undefined;
-
-          const partType = part.type || '';
-          if (partType.includes('text/plain') && targetType === 'text' && part.blobId) {
-            return part.blobId;
-          }
-          if (partType.includes('text/html') && targetType === 'html' && part.blobId) {
-            return part.blobId;
-          }
-
-          if (part.subParts && Array.isArray(part.subParts)) {
-            for (const subPart of part.subParts) {
-              const result = extractBodyFromStructure(subPart, targetType);
-              if (result) return result;
-            }
-          }
-
-          if (part.parts && Array.isArray(part.parts)) {
-            for (const subPart of part.parts) {
-              const result = extractBodyFromStructure(subPart, targetType);
-              if (result) return result;
-            }
-          }
-
-          return undefined;
-        };
-
-        if (!textBody) {
-          const textBlobId = extractBodyFromStructure(email.bodyStructure, 'text');
-          if (textBlobId && typeof textBlobId === 'string') {
-            try {
-              const response = await client.downloadBlob(textBlobId, actualAccountId, {
-                type: 'text/plain',
-              });
-              if (response.ok) {
-                textBody = await response.text();
-              }
-            } catch {}
-          }
-        }
-
-        if (!htmlBody) {
-          const htmlBlobId = extractBodyFromStructure(email.bodyStructure, 'html');
-          if (htmlBlobId && typeof htmlBlobId === 'string') {
-            try {
-              const response = await client.downloadBlob(htmlBlobId, actualAccountId, {
-                type: 'text/html',
-              });
-              if (response.ok) {
-                htmlBody = await response.text();
-              }
-            } catch {}
-          }
-        }
-      }
-
-      // Parse DKIM/SPF/DMARC from Authentication-Results header
-      const authHeader: string = (email as any)['header:Authentication-Results:asText'] || '';
-      const spfHeader: string = (email as any)['header:Received-SPF:asText'] || '';
-
-      const parseAuthResult = (text: string, key: string): import('@/lib/types').AuthResult => {
-        const escapedKey = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        const re = new RegExp(
-          `(?:^|[;\\s])${escapedKey}\\s*=\\s*(pass|fail|none|neutral|softfail|temperror|permerror)`,
-          'gi'
-        );
-        const matches = [...text.matchAll(re)];
-        if (matches.length === 0) return 'none';
-        // Return worst result across all matches: fail > pass > none
-        let result: import('@/lib/types').AuthResult = 'none';
-        for (const m of matches) {
-          const v = m[1].toLowerCase();
-          if (v === 'fail' || v === 'softfail' || v === 'permerror' || v === 'temperror')
-            return 'fail';
-          if (v === 'pass') result = 'pass';
-        }
-        return result;
-      };
-
-      const authResults: import('@/lib/types').MessageAuthResults = {
-        dkim: parseAuthResult(authHeader, 'dkim'),
-        spf:
-          parseAuthResult(authHeader, 'spf') !== 'none'
-            ? parseAuthResult(authHeader, 'spf')
-            : parseAuthResult(spfHeader, 'Received-SPF') !== 'none'
-              ? parseAuthResult(spfHeader, 'Received-SPF')
-              : parseAuthResult(spfHeader, 'spf'),
-        dmarc: parseAuthResult(authHeader, 'dmarc'),
-      };
-
-      return {
-        id: email.id,
-        threadId: email.threadId,
-        folderIds: Object.keys(email.mailboxIds ?? {}),
-        from: {
-          email: from.email,
-          name: from.name,
-        },
-        to: (email.to || []).map((t) => ({ email: t.email, name: t.name })),
-        cc: email.cc?.map((c) => ({ email: c.email, name: c.name })),
-        bcc: email.bcc?.map((b) => ({ email: b.email, name: b.name })),
-        subject: email.subject || '',
-        date: new Date(email.receivedAt),
-        body: {
-          text: textBody,
-          html: htmlBody,
-        },
-        attachments,
-        flags: {
-          unread: !email.keywords?.['$seen'],
-          starred: email.keywords?.['$flagged'] === true,
-          important: email.keywords?.['$important'] === true,
-          hasAttachments: attachments.length > 0,
-        },
-        messageId: email.messageId?.[0],
-        inReplyTo: email.inReplyTo?.[0],
-        references: email.references,
-        authResults,
-        headers: listUnsubscribeHeaders(email as unknown as Record<string, unknown>),
-      };
+      const [message] = await this.loadMessageDetails(client, actualAccountId, [messageId]);
+      return message ?? null;
     } catch (error) {
       return null;
     }
+  }
+
+  /**
+   * Loads the full view of several messages with one Email/get call.
+   *
+   * Args:
+   *   client: Client of the account.
+   *   actualAccountId: JMAP account the messages belong to.
+   *   messageIds: Messages to load, in the order the caller wants them back.
+   *
+   * Returns:
+   *   Details of the messages the server still has, in the order given.
+   */
+  private async loadMessageDetails(
+    client: JMAPClient,
+    actualAccountId: string,
+    messageIds: string[]
+  ): Promise<MessageDetail[]> {
+    if (messageIds.length === 0) return [];
+
+    const emails = await client.getEmails(messageIds, {
+      accountId: actualAccountId,
+      properties: [
+        'id',
+        'threadId',
+        'mailboxIds',
+        'keywords',
+        'from',
+        'to',
+        'cc',
+        'bcc',
+        'subject',
+        'receivedAt',
+        'messageId',
+        'inReplyTo',
+        'references',
+        'bodyStructure',
+        'bodyValues',
+        'textBody',
+        'htmlBody',
+        'hasAttachment',
+        'size',
+        'header:Authentication-Results:asText',
+        'header:Received-SPF:asText',
+        'header:DKIM-Signature:asText',
+        'header:List-Unsubscribe:asText',
+        'header:List-Unsubscribe-Post:asText',
+      ],
+      fetchTextBodyValues: true,
+      fetchHTMLBodyValues: true,
+    });
+
+    const details = new Map<string, MessageDetail>();
+    for (const email of emails) {
+      try {
+        details.set(email.id, await this.mapEmailToDetail(client, actualAccountId, email));
+      } catch (error) {
+        logger.error('[StalwartProvider] Failed to map email to message detail', {
+          messageId: email.id,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+
+    return messageIds
+      .map((messageId) => details.get(messageId))
+      .filter((message): message is MessageDetail => message !== undefined);
+  }
+
+  /**
+   * Maps one JMAP email onto the message detail a client renders.
+   *
+   * Args:
+   *   client: Client of the account, used when a body part has to be fetched.
+   *   actualAccountId: JMAP account the email belongs to.
+   *   email: Email object as returned by the server.
+   *
+   * Returns:
+   *   The message detail.
+   */
+  private async mapEmailToDetail(
+    client: JMAPClient,
+    actualAccountId: string,
+    email: JMAPEmail
+  ): Promise<MessageDetail> {
+    const from = email.from?.[0] || { email: 'unknown' };
+
+    const attachments: Attachment[] = email.bodyStructure
+      ? extractAttachmentsFromBodyStructure(email.bodyStructure)
+      : [];
+
+    let textBody: string | undefined;
+    let htmlBody: string | undefined;
+
+    if (email.bodyValues && Object.keys(email.bodyValues).length > 0) {
+      const hasTextBodyParts = email.textBody && email.textBody.length > 0;
+      const hasHtmlBodyParts = email.htmlBody && email.htmlBody.length > 0;
+
+      if (hasTextBodyParts || hasHtmlBodyParts) {
+        for (const [partId, bodyValue] of Object.entries(email.bodyValues)) {
+          const value = bodyValue as {
+            value: string;
+            isEncodingProblem?: boolean;
+            isTruncated?: boolean;
+          };
+          if (value.value) {
+            if (hasTextBodyParts && email.textBody?.some((tb) => tb.partId === partId)) {
+              textBody = value.value;
+            }
+            if (hasHtmlBodyParts && email.htmlBody?.some((hb) => hb.partId === partId)) {
+              htmlBody = value.value;
+            }
+          }
+        }
+      }
+
+      if (!textBody && !htmlBody) {
+        for (const bodyValue of Object.values(email.bodyValues)) {
+          const value = bodyValue as {
+            value: string;
+            isEncodingProblem?: boolean;
+            isTruncated?: boolean;
+          };
+          if (value?.value && value.value.trim().length > 0) {
+            const content = value.value.trim();
+            const looksLikeHtml =
+              content.startsWith('<') &&
+              (content.includes('<html') ||
+                content.includes('<body') ||
+                content.includes('<div') ||
+                content.includes('<p'));
+
+            if (looksLikeHtml && !htmlBody) {
+              htmlBody = value.value;
+            } else if (!looksLikeHtml && !textBody) {
+              textBody = value.value;
+            }
+          }
+        }
+      }
+    }
+
+    if ((!textBody || !htmlBody) && email.bodyStructure) {
+      const extractBodyFromStructure = (
+        part: any,
+        targetType: 'text' | 'html'
+      ): string | undefined => {
+        if (!part) return undefined;
+
+        const partType = part.type || '';
+        if (partType.includes('text/plain') && targetType === 'text' && part.blobId) {
+          return part.blobId;
+        }
+        if (partType.includes('text/html') && targetType === 'html' && part.blobId) {
+          return part.blobId;
+        }
+
+        if (part.subParts && Array.isArray(part.subParts)) {
+          for (const subPart of part.subParts) {
+            const result = extractBodyFromStructure(subPart, targetType);
+            if (result) return result;
+          }
+        }
+
+        if (part.parts && Array.isArray(part.parts)) {
+          for (const subPart of part.parts) {
+            const result = extractBodyFromStructure(subPart, targetType);
+            if (result) return result;
+          }
+        }
+
+        return undefined;
+      };
+
+      if (!textBody) {
+        const textBlobId = extractBodyFromStructure(email.bodyStructure, 'text');
+        if (textBlobId && typeof textBlobId === 'string') {
+          try {
+            const response = await client.downloadBlob(textBlobId, actualAccountId, {
+              type: 'text/plain',
+            });
+            if (response.ok) {
+              textBody = await response.text();
+            }
+          } catch {}
+        }
+      }
+
+      if (!htmlBody) {
+        const htmlBlobId = extractBodyFromStructure(email.bodyStructure, 'html');
+        if (htmlBlobId && typeof htmlBlobId === 'string') {
+          try {
+            const response = await client.downloadBlob(htmlBlobId, actualAccountId, {
+              type: 'text/html',
+            });
+            if (response.ok) {
+              htmlBody = await response.text();
+            }
+          } catch {}
+        }
+      }
+    }
+
+    // Parse DKIM/SPF/DMARC from Authentication-Results header
+    const authHeader: string = (email as any)['header:Authentication-Results:asText'] || '';
+    const spfHeader: string = (email as any)['header:Received-SPF:asText'] || '';
+
+    const parseAuthResult = (text: string, key: string): import('@/lib/types').AuthResult => {
+      const escapedKey = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const re = new RegExp(
+        `(?:^|[;\\s])${escapedKey}\\s*=\\s*(pass|fail|none|neutral|softfail|temperror|permerror)`,
+        'gi'
+      );
+      const matches = [...text.matchAll(re)];
+      if (matches.length === 0) return 'none';
+      // Return worst result across all matches: fail > pass > none
+      let result: import('@/lib/types').AuthResult = 'none';
+      for (const m of matches) {
+        const v = m[1].toLowerCase();
+        if (v === 'fail' || v === 'softfail' || v === 'permerror' || v === 'temperror')
+          return 'fail';
+        if (v === 'pass') result = 'pass';
+      }
+      return result;
+    };
+
+    const authResults: import('@/lib/types').MessageAuthResults = {
+      dkim: parseAuthResult(authHeader, 'dkim'),
+      spf:
+        parseAuthResult(authHeader, 'spf') !== 'none'
+          ? parseAuthResult(authHeader, 'spf')
+          : parseAuthResult(spfHeader, 'Received-SPF') !== 'none'
+            ? parseAuthResult(spfHeader, 'Received-SPF')
+            : parseAuthResult(spfHeader, 'spf'),
+      dmarc: parseAuthResult(authHeader, 'dmarc'),
+    };
+
+    return {
+      id: email.id,
+      threadId: email.threadId,
+      folderIds: Object.keys(email.mailboxIds ?? {}),
+      from: {
+        email: from.email,
+        name: from.name,
+      },
+      to: (email.to || []).map((t) => ({ email: t.email, name: t.name })),
+      cc: email.cc?.map((c) => ({ email: c.email, name: c.name })),
+      bcc: email.bcc?.map((b) => ({ email: b.email, name: b.name })),
+      subject: email.subject || '',
+      date: new Date(email.receivedAt),
+      body: {
+        text: textBody,
+        html: htmlBody,
+      },
+      attachments,
+      flags: {
+        unread: !email.keywords?.['$seen'],
+        starred: email.keywords?.['$flagged'] === true,
+        important: email.keywords?.['$important'] === true,
+        hasAttachments: attachments.length > 0,
+      },
+      messageId: email.messageId?.[0],
+      inReplyTo: email.inReplyTo?.[0],
+      references: email.references,
+      authResults,
+      headers: listUnsubscribeHeaders(email as unknown as Record<string, unknown>),
+    };
   }
 
   // openStream is lazy so a diagnostics-only caller never downloads the body.
@@ -1250,6 +1484,21 @@ export class StalwartJMAPProvider implements MailProvider {
     };
   }
 
+  /**
+   * Loads a conversation and the details of its most recent messages.
+   *
+   * Args:
+   *   accountId: Account to read.
+   *   threadId: Thread to load.
+   *   limit: Messages to load, clamped to 50.
+   *
+   * Returns:
+   *   The thread with its messages in thread order, or null when the thread or
+   *   every message in it is gone.
+   *
+   * Raises:
+   *   Error: The messages could not be loaded, so the thread state is unknown.
+   */
   async getThread(
     accountId: string,
     threadId: string,
@@ -1264,16 +1513,8 @@ export class StalwartJMAPProvider implements MailProvider {
 
     const boundedLimit = Math.max(1, Math.min(limit, 50));
     const selectedIds = emailIds.slice(-boundedLimit);
-    const messages: MessageDetail[] = [];
-    const batchSize = 5;
 
-    for (let index = 0; index < selectedIds.length; index += batchSize) {
-      const batch = selectedIds.slice(index, index + batchSize);
-      const batchMessages = await Promise.all(
-        batch.map((messageId) => this.getMessage(accountId, messageId))
-      );
-      messages.push(...batchMessages.filter((message): message is MessageDetail => message !== null));
-    }
+    const messages = await this.loadMessageDetails(client, actualAccountId, selectedIds);
 
     if (messages.length === 0 && selectedIds.length > 0) return null;
 
@@ -1351,7 +1592,7 @@ export class StalwartJMAPProvider implements MailProvider {
         | 'markImportant'
         | 'unmarkImportant'
         | 'archive';
-      payload?: { folderId?: string };
+      payload?: { folderId?: string; sourceFolderId?: string };
     }
   ): Promise<void> {
     try {
@@ -1396,6 +1637,7 @@ export class StalwartJMAPProvider implements MailProvider {
         if (trashMailbox) {
           const emailsToMove: Record<string, { mailboxIds: Record<string, boolean> }> = {};
           const emailsToDestroy: string[] = [];
+          const deletingFromTrash = action.payload?.sourceFolderId === trashMailbox.id;
 
           try {
             const emails = await client.getEmails(action.ids, {
@@ -1410,7 +1652,7 @@ export class StalwartJMAPProvider implements MailProvider {
                 const currentMailboxIds = email.mailboxIds || {};
                 const isInTrash = currentMailboxIds[trashMailbox.id] === true;
 
-                if (isInTrash) {
+                if (isInTrash && deletingFromTrash) {
                   emailsToDestroy.push(id);
                 } else {
                   const newMailboxIds: Record<string, boolean> = {};
@@ -2099,73 +2341,107 @@ export class StalwartJMAPProvider implements MailProvider {
     await client.destroyEmails([draftId], actualAccountId);
   }
 
+  /**
+   * Reads an attachment into memory.
+   *
+   * Args:
+   *   accountId: Account to read.
+   *   messageId: Message the attachment belongs to.
+   *   attachmentId: Blob id of the attachment part.
+   *
+   * Returns:
+   *   The attachment with its content, or null when it cannot be read. Callers
+   *   that relay the content should use getAttachmentStream instead.
+   */
   async getAttachment(
     accountId: string,
     messageId: string,
     attachmentId: string
   ): Promise<(Attachment & { data: Buffer }) | null> {
     try {
-      const { logger } = await import('@/lib/logger');
-      logger.info(
-        `[StalwartProvider] getAttachment called: accountId=${accountId}, messageId=${messageId}, attachmentId=${attachmentId}`
-      );
+      const handle = await this.getAttachmentStream(accountId, messageId, attachmentId);
+      if (!handle) return null;
 
-      const message = await this.getMessage(accountId, messageId);
-
-      if (!message) {
-        logger.error(
-          `[StalwartProvider] Message not found: accountId=${accountId}, messageId=${messageId}`
-        );
-        return null;
-      }
-
-      logger.info(
-        `[StalwartProvider] Message found, attachments count: ${message.attachments.length}, attachment IDs: ${message.attachments.map((a) => a.id).join(', ')}`
-      );
-
-      const attachment = message.attachments.find((att) => att.id === attachmentId);
-      if (!attachment) {
-        logger.error(
-          `[StalwartProvider] Attachment not found in message: attachmentId=${attachmentId}, available IDs: ${message.attachments.map((a) => a.id).join(', ')}`
-        );
-        return null;
-      }
-
-      logger.info(
-        `[StalwartProvider] Attachment found: filename=${attachment.filename}, mime=${attachment.mime}, size=${attachment.size}`
-      );
-
-      const client = await this.getClient(accountId);
-      const session = await client.getSession();
-      const actualAccountId = resolveActualAccountId(session, accountId);
-      const response = await client.downloadBlob(attachmentId, actualAccountId, {
-        name: attachment.filename,
-        type: attachment.mime,
-      });
-
-      if (!response.ok) {
-        logger.error(
-          `[StalwartProvider] Failed to download attachment blob: status=${response.status}, statusText=${response.statusText}`
-        );
-        throw new Error(`Failed to download attachment: ${response.statusText}`);
-      }
-
-      const arrayBuffer = await response.arrayBuffer();
-      logger.info(
-        `[StalwartProvider] Attachment downloaded successfully: size=${arrayBuffer.byteLength} bytes`
-      );
-      return {
-        ...attachment,
-        data: Buffer.from(arrayBuffer),
-      };
+      const { openStream, ...attachment } = handle;
+      const data = Buffer.from(await new Response(await openStream()).arrayBuffer());
+      return { ...attachment, data };
     } catch (error) {
-      const { logger } = await import('@/lib/logger');
       logger.error(
         `[StalwartProvider] Error in getAttachment: accountId=${accountId}, messageId=${messageId}, attachmentId=${attachmentId}`,
         error instanceof Error ? error.message : error
       );
       return null;
     }
+  }
+
+  /**
+   * Resolves an attachment of a message without downloading its content.
+   *
+   * Only the message structure is requested, so opening the stream is the one
+   * step that moves the attachment bytes.
+   *
+   * Args:
+   *   accountId: Account to read.
+   *   messageId: Message the attachment belongs to.
+   *   attachmentId: Blob id of the attachment part.
+   *
+   * Returns:
+   *   The attachment with a lazily opened content stream, or null when the
+   *   message or the part is gone.
+   *
+   * Raises:
+   *   Error: The message structure or the attachment content could not be
+   *     read. AttachmentMissingError when the content itself is gone.
+   */
+  async getAttachmentStream(
+    accountId: string,
+    messageId: string,
+    attachmentId: string
+  ): Promise<AttachmentHandle | null> {
+    const client = await this.getClient(accountId);
+    const session = await client.getSession();
+    const actualAccountId = resolveActualAccountId(session, accountId);
+
+    const emails = await client.getEmails([messageId], {
+      accountId: actualAccountId,
+      properties: ['id', 'bodyStructure'],
+    });
+
+    if (emails.length === 0) {
+      return null;
+    }
+
+    const bodyStructure = emails[0].bodyStructure;
+    const attachment = bodyStructure
+      ? extractAttachmentsFromBodyStructure(bodyStructure).find((att) => att.id === attachmentId)
+      : undefined;
+
+    if (!attachment) {
+      return null;
+    }
+
+    return {
+      ...attachment,
+      openStream: async () => {
+        const response = await client.downloadBlob(attachment.id, actualAccountId, {
+          name: attachment.filename,
+          type: attachment.mime,
+        });
+
+        if (!response.ok || !response.body) {
+          // A part whose blob the server no longer has is missing, not a
+          // failure: retrying cannot bring it back.
+          if (response.status === 404) {
+            throw new AttachmentMissingError(`Attachment content is gone: ${attachment.id}`);
+          }
+          throw new Error(
+            `Failed to download attachment: ${response.status} ${response.statusText}`
+          );
+        }
+
+        return response.body;
+      },
+    };
   }
 
   async createFolder(accountId: string, name: string, parentId?: string): Promise<Folder> {

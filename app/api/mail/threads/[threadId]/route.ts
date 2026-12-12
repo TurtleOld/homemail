@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { getMailProviderForAccount } from '@/lib/get-provider';
 import { getSession } from '@/lib/session';
 import { protectMessageForDelivery } from '@/lib/protected-message-content';
+import { logger } from '@/lib/logger';
 
 const paramsSchema = z.object({
   threadId: z.string().min(1).max(512),
@@ -30,11 +31,21 @@ export async function GET(
   }
 
   const provider = getMailProviderForAccount(session.accountId);
-  const thread = await provider.getThread(
-    session.accountId,
-    parsedParams.data.threadId,
-    parsedQuery.data.limit
-  );
+
+  let thread;
+  try {
+    thread = await provider.getThread(
+      session.accountId,
+      parsedParams.data.threadId,
+      parsedQuery.data.limit
+    );
+  } catch (error) {
+    logger.error('[ThreadRoute] Failed to load thread', {
+      threadId: parsedParams.data.threadId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return NextResponse.json({ error: 'Failed to load thread' }, { status: 502 });
+  }
 
   if (!thread) {
     return NextResponse.json({ error: 'Thread not found' }, { status: 404 });

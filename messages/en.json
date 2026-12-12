@@ -69,6 +69,7 @@
     "selectMessages": "Select messages",
     "actionError": "Action failed",
     "archiveFolderUnavailable": "Could not archive: the Archive folder is unavailable",
+    "actionPartiallyApplied": "Applied to {applied} of {total} messages",
     "actionSuccess": "Action completed",
     "connectionError": "Connection error",
     "moveError": "Failed to move message",
@@ -250,6 +251,8 @@
     "sent": "Message sent",
     "sendError": "Failed to send",
     "fileTooLarge": "File \"{filename}\" is too large. Maximum size: {size}MB",
+    "tooManyAttachments": "Maximum number of attachments per message: {count}",
+    "attachmentsTooLarge": "Attachments total more than {size}MB",
     "fileReadError": "Error reading file \"{filename}\""
   },
   "sidebar": {

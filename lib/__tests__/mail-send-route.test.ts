@@ -8,6 +8,7 @@ const mocks = vi.hoisted(() => ({
   sendMessage: vi.fn(),
   deleteDraft: vi.fn(),
   getAttachment: vi.fn(),
+  getAttachmentStream: vi.fn(),
   updateScheduledMessages: vi.fn(),
   writeStorage: vi.fn(),
   loggerError: vi.fn(),
@@ -59,10 +60,17 @@ describe('mail send route', () => {
     mocks.getSession.mockResolvedValue({ accountId: 'current-account' });
     mocks.sendMessage.mockResolvedValue('sent-message-id');
     mocks.deleteDraft.mockResolvedValue(undefined);
+    mocks.getAttachmentStream.mockResolvedValue({
+      id: 'blob-report',
+      filename: 'report.pdf',
+      mime: 'application/pdf',
+      size: 9,
+    });
     mocks.getMailProviderForAccount.mockReturnValue({
       sendMessage: mocks.sendMessage,
       deleteDraft: mocks.deleteDraft,
       getAttachment: mocks.getAttachment,
+      getAttachmentStream: mocks.getAttachmentStream,
     });
   });
 
@@ -194,6 +202,130 @@ describe('mail send route', () => {
         ],
       })
     );
+  });
+
+  it('rejects a restored attachment larger than one message may carry', async () => {
+    mocks.getAttachmentStream.mockResolvedValue({
+      id: 'blob-report',
+      filename: 'archive.zip',
+      mime: 'application/zip',
+      size: 10 * 1024 * 1024 + 1,
+    });
+
+    const response = await POST(
+      sendRequest({
+        to: ['recipient@example.test'],
+        subject: 'Report',
+        html: '<p>See attached</p>',
+        draftId: 'draft-1',
+        attachments: [{ filename: 'archive.zip', mime: 'application/zip', blobId: 'blob-report' }],
+      })
+    );
+
+    expect(response.status).toBe(400);
+    expect(mocks.sendMessage).not.toHaveBeenCalled();
+  });
+
+  it('counts restored attachments towards the message size limit', async () => {
+    mocks.getAttachmentStream.mockResolvedValue({
+      id: 'blob-report',
+      filename: 'archive.zip',
+      mime: 'application/zip',
+      size: 9 * 1024 * 1024,
+    });
+
+    const response = await POST(
+      sendRequest({
+        to: ['recipient@example.test'],
+        subject: 'Report',
+        html: '<p>See attached</p>',
+        draftId: 'draft-1',
+        attachments: [
+          { filename: 'archive.zip', mime: 'application/zip', blobId: 'blob-report' },
+          {
+            filename: 'photos.zip',
+            mime: 'application/zip',
+            data: Buffer.alloc(9 * 1024 * 1024, 0x41).toString('base64'),
+          },
+        ],
+      })
+    );
+
+    expect(response.status).toBe(400);
+    expect(mocks.sendMessage).not.toHaveBeenCalled();
+  });
+
+  it('bounds the bytes read into a queued message', async () => {
+    mocks.getAttachmentStream.mockResolvedValue({
+      id: 'blob-report',
+      filename: 'archive.zip',
+      mime: 'application/zip',
+      size: 10,
+    });
+    mocks.getAttachment.mockResolvedValue({
+      id: 'blob-report',
+      filename: 'archive.zip',
+      mime: 'application/zip',
+      size: 17 * 1024 * 1024,
+      data: Buffer.alloc(17 * 1024 * 1024, 0x41),
+    });
+
+    const response = await POST(
+      sendRequest({
+        to: ['recipient@example.test'],
+        subject: 'Report',
+        html: '<p>See attached</p>',
+        draftId: 'draft-1',
+        scheduledSend: {
+          enabled: true,
+          sendAt: new Date(Date.now() + 60_000).toISOString(),
+        },
+        attachments: [{ filename: 'archive.zip', mime: 'application/zip', blobId: 'blob-report' }],
+      })
+    );
+
+    expect(response.status).toBe(400);
+    expect(mocks.updateScheduledMessages).not.toHaveBeenCalled();
+  });
+
+  it('rejects more attachments than one message may carry', async () => {
+    const attachments = Array.from({ length: 21 }, (_, index) => ({
+      filename: `file-${index}.txt`,
+      mime: 'text/plain',
+      data: Buffer.from('content').toString('base64'),
+    }));
+
+    const response = await POST(
+      sendRequest({
+        to: ['recipient@example.test'],
+        subject: 'Many attachments',
+        html: '<p>See attached</p>',
+        attachments,
+      })
+    );
+
+    expect(response.status).toBe(400);
+    expect(mocks.sendMessage).not.toHaveBeenCalled();
+  });
+
+  it('rejects an attachment above the size limit', async () => {
+    const response = await POST(
+      sendRequest({
+        to: ['recipient@example.test'],
+        subject: 'Huge attachment',
+        html: '<p>See attached</p>',
+        attachments: [
+          {
+            filename: 'archive.zip',
+            mime: 'application/zip',
+            data: Buffer.alloc(10 * 1024 * 1024 + 1, 0x41).toString('base64'),
+          },
+        ],
+      })
+    );
+
+    expect(response.status).toBe(400);
+    expect(mocks.sendMessage).not.toHaveBeenCalled();
   });
 
   it('sends an attachment restored from a draft by its blob id', async () => {

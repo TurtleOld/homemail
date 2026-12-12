@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { getSession } from '@/lib/session';
 import { getMailProviderForAccount } from '@/lib/get-provider';
 import { logger } from '@/lib/logger';
-import { attachmentInputSchema, toOutgoingAttachments } from '@/lib/attachment-input';
+import { attachmentListSchema, toOutgoingAttachments } from '@/lib/attachment-input';
 import { DraftConflictError } from '@/providers/stalwart-jmap/stalwart-provider';
 
 const draftSchema = z.object({
@@ -13,7 +13,7 @@ const draftSchema = z.object({
   bcc: z.array(z.string().email()).optional(),
   subject: z.string().optional().default(''),
   html: z.string().optional().default(''),
-  attachments: z.array(attachmentInputSchema).optional(),
+  attachments: attachmentListSchema.optional(),
 });
 
 export async function POST(request: NextRequest) {

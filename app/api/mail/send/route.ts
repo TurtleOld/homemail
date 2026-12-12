@@ -6,10 +6,74 @@ import { logger } from '@/lib/logger';
 import { writeStorage, encryptData, decryptData } from '@/lib/storage';
 import { updateScheduledMessages } from '@/lib/scheduled-messages';
 import { validateEmailList, sanitizeEmail } from '@/lib/email-validator';
-import { attachmentInputSchema, toOutgoingAttachments, type AttachmentInputPayload } from '@/lib/attachment-input';
+import {
+  attachmentListSchema,
+  decodedBase64Size,
+  toOutgoingAttachments,
+  type AttachmentInputPayload,
+} from '@/lib/attachment-input';
+import {
+  AttachmentLimitError,
+  MAX_ATTACHMENT_BYTES,
+  MAX_ATTACHMENT_TOTAL_BYTES,
+} from '@/lib/mail-request-limits';
 import { SecurityLogger } from '@/lib/security-logger';
 import type { DeliveryTracking } from '@/lib/types';
 import type { ScheduledMessage } from '@/lib/scheduled-messages';
+
+/**
+ * Measures the attachments of a message against the limits it may carry.
+ *
+ * Content the request carries is counted from the payload, while an attachment
+ * that only references a stored blob is measured on the server: the request
+ * cannot tell how large it is.
+ *
+ * Args:
+ *   attachments: Attachments of the outgoing message.
+ *   draftId: Saved draft the attachments were restored from, if any.
+ *   accountId: Account sending the message.
+ *
+ * Raises:
+ *   AttachmentLimitError: One attachment or the total exceeds the limits.
+ */
+async function assertAttachmentLimits(
+  attachments: AttachmentInputPayload[] | undefined,
+  draftId: string | undefined,
+  accountId: string
+): Promise<void> {
+  if (!attachments || attachments.length === 0) return;
+
+  const provider = getMailProviderForAccount(accountId);
+  let total = attachments.reduce(
+    (sum, attachment) => sum + ('data' in attachment ? decodedBase64Size(attachment.data) : 0),
+    0
+  );
+
+  for (const attachment of attachments) {
+    if (!('blobId' in attachment)) continue;
+
+    const stored = draftId
+      ? await provider.getAttachmentStream(accountId, draftId, attachment.blobId)
+      : null;
+    if (!stored) {
+      throw new Error(`Attachment ${attachment.filename} could not be read from the draft`);
+    }
+
+    if (stored.size > MAX_ATTACHMENT_BYTES) {
+      throw new AttachmentLimitError(
+        `Attachment ${attachment.filename} is larger than ${MAX_ATTACHMENT_BYTES / (1024 * 1024)} MiB`
+      );
+    }
+
+    total += stored.size;
+  }
+
+  if (total > MAX_ATTACHMENT_TOTAL_BYTES) {
+    throw new AttachmentLimitError(
+      `Attachments total more than ${MAX_ATTACHMENT_TOTAL_BYTES / (1024 * 1024)} MiB`
+    );
+  }
+}
 
 /**
  * Copies restored draft attachments into the queued message itself.
@@ -34,23 +98,36 @@ async function resolveScheduledAttachments(
 
   const provider = getMailProviderForAccount(accountId);
   const resolved: NonNullable<ScheduledMessage['attachments']> = [];
+  let totalBytes = 0;
 
   for (const attachment of attachments) {
-    if (!('blobId' in attachment)) {
-      resolved.push({ filename: attachment.filename, mime: attachment.mime, data: attachment.data });
-      continue;
+    let content: Buffer;
+
+    if ('blobId' in attachment) {
+      const stored = draftId
+        ? await provider.getAttachment(accountId, draftId, attachment.blobId)
+        : null;
+      if (!stored) {
+        throw new Error(`Attachment ${attachment.filename} could not be read from the draft`);
+      }
+      content = stored.data;
+    } else {
+      content = Buffer.from(attachment.data, 'base64');
     }
 
-    const stored = draftId
-      ? await provider.getAttachment(accountId, draftId, attachment.blobId)
-      : null;
-    if (!stored) {
-      throw new Error(`Attachment ${attachment.filename} could not be read from the draft`);
+    // The bytes actually read are bounded here, whatever the stored metadata
+    // claimed before the content was fetched.
+    totalBytes += content.length;
+    if (totalBytes > MAX_ATTACHMENT_TOTAL_BYTES) {
+      throw new AttachmentLimitError(
+        `Attachments total more than ${MAX_ATTACHMENT_TOTAL_BYTES / (1024 * 1024)} MiB`
+      );
     }
+
     resolved.push({
       filename: attachment.filename,
       mime: attachment.mime,
-      data: stored.data.toString('base64'),
+      data: content.toString('base64'),
     });
   }
 
@@ -68,7 +145,7 @@ const sendSchema = z.object({
     enabled: z.boolean(),
     sendAt: z.string().datetime(),
   }).optional(),
-  attachments: z.array(attachmentInputSchema).optional(),
+  attachments: attachmentListSchema.optional(),
   requestReadReceipt: z.boolean().optional(),
   inReplyTo: z.string().max(1000).optional(),
   references: z.array(z.string().max(1000)).max(100).optional(),
@@ -133,6 +210,8 @@ export async function POST(request: NextRequest) {
       cc: ccValidation.validEmails.length > 0 ? ccValidation.validEmails : undefined,
       bcc: bccValidation.validEmails.length > 0 ? bccValidation.validEmails : undefined,
     };
+
+    await assertAttachmentLimits(validatedData.attachments, validatedData.draftId, session.accountId);
 
     if (validatedData.scheduledSend?.enabled) {
       const sendAt = new Date(validatedData.scheduledSend.sendAt);
@@ -226,6 +305,9 @@ export async function POST(request: NextRequest) {
   } catch (error) {
     if (error instanceof z.ZodError) {
       return NextResponse.json({ error: 'Invalid input', details: error.issues }, { status: 400 });
+    }
+    if (error instanceof AttachmentLimitError) {
+      return NextResponse.json({ error: 'Invalid input', message: error.message }, { status: 400 });
     }
     logger.error('Send message error:', error);
 
