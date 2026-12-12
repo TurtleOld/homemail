@@ -2,7 +2,7 @@ import { NextResponse } from 'next/server';
 import { deleteSession, getSession } from '@/lib/session';
 import { getMailProviderForAccount } from '@/lib/get-provider';
 import { OAuthReauthorizationRequiredError } from '@/lib/oauth-errors';
-import { OAuthTokenStore } from '@/lib/oauth-token-store';
+import { OAuthTokenStore, withAccountTokenLock } from '@/lib/oauth-token-store';
 import { logger } from '@/lib/logger';
 
 /**
@@ -24,6 +24,13 @@ export async function GET() {
 
     const provider = getMailProviderForAccount(session.accountId);
 
+    // Captured before the request: the provider answers about the record that
+    // was stored at that moment, and only that record may be dropped if it
+    // refuses the grant. A sign-in or a refresh that stores a newer token while
+    // this request is in flight keeps its token.
+    const tokenStore = new OAuthTokenStore();
+    const observedToken = await tokenStore.getToken(session.accountId).catch(() => null);
+
     try {
       const account = await provider.getAccount(session.accountId);
 
@@ -43,7 +50,12 @@ export async function GET() {
         // sign-in, since the middleware bounces the other way. The revoked
         // token goes too: it cannot be revived and would only be retried.
         await deleteSession();
-        await new OAuthTokenStore().deleteToken(session.accountId).catch((error: unknown) => {
+        // The deletion is serialized with sign-in and refresh for the account
+        // and pinned to the record this request acted on, so a token stored by
+        // a re-authorization is left alone.
+        await withAccountTokenLock(session.accountId, async () => {
+          await tokenStore.deleteTokenIfMatches(session.accountId, observedToken);
+        }).catch((error: unknown) => {
           logger.warn(
             '[api/auth/me] Failed to drop the rejected OAuth token:',
             error instanceof Error ? error.message : error

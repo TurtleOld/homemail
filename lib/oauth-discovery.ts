@@ -1,3 +1,88 @@
+/** Metadata path every RFC 8414 authorization server publishes its document at. */
+const DISCOVERY_PATH = '/.well-known/oauth-authorization-server';
+
+/**
+ * Host from a committed example env file. A value naming it is a placeholder
+ * left over from copying `.env.example`, not a server the deployment reaches.
+ */
+const PLACEHOLDER_DISCOVERY_HOST = 'example.com';
+
+function trimTrailingSlashes(url: string): string {
+  return url.replace(/\/+$/, '');
+}
+
+/**
+ * Build the metadata URL of one base address.
+ *
+ * Args:
+ *   base: Base URL of the authorization server, possibly unset.
+ *
+ * Returns:
+ *   The well-known URL, or undefined when there is no base to build it from.
+ *     An unset base must never produce `undefined/.well-known/...`: that string
+ *     is not a URL, and the request built from it fails somewhere far from the
+ *     missing variable that caused it.
+ */
+function wellKnownUrl(base: string | undefined): string | undefined {
+  const trimmed = base?.trim();
+  return trimmed ? `${trimTrailingSlashes(trimmed)}${DISCOVERY_PATH}` : undefined;
+}
+
+/**
+ * Tell whether server-side requests must use the mail server's container,
+ * loopback or address instead of the hostname browsers use.
+ *
+ * Args:
+ *   baseUrl: STALWART_BASE_URL as configured.
+ */
+function isInternalBaseUrl(baseUrl: string): boolean {
+  return baseUrl.includes('stalwart') ||
+    baseUrl.includes('localhost') ||
+    baseUrl.includes('127.0.0.1') ||
+    /^http:\/\/\d+\.\d+\.\d+\.\d+/.test(baseUrl);
+}
+
+/**
+ * Resolve the discovery URLs every server-side OAuth flow has to share.
+ *
+ * Authorize, callback and logout all fetch the same metadata document and then
+ * post to the endpoints it names. Resolving the URL per route let them drift:
+ * one ignored OAUTH_DISCOVERY_URL, another read a variable that does not exist,
+ * and a third built its URL from an unset base. One function keeps them
+ * fetching the same document.
+ *
+ * Args:
+ *   env: Environment to read, so that tests and callers can resolve against
+ *     something other than the process environment. Read on every call, not at
+ *     module load, because the routes are imported before the environment is
+ *     finalised in tests and in workers that reload configuration.
+ *
+ * Returns:
+ *   Candidate URLs, most preferred first and de-duplicated. Empty when neither
+ *   OAUTH_DISCOVERY_URL nor a base URL is configured.
+ */
+export function resolveOAuthDiscoveryUrls(
+  env: Record<string, string | undefined> = process.env
+): string[] {
+  const explicit = env.OAUTH_DISCOVERY_URL?.trim();
+  const baseUrl = env.STALWART_BASE_URL?.trim();
+  const publicWellKnown = wellKnownUrl(env.STALWART_PUBLIC_URL);
+
+  const candidates = [
+    explicit && !explicit.includes(PLACEHOLDER_DISCOVERY_HOST)
+      ? trimTrailingSlashes(explicit)
+      : undefined,
+    // Server-side requests reach the mail server over its internal address when
+    // one is configured, and over the public hostname otherwise.
+    baseUrl && isInternalBaseUrl(baseUrl) ? wellKnownUrl(baseUrl) : publicWellKnown,
+    // Last resort: the public document, so an unreachable internal address
+    // still resolves when the deployment publishes metadata publicly.
+    publicWellKnown,
+  ];
+
+  return Array.from(new Set(candidates.filter((url): url is string => Boolean(url))));
+}
+
 export interface OAuthDiscoveryResponse {
   issuer: string;
   device_authorization_endpoint?: string;
@@ -134,6 +219,7 @@ export class OAuthDiscovery {
           token_endpoint: normalizeUrl(data.token_endpoint) || data.token_endpoint,
           authorization_endpoint: normalizeUrl(data.authorization_endpoint),
           introspection_endpoint: normalizeUrl(data.introspection_endpoint),
+          revocation_endpoint: normalizeUrl(data.revocation_endpoint),
         };
       }
 

@@ -26,13 +26,17 @@ vi.mock('@/lib/oauth-state-cookie', () => ({
   clearOAuthStateCookie: vi.fn(),
 }));
 
-vi.mock('@/lib/oauth-discovery', () => ({
-  OAuthDiscovery: class {
-    async discover() {
-      return { token_endpoint: 'https://idp.example.test/token' };
-    }
-  },
-}));
+vi.mock('@/lib/oauth-discovery', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/oauth-discovery')>();
+  return {
+    ...actual,
+    OAuthDiscovery: class {
+      async discover() {
+        return { token_endpoint: 'https://idp.example.test/token' };
+      }
+    },
+  };
+});
 
 vi.mock('@/lib/oauth-token-store', () => ({
   withAccountTokenLock: async (_accountId: string, fn: () => Promise<unknown>) => fn(),

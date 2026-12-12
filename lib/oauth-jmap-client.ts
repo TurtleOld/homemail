@@ -29,6 +29,22 @@ function isPermanentGrantFailure(error: Error): boolean {
   return /invalid_grant|invalid_token|invalid_client|unauthorized_client/i.test(error.message);
 }
 
+/**
+ * Forget the recorded refresh failure of an account.
+ *
+ * The cooldown outlives the grant it was recorded for: once the user signs in
+ * again the stored refresh token is valid, but every poll handled by this
+ * worker would keep throwing the cached error until the cooldown ran out.
+ * Sign-in calls this when it stores the new token. Only this worker's map is
+ * cleared, since each Next.js worker keeps its own.
+ *
+ * Args:
+ *   accountId: Account whose recorded failure is dropped.
+ */
+export function clearRefreshFailureCache(accountId: string): void {
+  refreshFailureCache.delete(accountId);
+}
+
 // Requests to the authorization server run inside withAccountTokenLock, whose
 // own timeout is 5s: a hung endpoint must give up first so the lock is released
 // normally instead of being reported as a lock timeout.
