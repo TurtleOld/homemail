@@ -26,7 +26,6 @@ vi.mock('@/lib/hooks', () => ({
 
 vi.mock('../attachment-preview', () => ({ AttachmentPreview: () => null }));
 vi.mock('../message-translator', () => ({ MessageTranslator: () => null }));
-vi.mock('../delivery-tracking', () => ({ DeliveryTracking: () => null }));
 
 vi.mock('sonner', () => ({
   toast: {
@@ -156,6 +155,23 @@ describe('MessageViewer behaviour', () => {
       expect(toastError).toHaveBeenCalledWith('markReadError');
     });
     expect(onMarkRead).not.toHaveBeenCalled();
+  });
+
+  it('does not request delivery tracking or render an empty footer separator', async () => {
+    const fetchMock = vi.fn(async (_url: string) => ({ ok: true, status: 200, json: async () => [] }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const { container } = renderViewer(
+      <MessageViewer message={detail()} showReplyActions={false} />
+    );
+
+    await waitFor(() => {
+      expect(fetchMock.mock.calls.some(([url]) => String(url) === '/api/mail/labels')).toBe(true);
+    });
+    expect(
+      fetchMock.mock.calls.some(([url]) => String(url).includes('/api/mail/delivery'))
+    ).toBe(false);
+    expect(container.querySelector('.border-t')).toBeNull();
   });
 
   it('re-renders the message frame when the document switches to dark mode', async () => {

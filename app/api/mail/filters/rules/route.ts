@@ -3,15 +3,7 @@ import { z } from 'zod';
 import { getSession } from '@/lib/session';
 import type { AutoSortRule, FilterGroup } from '@/lib/types';
 import { addJob } from '@/lib/filter-job-queue';
-import { syncRulesToSieve } from '@/lib/sync-rules-to-sieve';
 import { loadRules, updateRules } from '@/lib/filter-rules-store';
-
-function triggerSieveSync(accountId: string): void {
-  // Fire-and-forget: call syncRulesToSieve directly (no HTTP round-trip needed).
-  syncRulesToSieve(accountId).catch((err) => {
-    console.error('[filter-rules] Background Sieve sync failed:', err);
-  });
-}
 
 const filterConditionSchema = z.object({
   field: z.enum([
@@ -175,9 +167,6 @@ export async function POST(request: NextRequest) {
       }
     }
 
-    // Sync updated rules to Sieve script on the mail server (fire-and-forget)
-    triggerSieveSync(session.accountId);
-
     return NextResponse.json(rule);
   } catch (error) {
     if (error instanceof z.ZodError) {
@@ -215,9 +204,6 @@ export async function DELETE(request: NextRequest) {
     if (!removed) {
       return NextResponse.json({ error: 'Rule not found' }, { status: 404 });
     }
-
-    // Sync updated rules to Sieve script on the mail server (fire-and-forget)
-    triggerSieveSync(session.accountId);
 
     return NextResponse.json({ success: true });
   } catch (error) {

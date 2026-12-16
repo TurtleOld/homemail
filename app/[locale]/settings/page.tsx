@@ -862,14 +862,6 @@ async function deleteFilterRule(ruleId: string): Promise<void> {
   }
 }
 
-async function syncRulesToSieve(): Promise<void> {
-  const res = await fetch('/api/mail/filters/rules/sync-sieve', { method: 'POST' });
-  if (!res.ok) {
-    const body = await res.json().catch(() => ({}));
-    throw new Error(body.message || 'Failed to synchronize rules');
-  }
-}
-
 async function getRuleJobStatus(ruleId: string): Promise<FilterJob | null> {
   const res = await fetch(`/api/mail/filters/rules/jobs?ruleId=${encodeURIComponent(ruleId)}`);
   if (res.status === 404) {
@@ -920,7 +912,6 @@ function FiltersTab() {
   const [newFilterQuery, setNewFilterQuery] = useState('');
   const [ruleEditorOpen, setRuleEditorOpen] = useState(false);
   const [editingRule, setEditingRule] = useState<AutoSortRule | undefined>();
-  const [isSyncingSieve, setIsSyncingSieve] = useState(false);
   const [isResettingProcessed, setIsResettingProcessed] = useState(false);
   const { data: filters = [], isLoading: filtersLoading, error: filtersError, refetch: refetchFilters } = useQuery({
     queryKey: ['saved-filters'],
@@ -1169,26 +1160,6 @@ function FiltersTab() {
           <Button
             variant="outline"
             size="sm"
-            disabled={isSyncingSieve}
-            onClick={async () => {
-              setIsSyncingSieve(true);
-              try {
-                await syncRulesToSieve();
-                queryClient.invalidateQueries({ queryKey: ['sieve-scripts'] });
-                toast.success(t('syncSuccess'));
-              } catch {
-                toast.error(t('syncError'));
-              } finally {
-                setIsSyncingSieve(false);
-              }
-            }}
-          >
-            <Code2 className="h-4 w-4 mr-2" />
-            {isSyncingSieve ? t('syncing') : t('syncSieve')}
-          </Button>
-          <Button
-            variant="outline"
-            size="sm"
             disabled={isResettingProcessed}
             onClick={async () => {
               setIsResettingProcessed(true);
@@ -1285,12 +1256,11 @@ function FiltersTab() {
               ? await saveFilterRule({ ...ruleData, id: editingRule.id })
               : await saveFilterRule(ruleData);
             queryClient.invalidateQueries({ queryKey: ['filter-rules'] });
-            queryClient.invalidateQueries({ queryKey: ['sieve-scripts'] });
 
             if (rule.applyToExisting) {
               toast.success(t('ruleSavedBackground'));
             } else {
-              toast.success(t('ruleSavedSieve'));
+              toast.success(t('ruleSaved'));
             }
           } catch {
             toast.error(t('ruleSaveError'));

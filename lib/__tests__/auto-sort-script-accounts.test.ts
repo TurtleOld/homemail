@@ -45,6 +45,7 @@ import { OAuthReauthorizationRequiredError } from '@/lib/oauth-errors';
 describe('auto-sort sweep account discovery', () => {
   beforeEach(() => {
     vi.resetAllMocks();
+    globalThis.__legacyAutoSortSieveConfirmedAccounts = undefined;
     (globalThis as { __autoSortPausedAccounts?: Map<string, number> }).__autoSortPausedAccounts =
       new Map();
     mocks.readStorage.mockResolvedValue([{ id: 'legacy@example.test' }]);
@@ -127,6 +128,34 @@ describe('auto-sort sweep account discovery', () => {
 
     expect(mocks.getMailProviderForAccount).toHaveBeenCalledTimes(1);
     expect(mocks.getMailProviderForAccount).toHaveBeenCalledWith('active@example.test');
+  });
+
+  it('skips sorting an account until legacy Sieve cleanup is confirmed and retries on the next scan', async () => {
+    mocks.loadTokens.mockResolvedValue(
+      new Map([['guarded@example.test', { accessToken: 'token', tokenType: 'Bearer' }]])
+    );
+    const getSieveScriptsWithState = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('JMAP temporarily unavailable'))
+      .mockResolvedValueOnce({ scripts: [], state: 'state-1' });
+    const getFolders = vi.fn().mockResolvedValue([]);
+    mocks.loadRules.mockResolvedValue([
+      { id: 'rule-1', name: 'Rule', enabled: true, conditions: { logic: 'AND', conditions: [] }, actions: [] },
+    ]);
+    mocks.getMailProviderForAccount.mockReturnValue({
+      getFolders,
+      getSieveScriptsWithState,
+      deleteSieveScript: vi.fn(),
+    });
+
+    await processAutoSortRules();
+
+    expect(getFolders).not.toHaveBeenCalled();
+
+    await processAutoSortRules();
+
+    expect(getSieveScriptsWithState).toHaveBeenCalledTimes(2);
+    expect(getFolders).toHaveBeenCalledWith('guarded@example.test');
   });
 
   it('pauses an account whose sweep is rejected for reauthorization', async () => {

@@ -10,8 +10,6 @@ const mocks = vi.hoisted(() => ({
   getAttachment: vi.fn(),
   getAttachmentStream: vi.fn(),
   updateScheduledMessages: vi.fn(),
-  writeStorage: vi.fn(),
-  loggerError: vi.fn(),
   checkRateLimit: vi.fn(),
 }));
 
@@ -32,13 +30,11 @@ vi.mock('@/lib/security-logger', () => ({
   SecurityLogger: { logSuspiciousActivity: vi.fn() },
 }));
 vi.mock('@/lib/storage', () => ({
-  writeStorage: mocks.writeStorage,
-  readStorage: vi.fn(),
   encryptData: (value: string) => value,
   decryptData: (value: string) => value,
 }));
 vi.mock('@/lib/logger', () => ({
-  logger: { error: mocks.loggerError, info: vi.fn(), warn: vi.fn() },
+  logger: { error: vi.fn(), info: vi.fn(), warn: vi.fn() },
 }));
 vi.mock('@/lib/scheduled-messages', () => ({
   updateScheduledMessages: mocks.updateScheduledMessages,
@@ -140,25 +136,6 @@ describe('mail send route', () => {
     );
   });
 
-  it('confirms the send when delivery tracking cannot be saved', async () => {
-    mocks.writeStorage.mockRejectedValue(new Error('storage is read-only'));
-
-    const response = await POST(sendRequest({
-      to: ['recipient@example.test'],
-      subject: 'Hello',
-      html: '<p>Body</p>',
-      requestReadReceipt: true,
-    }));
-
-    expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({ success: true, messageId: 'sent-message-id' });
-    expect(mocks.sendMessage).toHaveBeenCalledOnce();
-    expect(mocks.loggerError).toHaveBeenCalledWith(
-      expect.stringContaining('delivery tracking'),
-      expect.any(Error)
-    );
-  });
-
   it('warns when the message was sent but could not be moved to Sent', async () => {
     mocks.sendMessage.mockResolvedValue({
       messageId: 'sent-message-id',
@@ -191,7 +168,6 @@ describe('mail send route', () => {
 
     expect(response.status).toBe(500);
     expect(await response.json()).toEqual({ error: 'Internal server error' });
-    expect(mocks.writeStorage).not.toHaveBeenCalled();
   });
 
   it('returns validation issues as details for an invalid body', async () => {

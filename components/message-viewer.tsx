@@ -41,7 +41,6 @@ import {
 } from '@/components/ui/dropdown-menu';
 import { AttachmentPreview } from '@/components/attachment-preview';
 import { MessageTranslator } from '@/components/message-translator';
-import { DeliveryTracking } from '@/components/delivery-tracking';
 import { useTranslations } from 'next-intl';
 import { cn } from '@/lib/utils';
 import { DEFAULT_ACCENT_HEX } from '@/lib/theme-colors';
@@ -862,11 +861,6 @@ export function MessageViewer({
               }
               originalHtml={message.body.html}
             />
-          </div>
-        )}
-        {message && (
-          <div className="border-t border-border p-4">
-            <DeliveryTracking messageId={message.id} />
           </div>
         )}
         {inlineComposer}

@@ -4,9 +4,9 @@
 
 Auto-sort rules evaluate saved conditions against messages and apply actions such
 as moving a message to a folder, marking it read, marking it important, or
-labelling it. All rule matching goes through a single engine
-(`lib/apply-auto-sort-rules.ts`), and rules are also converted into a managed
-Sieve script where Sieve can express the condition and action.
+labelling it. All rule matching and actions go through a single engine
+(`lib/apply-auto-sort-rules.ts`). Rules never generate or activate a Sieve
+script.
 
 Background processing is built into the HomeMail server process:
 
@@ -48,19 +48,12 @@ message detail when the list item does not contain those fields:
 The daemon and periodic scan process all non-system folders, skipping `sent`,
 `trash`, `drafts`, and folders whose name looks like a deleted-items folder.
 
-### Sieve synchronisation
+### Legacy Sieve script cleanup
 
-Saving rules triggers a best-effort sync to a managed Sieve script on the mail
-server. Sieve conversion supports:
-
-- fields: `from`, `to`, `cc`, `bcc`, `subject`, and `size`;
-- actions: move/fileinto, mark read, mark important, delete (when the trash
-  folder is known), and forward.
-
-Rules or actions that Sieve cannot express (`body`, `date`, `tags`, `folder`,
-`status`, `messageId`, `attachment`, `filename`, `label`, `autoArchive`,
-`autoDelete`, `autoReply`) are left to the JavaScript daemon, which still sees
-them. Manual sync is available through `POST /api/mail/filters/rules/sync-sieve`.
+Older installations had HomeMail activate a `mailclient-auto-sort` Sieve script.
+On startup the daemon removes that script only when it is the active script
+and its content proves HomeMail generated it, leaving every other Sieve script
+untouched.
 
 ## Triggering and Managing Runs
 
@@ -113,8 +106,7 @@ Useful log prefixes:
 
 - `[auto-sort]` — periodic/manual full sweeps;
 - `[auto-sort-daemon]` — watchers, event queues, and background jobs;
-- `[apply-auto-sort-rules]` — matching and body checks;
-- `[sync-sieve]` — Sieve script synchronisation.
+- `[apply-auto-sort-rules]` — matching and body checks.
 
 In Docker: `docker compose -f docker-compose.production.yml logs -f webmail`.
 

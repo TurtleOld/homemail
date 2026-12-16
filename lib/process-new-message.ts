@@ -3,6 +3,7 @@ import { checkMessageMatchesRule, applyRuleActions } from './apply-auto-sort-rul
 import { loadRules } from './filter-rules-store';
 import type { MailProvider } from '@/providers/mail-provider';
 import { OAuthReauthorizationRequiredError } from '@/lib/oauth-errors';
+import { ensureLegacyAutoSortSieveCleanup } from '@/lib/legacy-auto-sort-sieve';
 
 const EXCLUDED_FOLDER_ROLES = new Set(['sent', 'trash', 'drafts']);
 
@@ -58,6 +59,10 @@ export async function processNewMessage(
     }
     const role = await getFolderRole(provider, accountId, folderId);
     if (role && EXCLUDED_FOLDER_ROLES.has(role)) {
+      return;
+    }
+
+    if (!(await ensureLegacyAutoSortSieveCleanup(accountId, provider))) {
       return;
     }
 

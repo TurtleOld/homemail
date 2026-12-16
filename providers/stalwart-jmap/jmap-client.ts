@@ -1867,7 +1867,7 @@ export class JMAPClient {
     return scripts;
   }
 
-  private async getSieveScriptsWithState(accountId?: string): Promise<{
+  async getSieveScriptsWithState(accountId?: string): Promise<{
     scripts: Array<{ id: string; name: string | null; blobId: string; isActive: boolean }>;
     state?: string;
   }> {
@@ -1969,17 +1969,29 @@ export class JMAPClient {
     return { id: created.id, blobId };
   }
 
-  async deleteSieveScript(id: string, accountId?: string): Promise<void> {
+  async deleteSieveScript(
+    id: string,
+    accountId?: string,
+    options: { state?: string } = {}
+  ): Promise<void> {
     const targetAccountId = accountId || this.accountId;
 
     // RFC 9661: an active script must be deactivated before it can be destroyed,
     // but deactivating when the target is inactive would silently disable the
-    // user's current active script. `ifInState` guards the deactivation against
-    // another session activating a different script between the read and the set.
-    const { scripts, state } = await this.getSieveScriptsWithState(targetAccountId);
-    const target = scripts.find((script) => script.id === id);
+    // user's current active script. `ifInState` guards every step against
+    // another session changing the active script between the operations.
+    let state = options.state;
+    let targetIsActive = state !== undefined;
 
-    if (target?.isActive) {
+    if (state === undefined) {
+      const listed = await this.getSieveScriptsWithState(targetAccountId);
+      state = listed.state;
+      targetIsActive = listed.scripts.find((script) => script.id === id)?.isActive === true;
+    }
+
+    let ifInState = state;
+
+    if (targetIsActive) {
       const deactivateResponse = await this.requestWithUsing(
         [
           [
@@ -2004,11 +2016,23 @@ export class JMAPClient {
       if (deactivateResult[0] !== 'SieveScript/set') {
         throw new Error('Invalid SieveScript/set deactivate response');
       }
+      const deactivated = deactivateResult[1] as { newState?: string };
+      ifInState = typeof deactivated.newState === 'string' ? deactivated.newState : undefined;
     }
 
     // Step 2: destroy
     const response = await this.requestWithUsing(
-      [['SieveScript/set', { accountId: targetAccountId, destroy: [id] }, '0']],
+      [
+        [
+          'SieveScript/set',
+          {
+            accountId: targetAccountId,
+            destroy: [id],
+            ...(ifInState ? { ifInState } : {}),
+          },
+          '0',
+        ],
+      ],
       this.SIEVE_USING
     );
     const res = response.methodResponses[0];

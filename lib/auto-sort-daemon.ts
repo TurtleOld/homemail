@@ -9,7 +9,7 @@ import {
   pauseAutoSortAccount,
   resumeAutoSortAccount,
 } from '@/lib/auto-sort-pause';
-import { claimNextPendingJob, markJobCompleted, markJobFailed, cleanupOldJobs, resetStuckProcessingJobs, type FilterJob } from '@/lib/filter-job-queue';
+import { claimNextPendingJob, markJobCompleted, markJobFailed, updateJob, cleanupOldJobs, resetStuckProcessingJobs, type FilterJob } from '@/lib/filter-job-queue';
 import { readStorage, writeStorage, withStorageLock } from '@/lib/storage';
 import { loadRules } from '@/lib/filter-rules-store';
 import type { AutoSortRule, FilterGroup } from '@/lib/types';
@@ -17,6 +17,7 @@ import { checkMessageMatchesRule, applyRuleActions } from '@/lib/apply-auto-sort
 import type { MailProvider } from '@/providers/mail-provider';
 import type { Folder } from '@/lib/types';
 import { logger } from '@/lib/logger';
+import { ensureLegacyAutoSortSieveCleanup } from '@/lib/legacy-auto-sort-sieve';
 
 type Unsubscribe = () => void;
 
@@ -610,11 +611,24 @@ async function scanMatchingMessages(
   return { matchesByFolder, totalProcessed };
 }
 
+const JOB_DEFER_RETRY_MS = 30_000;
+
 async function processApplyJob(jobId: string, accountId: string, ruleId: string): Promise<void> {
   logger.debug(`[auto-sort-daemon] Processing filter job ${jobId} for rule ${ruleId}`);
 
   try {
     const provider = getMailProviderForAccount(accountId);
+    if (!(await ensureLegacyAutoSortSieveCleanup(accountId, provider))) {
+      logger.warn(
+        `[auto-sort-daemon] Deferring job ${jobId}: legacy Sieve cleanup is not confirmed for ${accountId}`
+      );
+      await updateJob(jobId, {
+        status: 'pending',
+        startedAt: undefined,
+        nextRetryAt: Date.now() + JOB_DEFER_RETRY_MS,
+      });
+      return;
+    }
 
     const rules = (await loadRules(accountId)).filter((r) => r.enabled);
     const rule = rules.find((r) => r.id === ruleId);
@@ -1087,6 +1101,17 @@ async function startWatchingAccount(accountId: string): Promise<void> {
   const daemonStartedAt = Date.now();
 
   const provider = getMailProviderForAccount(accountId);
+
+  if (!(await ensureLegacyAutoSortSieveCleanup(accountId, provider))) {
+    logger.warn(
+      '[auto-sort-daemon] Waiting for legacy auto-sort Sieve cleanup before watching account:',
+      accountId
+    );
+    return;
+  }
+  if (!isCurrentGeneration()) {
+    return;
+  }
 
   await loadFolderCache(accountId, provider);
   if (!isCurrentGeneration()) {

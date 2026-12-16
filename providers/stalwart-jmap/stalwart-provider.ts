@@ -3717,15 +3717,14 @@ export class StalwartJMAPProvider implements MailProvider {
 
   // ── Sieve script management (RFC 9661) ────────────────────────────────────
 
-  async getSieveScripts(
-    accountId: string,
-    options: { includeContent?: boolean } = {}
+  private async attachSieveScriptContent(
+    client: JMAPClient,
+    sieveAccountId: string,
+    scripts: Array<{ id: string; name: string | null; blobId: string; isActive: boolean }>,
+    includeContent: boolean,
+    failOnContentError = false
   ): Promise<import('@/lib/types').SieveScript[]> {
-    const client = await this.getClient(accountId);
-    const session = await client.getSession();
-    const sieveAccountId = resolveActualAccountId(session, accountId);
-    const scripts = await client.getSieveScripts(sieveAccountId);
-    if (options.includeContent === false) {
+    if (!includeContent) {
       return scripts.map((s) => ({
         id: s.id,
         name: s.name,
@@ -3738,12 +3737,58 @@ export class StalwartJMAPProvider implements MailProvider {
         let content: string | undefined;
         try {
           content = await client.getSieveScriptContent(s.blobId, sieveAccountId);
-        } catch {
-          // Non-fatal: content may be unavailable; editor will show empty
+        } catch (error) {
+          // Non-fatal for the editor, which can show an empty body; callers
+          // that must verify script contents need the failure to retry later.
+          if (failOnContentError) {
+            throw error;
+          }
         }
         return { id: s.id, name: s.name, blobId: s.blobId, isActive: s.isActive, content };
       })
     );
+  }
+
+  async getSieveScripts(
+    accountId: string,
+    options: { includeContent?: boolean } = {}
+  ): Promise<import('@/lib/types').SieveScript[]> {
+    const client = await this.getClient(accountId);
+    const session = await client.getSession();
+    const sieveAccountId = resolveActualAccountId(session, accountId);
+    const scripts = await client.getSieveScripts(sieveAccountId);
+    return this.attachSieveScriptContent(
+      client,
+      sieveAccountId,
+      scripts,
+      options.includeContent !== false
+    );
+  }
+
+  async getSieveScriptsWithState(
+    accountId: string,
+    options: { includeContent?: boolean } = {}
+  ): Promise<{ scripts: import('@/lib/types').SieveScript[]; state?: string }> {
+    const client = await this.getClient(accountId);
+    const session = await client.getSession();
+    const sieveAccountId = resolveActualAccountId(session, accountId);
+    const { scripts, state } = await client.getSieveScriptsWithState(sieveAccountId);
+    return {
+      scripts: await this.attachSieveScriptContent(
+        client,
+        sieveAccountId,
+        scripts,
+        options.includeContent !== false,
+        true
+      ),
+      state,
+    };
+  }
+
+  async getSieveScriptContent(blobId: string, accountId: string): Promise<string> {
+    const client = await this.getClient(accountId);
+    const session = await client.getSession();
+    return client.getSieveScriptContent(blobId, resolveActualAccountId(session, accountId));
   }
 
   async createOrUpdateSieveScript(params: {
@@ -3761,10 +3806,17 @@ export class StalwartJMAPProvider implements MailProvider {
     });
   }
 
-  async deleteSieveScript(id: string, accountId: string): Promise<void> {
+  async deleteSieveScript(
+    id: string,
+    accountId: string,
+    options: { state?: string } = {}
+  ): Promise<void> {
     const client = await this.getClient(accountId);
     const session = await client.getSession();
-    return client.deleteSieveScript(id, resolveActualAccountId(session, accountId));
+    const actualAccountId = resolveActualAccountId(session, accountId);
+    return options.state
+      ? client.deleteSieveScript(id, actualAccountId, options)
+      : client.deleteSieveScript(id, actualAccountId);
   }
 
   async validateSieveScript(

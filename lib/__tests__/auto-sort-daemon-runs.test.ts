@@ -22,6 +22,7 @@ const mocks = vi.hoisted(() => ({
   claimNextPendingJob: vi.fn(),
   markJobCompleted: vi.fn(),
   markJobFailed: vi.fn(),
+  updateJob: vi.fn(),
   cleanupOldJobs: vi.fn(),
   resetStuckProcessingJobs: vi.fn(),
   loadRules: vi.fn(),
@@ -49,6 +50,7 @@ vi.mock('@/lib/filter-job-queue', () => ({
   claimNextPendingJob: mocks.claimNextPendingJob,
   markJobCompleted: mocks.markJobCompleted,
   markJobFailed: mocks.markJobFailed,
+  updateJob: mocks.updateJob,
   cleanupOldJobs: mocks.cleanupOldJobs,
   resetStuckProcessingJobs: mocks.resetStuckProcessingJobs,
 }));
@@ -103,6 +105,7 @@ beforeEach(() => {
   globalThis.__autoSortDaemonSpilledBacklog = new Set();
   globalThis.__autoSortDaemonQueueTokens = new Map();
   globalThis.__autoSortDaemonAccountGenerations = new Map();
+  globalThis.__legacyAutoSortSieveConfirmedAccounts = undefined;
   (globalThis as { __autoSortPausedAccounts?: Map<string, number> }).__autoSortPausedAccounts =
     new Map();
 
@@ -148,6 +151,7 @@ beforeEach(() => {
   mocks.processNewMessage.mockResolvedValue(undefined);
   mocks.sendPushNotification.mockResolvedValue(undefined);
   mocks.claimNextPendingJob.mockResolvedValue(undefined);
+  mocks.updateJob.mockResolvedValue(undefined);
   mocks.cleanupOldJobs.mockResolvedValue(undefined);
   mocks.resetStuckProcessingJobs.mockResolvedValue(0);
   mocks.loadRules.mockResolvedValue([]);
@@ -173,6 +177,7 @@ afterEach(() => {
   globalThis.__autoSortDaemonSpilledBacklog = undefined;
   globalThis.__autoSortDaemonQueueTokens = undefined;
   globalThis.__autoSortDaemonAccountGenerations = undefined;
+  globalThis.__legacyAutoSortSieveConfirmedAccounts = undefined;
   (globalThis as { __autoSortPausedAccounts?: Map<string, number> }).__autoSortPausedAccounts =
     undefined;
 });
@@ -242,6 +247,41 @@ describe('auto-sort daemon periodic runs', () => {
     expect(mocks.markJobFailed).toHaveBeenCalledWith('job-fail', 'Failed to process filter job');
   });
 
+
+  it('defers an apply job back to pending while legacy Sieve cleanup is unconfirmed', async () => {
+    mocks.claimNextPendingJob.mockResolvedValueOnce({
+      id: 'job-deferred',
+      accountId: 'acc-1',
+      mode: 'apply',
+      ruleId: 'rule-1',
+      status: 'processing',
+      createdAt: new Date(0),
+    });
+    mocks.getProviderForAccount.mockReturnValue({
+      subscribeToUpdates: mocks.subscribeToUpdates,
+      getFolders: mocks.getFolders,
+      getAccount: mocks.getAccount,
+      getMessage: mocks.getMessage,
+      getSieveScriptsWithState: vi.fn().mockRejectedValue(new Error('JMAP temporarily unavailable')),
+      deleteSieveScript: vi.fn(),
+    });
+
+    const beforeDefer = Date.now();
+    await startAutoSortDaemon();
+    await vi.advanceTimersByTimeAsync(10);
+
+    expect(mocks.updateJob).toHaveBeenCalledWith(
+      'job-deferred',
+      expect.objectContaining({ status: 'pending', startedAt: undefined })
+    );
+    const deferredUpdate = mocks.updateJob.mock.calls.find(([jobId]) => jobId === 'job-deferred')?.[1] as
+      | { nextRetryAt?: number }
+      | undefined;
+    expect(deferredUpdate?.nextRetryAt).toBeGreaterThanOrEqual(beforeDefer + 30_000);
+    expect(deferredUpdate?.nextRetryAt).toBeLessThanOrEqual(beforeDefer + 30_000 + 10);
+    expect(mocks.markJobFailed).not.toHaveBeenCalled();
+    expect(mocks.markJobCompleted).not.toHaveBeenCalled();
+  });
 
   it('fails a manual job instead of completing it when an action needs reauthorization', async () => {
     mocks.claimNextPendingJob.mockResolvedValueOnce({

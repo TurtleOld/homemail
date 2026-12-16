@@ -317,26 +317,6 @@ export type EmailSubscription = {
   updatedAt: Date;
 };
 
-export type DeliveryStatus = 'pending' | 'sent' | 'delivered' | 'read' | 'failed';
-
-export type DeliveryTracking = {
-  messageId: string;
-  status: DeliveryStatus;
-  sentAt: Date;
-  deliveredAt?: Date;
-  readAt?: Date;
-  failedAt?: Date;
-  failureReason?: string;
-  recipients: Array<{
-    email: string;
-    status: DeliveryStatus;
-    deliveredAt?: Date;
-    readAt?: Date;
-  }>;
-  createdAt: Date;
-  updatedAt: Date;
-};
-
 export type MessageFilter = {
   filterGroup?: FilterGroup;
   quickFilter?: QuickFilterType;

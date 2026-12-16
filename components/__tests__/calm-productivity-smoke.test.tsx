@@ -113,10 +113,6 @@ vi.mock('../message-translator', () => ({
   MessageTranslator: () => null,
 }));
 
-vi.mock('../delivery-tracking', () => ({
-  DeliveryTracking: () => null,
-}));
-
 vi.mock('sonner', () => ({
   toast: {
     success: vi.fn(),
