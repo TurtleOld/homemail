@@ -1,328 +1,161 @@
-# Auto-Sort Filter Guide
+# Auto-Sort Rules Guide
 
 ## Overview
 
-The auto-sort filter system has been fixed to address two main issues:
+Auto-sort rules evaluate saved conditions against messages and apply actions such
+as moving a message to a folder, marking it read, marking it important, or
+labelling it. All rule matching goes through a single engine
+(`lib/apply-auto-sort-rules.ts`), and rules are also converted into a managed
+Sieve script where Sieve can express the condition and action.
 
-1. **Background Processing**: Auto-sort rules now work even when the client is closed
-2. **Body Matching**: Improved reliability when matching text in email bodies (e.g., `body:HomeNAS`)
+Background processing is built into the HomeMail server process:
 
-## What Was Fixed
+- `instrumentation.ts` starts the in-process daemon (`lib/auto-sort-daemon.ts`)
+  on every Node.js server boot; the `/api/health` handler also calls
+  `startAutoSortDaemon()` as a fallback.
+- The daemon watches every account with an OAuth token, reacts to new-message
+  events from the mail provider, and polls the background job queue every
+  10 seconds.
+- A periodic full scan runs `scripts/process-auto-sort-rules.ts` over all
+  authorised accounts: first about two minutes after startup, then every
+  10 minutes.
+- The list of watched accounts is refreshed every 60 seconds from the OAuth
+  token store.
 
-### 1. Background Processing
+No cron job, sidecar container, or `npm run auto-sort && npm start` command is
+required. The standalone script is only a manual one-shot sweep for debugging.
 
-**Problem**: Auto-sort rules only triggered when the SSE (Server-Sent Events) connection was active in the browser. When you closed the client, new emails wouldn't be sorted.
+## How Matching Works
 
-**Solution**: Created a standalone script (`scripts/process-auto-sort-rules.ts`) that can be run independently to process auto-sort rules in the background. This script:
+`lib/apply-auto-sort-rules.ts` implements the shared matcher used by both live
+processing and the background apply/preview jobs.
 
-- Loads all enabled auto-sort rules from `data/filter-rules.json`
-- Checks recent messages (last 7 days) in Inbox and Spam folders
-- Applies matching rules to sort emails
-- Tracks processed messages to avoid re-processing
-- Handles errors gracefully with retry logic
+Supported condition fields include `from`, `to`, `cc`, `bcc`, `subject`, `body`,
+`date`, `size`, `status`, `folder`, `tags`, `messageId`, `attachment`, and
+`filename`; groups combine conditions with `AND` or `OR` and may be nested.
+String comparisons are case-insensitive; `matches` supports `*` and `?`
+wildcards.
 
-### 2. Body Matching Improvements
+`body`, `cc`, and `bcc` conditions need the full message, so the matcher fetches
+message detail when the list item does not contain those fields:
 
-**Problem**: Body matching conditions (like `body:HomeNAS`) were unreliable because:
+- up to 3 attempts with exponential backoff (200 ms, 400 ms, 800 ms);
+- an extra 2-second delay after a `Too Many Requests` response;
+- HTML-only bodies are stripped of `<style>`, `<script>`, and tags to produce
+  plain text;
+- if no body text is available, the message snippet is used as a fallback.
 
-- Only 50ms delay before fetching full message (too short)
-- Failed message fetches would immediately return `false`
-- HTML body content wasn't properly extracted
-- No retry mechanism for failed fetches
+The daemon and periodic scan process all non-system folders, skipping `sent`,
+`trash`, `drafts`, and folders whose name looks like a deleted-items folder.
 
-**Solution**: Enhanced the filter matching logic in `lib/apply-auto-sort-rules.ts`:
+### Sieve synchronisation
 
-- **Retry Logic**: Up to 3 retries with exponential backoff (200ms, 400ms, 800ms)
-- **HTML Processing**: Strips HTML tags from HTML bodies to extract plain text
-- **Better Fallback**: Uses snippet if full message body is unavailable
-- **Detailed Logging**: Extensive console logs for debugging filter matches
-- **Graceful Degradation**: Continues processing even if some parts fail
+Saving rules triggers a best-effort sync to a managed Sieve script on the mail
+server. Sieve conversion supports:
 
-## How to Use
+- fields: `from`, `to`, `cc`, `bcc`, `subject`, and `size`;
+- actions: move/fileinto, mark read, mark important, delete (when the trash
+  folder is known), and forward.
 
-### Manual Trigger (via API)
+Rules or actions that Sieve cannot express (`body`, `date`, `tags`, `folder`,
+`status`, `messageId`, `attachment`, `filename`, `label`, `autoArchive`,
+`autoDelete`, `autoReply`) are left to the JavaScript daemon, which still sees
+them. Manual sync is available through `POST /api/mail/filters/rules/sync-sieve`.
 
-You can manually trigger auto-sort processing through the web interface:
+## Triggering and Managing Runs
 
-```bash
-POST /api/mail/filters/rules/auto-sort/run
-```
+All endpoints require a signed-in session. Mutating requests must include the
+CSRF header `X-CSRF-Token` (see [API.md](./API.md#csrf-protection)).
 
-This will:
-1. Load all enabled auto-sort rules
-2. Process recent messages (last 7 days)
-3. Apply matching rules
-4. Return success status
+- **Apply to existing messages:**
+  `POST /api/mail/filters/rules/apply` with `{ "ruleId": "..." }` queues a
+  background job and returns `{ "queued": true, "jobId": "..." }`.
+- **Preview matches (read-only):**
+  `POST /api/mail/filters/rules/preview` with `{ "conditions": { ... } }` queues
+  a preview job and returns `{ "jobId": "..." }`.
+- **Job status:**
+  `GET /api/mail/filters/rules/jobs?jobId=...` or
+  `GET /api/mail/filters/rules/jobs?ruleId=...`.
+- **Manual full sweep for the signed-in account:**
+  `POST /api/mail/filters/rules/auto-sort/run` starts a background sweep and
+  returns immediately. It is rate-limited to 5 requests per minute by default.
+- **Reset processed-message history:**
+  `POST /api/mail/filters/rules/reset-processed` clears the account's cache so
+  messages can be evaluated again.
 
-### Manual Trigger (via CLI)
-
-Run the auto-sort script directly from the command line:
-
-```bash
-npm run auto-sort
-```
-
-This is useful for:
-- Testing your auto-sort rules
-- Manually processing emails after creating new rules
-- Debugging filter issues
-
-### Automated Processing (Recommended)
-
-For production use, set up a cron job or scheduled task to run auto-sort automatically.
-
-#### Linux/macOS (Cron)
-
-Add to crontab (`crontab -e`):
-
-```bash
-# Run every 5 minutes
-*/5 * * * * cd /path/to/homemail && npm run auto-sort >> /var/log/homemail-autosort.log 2>&1
-
-# Run every 15 minutes
-*/15 * * * * cd /path/to/homemail && npm run auto-sort >> /var/log/homemail-autosort.log 2>&1
-
-# Run every hour
-0 * * * * cd /path/to/homemail && npm run auto-sort >> /var/log/homemail-autosort.log 2>&1
-```
-
-#### Windows (Task Scheduler)
-
-1. Open Task Scheduler
-2. Create a new task:
-   - Trigger: "At 5 minute intervals" (or your preferred frequency)
-   - Action: Start a program
-     - Program: `node`
-     - Arguments: `"C:\Users\alpav\AppData\Roaming\npm\node_modules\npm\bin\npm-cli.js" run auto-sort`
-     - Start in: `c:\Users\alpav\PycharmProjects\homemail`
-
-#### Docker
-
-**Important**: The auto-sort script is now automatically integrated into Docker! When you start the containers using Docker Compose, the auto-sort script will run automatically before the web server starts.
-
-Both `docker-compose.yml` and `docker-compose.production.yml` already include the auto-sort command:
-
-```yaml
-services:
-  webmail:
-    # ... existing config ...
-    command: >
-      sh -c "npm run auto-sort && npm start"
-```
-
-This means:
-- Auto-sort runs automatically on container startup
-- Emails will be processed even without a cron job
-- Perfect for production deployments
-
-**Note**: This runs auto-sort only once at startup. For continuous processing, you still need a cron job or the separate service approach.
-
-For continuous processing in Docker, you can run a separate service:
-
-```yaml
-services:
-  auto-sort:
-    build: .
-    volumes:
-      - ./data:/app/data
-    command: npm run auto-sort
-    restart: always
-```
-
-## Testing Your Filters
-
-### 1. Create a Test Rule
-
-Create an auto-sort rule with a body condition:
-
-```json
-{
-  "name": "Test HomeNAS Filter",
-  "enabled": true,
-  "conditions": {
-    "logic": "AND",
-    "conditions": [
-      {
-        "field": "body",
-        "operator": "contains",
-        "value": "HomeNAS"
-      }
-    ]
-  },
-  "actions": [
-    {
-      "type": "moveToFolder",
-      "folderId": "your-folder-id"
-    }
-  ]
-}
-```
-
-### 2. Run Auto-Sort
+### CLI one-shot sweep
 
 ```bash
 npm run auto-sort
 ```
 
-### 3. Check Logs
+This runs one sweep over all accounts that currently have an OAuth token. Use it
+for debugging or backfilling; it is not required for normal production operation.
 
-Look for detailed output:
+## Processed Message Cache
 
-```
-[auto-sort] Starting auto-sort rules processing
-[auto-sort] Processing account your-account-id
-[auto-sort] No enabled rules for account your-account-id
-[apply-auto-sort-rules] Starting rule check: { ruleName: 'Test HomeNAS Filter', ... }
-[apply-auto-sort-rules] Body check: { hasBody: true, hasText: false, hasHtml: true, ... }
-[apply-auto-sort-rules] Rule check result: { ruleName: 'Test HomeNAS Filter', matches: true }
-[auto-sort] Message message-id matches rule "Test HomeNAS Filter"
-```
+The periodic scan keeps a per-account cache of messages it has already sorted in
+`DATA_DIR`. Entries expire after 30 days and the cache is capped at 10,000 most
+recent messages per account. A message whose rule action was deferred (for
+example, an age-based action that is not due yet) is not cached, so a later
+sweep evaluates it again. Reset the cache from the UI or with the reset endpoint
+when a message should be re-evaluated.
+
+## Storage and Logs
+
+Rules are stored in `DATA_DIR/filter-rules.json` (with a one-time migration of
+legacy rules from `./data/filter-rules.json` when `DATA_DIR` differs). Writes
+are serialised with `<name>.json.lock` files, so HomeMail runs as a single
+instance with one shared `DATA_DIR` (see
+[DEPLOYMENT.md](../DEPLOYMENT.md#ограничения-хранения)).
+
+Useful log prefixes:
+
+- `[auto-sort]` — periodic/manual full sweeps;
+- `[auto-sort-daemon]` — watchers, event queues, and background jobs;
+- `[apply-auto-sort-rules]` — matching and body checks;
+- `[sync-sieve]` — Sieve script synchronisation.
+
+In Docker: `docker compose -f docker-compose.production.yml logs -f webmail`.
 
 ## Troubleshooting
 
-### Filter Not Matching
+### A rule does not match
 
-**Problem**: A rule with `body:HomeNAS` isn't matching emails containing "HomeNAS"
+1. Confirm the rule is enabled and the conditions are valid.
+2. For `body` rules, check that the message detail can be fetched; the guide logs
+   retry attempts and body-check results.
+3. Remember that matching is case-insensitive and folder scans skip `sent`,
+   `trash`, `drafts`, and deleted-items folders.
+4. If the message was already sorted earlier, reset the processed cache and run
+   the rule again.
+5. Check `[apply-auto-sort-rules]` and `[auto-sort-daemon]` logs for OAuth
+   reauthorization pauses or provider errors.
 
-**Solutions**:
+### Too many requests
 
-1. **Check Logs**: Look for the body check output:
-   ```
-   [apply-auto-sort-rules] Body check: { ... }
-   ```
-   This shows what text was extracted and whether it matched.
+The daemon and matcher back off on rate-limit responses: matching waits two
+seconds after `Too Many Requests`, and bulk moves fall back to individual
+requests with delays. Large mailboxes and many enabled rules take longer; narrow
+conditions or run the sweep less often.
 
-2. **Verify Text Extraction**: Check if the email body is being read:
-   - `hasText`: true if plain text body exists
-   - `hasHtml`: true if HTML body exists
-   - `extractedLength`: length of extracted text
+### Messages are processed twice
 
-3. **HTML Stripping**: If the email is HTML only, ensure the stripping logic works:
-   - HTML tags are removed
-   - `<style>` and `<script>` tags are removed
-   - Multiple spaces are collapsed
+The periodic scan skips ids in the per-account processed cache. If a rule was
+changed and should apply again, reset the cache first; messages that were
+deferred are intentionally not cached.
 
-4. **Case Sensitivity**: Matching is case-insensitive, so "homenas" will match "HomeNAS"
+### Auto-sort does not run at all
 
-### Too Many Requests Errors
-
-**Problem**: Getting "Too Many Requests" errors from the email provider
-
-**Solution**: The system now handles rate limits with:
-- Retry logic with exponential backoff
-- Longer delays (2 seconds) on rate limit errors
-- Graceful degradation on failures
-
-### Duplicate Processing
-
-**Problem**: Messages are being processed multiple times
-
-**Solution**: The system now:
-- Tracks processed messages in `data/autoSortProcessedMessages.json`
-- Skips already processed messages
-- Cleans up old entries (older than 30 days)
-- Limits to 10,000 most recent processed messages
-
-### Performance Issues
-
-**Problem**: Auto-sort is taking too long
-
-**Solutions**:
-
-1. **Reduce Frequency**: Run auto-sort less frequently (e.g., every 15-30 minutes instead of every 5)
-2. **Limit Messages**: The script only processes last 7 days, 100 messages per folder
-3. **Optimize Rules**: Reduce the number of enabled rules or make conditions more specific
-
-## Advanced Configuration
-
-### Custom Time Range
-
-Edit `scripts/process-auto-sort-rules.ts` to change the time range:
-
-```typescript
-// Change from 7 days to 30 days
-const thirtyDaysAgo = new Date();
-thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30);
-
-if (messageDate < thirtyDaysAgo) {
-  continue;
-}
-```
-
-### Process Additional Folders
-
-Edit the folder filter to include more folders:
-
-```typescript
-const foldersToCheck = folders.filter((f: Folder) => 
-  f.role === 'inbox' || 
-  f.role === 'spam' ||
-  f.role === 'drafts' || // Add drafts
-  f.name.toLowerCase().includes('important') // Or custom folder names
-);
-```
-
-### Adjust Message Limits
-
-Change how many messages are checked per folder:
-
-```typescript
-const messages = await provider.listMessages(accountId, folder.id, {
-  limit: 200, // Increase from 100
-  sortOrder: 'desc',
-});
-```
-
-## Monitoring
-
-### Log Files
-
-Keep logs for debugging:
-
-```bash
-# Linux/macOS
-tail -f /var/log/homemail-autosort.log
-
-# Windows (PowerShell)
-Get-Content C:\path\to\log.txt -Wait
-```
-
-### Success Metrics
-
-Watch for these log messages:
-
-```
-[auto-sort] Folder inbox: processed 50 messages, matched 3
-[auto-sort] Folder spam: processed 20 messages, matched 1
-[auto-sort] Auto-sort rules processing completed
-```
+Check webmail logs for `[auto-sort-daemon] Starting auto-sort daemon`. The
+daemon needs a Node.js runtime, at least one authorised OAuth account, and a
+writable `DATA_DIR`. If an account's OAuth grant was revoked, the daemon pauses
+that account until the member signs in again through OAuth.
 
 ## Best Practices
 
-1. **Test First**: Always test new rules manually before enabling auto-processing
-2. **Start Small**: Begin with simple rules and a single folder
-3. **Monitor Logs**: Check logs regularly to ensure rules are working as expected
-4. **Backup**: Keep backups of your `data/filter-rules.json` file
-5. **Gradual Rollout**: Start with less frequent runs (hourly) and increase if needed
-6. **Specific Conditions**: Use specific conditions to avoid false positives
-
-## Support
-
-If you encounter issues:
-
-1. Check the logs for detailed error messages
-2. Verify your filter rules in the UI
-3. Test with `npm run auto-sort` manually
-4. Review the body check output to see what text is being matched
-5. Ensure the email provider credentials are valid
-
-## Future Enhancements
-
-Potential improvements for the auto-sort system:
-
-- Web UI for viewing filter match history
-- Real-time filter statistics dashboard
-- Filter rule templates library
-- A/B testing for filter rules
-- Machine learning for automatic rule suggestions
-- Integration with external spam filtering services
+- Test a new rule with the preview or a manual run before enabling it.
+- Use specific conditions and keep the number of enabled rules small.
+- Keep the processed cache intact unless you intentionally want a re-scan.
+- Back up `DATA_DIR` with `npm run backup` (requires `BACKUP_ENCRYPTION_KEY` or
+  `SESSION_SECRET`); rules are included in the local backup.

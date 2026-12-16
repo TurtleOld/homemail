@@ -4,6 +4,12 @@
 
 ### Использование готовых образов из GitHub Container Registry
 
+> ⚠️ Это команда для новой установки. На существующей установке Stalwart 0.15
+> сначала выполните раздел [«Переход с Stalwart 0.15 на 0.16»](#переход-с-stalwart-015-на-016):
+> первый старт 0.16 поверх базы 0.15 безвозвратно удаляет данные. Обновление
+> существующей установки — через `./deploy.sh production` и `docker-compose.migrate.yml`
+> (см. раздел [«Обновление»](#обновление)).
+
 ```bash
 docker compose -f docker-compose.production.yml up -d
 ```
@@ -73,18 +79,44 @@ OAuth-клиент и не заполнены три переменные ниж
 
    `https://<домен>` - адрес, по которому HomeMail открывается в браузере, то есть
    тот, что ведёт на внешний HTTPS-прокси перед Nginx (порт `1080` опубликован только
-   на loopback). Порт `3000` в `.env.production` не указывайте: браузер до контейнера
-   `webmail` не доходит.
+   на loopback). В `NEXT_PUBLIC_APP_URL` и `OAUTH_REDIRECT_URI` не указывайте порт
+   `3000`: браузер до контейнера `webmail` не доходит.
 
    `OAUTH_DISCOVERY_URL` нужен, только если discovery лежит не по адресу
    `<STALWART_PUBLIC_URL>/.well-known/oauth-authorization-server`.
 3. Перенастройте `webmail` (`docker compose -f docker-compose.production.yml up -d`)
    и проверьте вход в браузере до того, как считать установку готовой.
 
+### Переменные окружения
+
+`.env.production` создаётся из `.env.production.example`. Ключевые переменные:
+
+- `STALWART_BASE_URL` — адрес Stalwart для server-side запросов (в compose это
+  `http://stalwart:8080`);
+- `STALWART_PUBLIC_URL` — публичный адрес Stalwart для OAuth discovery;
+- `OAUTH_CLIENT_ID`, `OAUTH_REDIRECT_URI` — параметры OAuth-клиента;
+- `OAUTH_DISCOVERY_URL` — необязателен, нужен только если discovery лежит не по
+  адресу `<STALWART_PUBLIC_URL>/.well-known/oauth-authorization-server`;
+- `NEXT_PUBLIC_APP_URL` — публичный адрес HomeMail;
+- `SESSION_SECRET` — обязательный секрет не короче 32 символов;
+- `BACKUP_ENCRYPTION_KEY` — ключ шифрования резервных копий не короче 32
+  символов (если не задан, `npm run backup` и `npm run restore` используют
+  `SESSION_SECRET`);
+- `USE_HTTPS=true` — включает HSTS и `upgrade-insecure-requests` в CSP, а также
+  Secure-флаг cookies;
+- `TRUST_PROXY=true` — доверять заголовкам `X-Forwarded-*` от reverse proxy;
+- `ALLOWED_ORIGIN_HOSTS` — дополнительные origin-хосты для проверки CSRF/Origin,
+  через запятую;
+- `STALWART_SMTP_HOST`, `STALWART_SMTP_PORT` — нужны только для TCP-проверки
+  доступности SMTP в `/api/mail/status`; `STALWART_SMTP_SECURE` эта проверка не
+  читает; отправка писем идёт через JMAP `EmailSubmission/set`.
+
 ### Порты и маршруты
 
-Внутренний Nginx и административный порт Stalwart опубликованы только на loopback:
-снаружи к ним обращается внешний HTTPS-прокси на том же хосте.
+Внутренний Nginx использует конфигурацию `config/nginx/default.conf`
+(подключается в `docker-compose.production.yml`). Внутренний Nginx и
+административный порт Stalwart опубликованы только на loopback: снаружи к ним
+обращается внешний HTTPS-прокси на том же хосте.
 
 | Порт хоста | Контейнер | Назначение |
 |:---|:---|:---|
@@ -106,8 +138,8 @@ SMTPS. Входящий TCP `25` от чужих серверов проброс
 1025, поэтому без проброса почта извне не придёт.
 
 Веб-клиент обращается к Stalwart по JMAP и отправляет почту через `EmailSubmission/set`,
-поэтому `STALWART_SMTP_PORT=465` и `STALWART_SMTP_SECURE=true` нужны только для проверки
-доступности SMTP в статусе сервисов.
+поэтому `STALWART_SMTP_HOST` и `STALWART_SMTP_PORT` нужны только для TCP-проверки
+доступности SMTP в `/api/mail/status`; `STALWART_SMTP_SECURE` эта проверка не читает.
 
 Внешний HTTPS-прокси должен маршрутизировать:
 
@@ -132,11 +164,12 @@ Nginx принимает `X-Forwarded-Proto` от loopback (`127.0.0.1/32`, `::1
 проверку и приложение увидит `http`.
 
 IP клиента Nginx берёт из `X-Forwarded-For` (модуль `realip`, `real_ip_recursive on`),
-поэтому внешний прокси обязан перезаписывать и этот заголовок - тем же `$remote_addr`,
-что и `X-Forwarded-Proto`, а не `$proxy_add_x_forwarded_for`:
+поэтому внешний прокси обязан перезаписывать оба заголовка, а не добавлять свои через
+`$proxy_add_x_forwarded_for`:
 
 ```nginx
 proxy_set_header X-Forwarded-For $remote_addr;
+proxy_set_header X-Forwarded-Proto $scheme;
 ```
 
 Дописанная цепочка оставляет слева адрес, который клиент прислал сам. Пока клиент
@@ -355,6 +388,7 @@ STALWART_PUBLIC_URL=http://localhost:9080
 OAUTH_CLIENT_ID=mailclient
 OAUTH_REDIRECT_URI=http://localhost:1080/api/auth/oauth/callback
 NEXT_PUBLIC_APP_URL=http://localhost:1080
+TRUST_PROXY=true
 EOF
 printf 'SESSION_SECRET=%s\n' "$(openssl rand -base64 32)" >> .env
 

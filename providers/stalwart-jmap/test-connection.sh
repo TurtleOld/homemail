@@ -9,13 +9,13 @@
 
 set -e
 
-EMAIL=${1:-"admin@example.com"}
-PASSWORD=${2:-"admin123"}
+EMAIL=${1:-""}
+PASSWORD=${2:-""}
 STALWART_URL=${STALWART_BASE_URL:-"https://example.com"}
 
 if [ -z "$STALWART_ACCESS_TOKEN" ] && { [ -z "$1" ] || [ -z "$2" ]; }; then
     echo "Использование: $0 <email> <password> [stalwart_url]"
-    echo "Пример: $0 admin@example.com admin123 https://example.com"
+    echo "Пример: $0 admin@example.com <password> https://example.com"
     echo "        STALWART_ACCESS_TOKEN=<токен> $0"
     exit 1
 fi
