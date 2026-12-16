@@ -10,8 +10,8 @@ services:
       - PORT=3000
       - STALWART_BASE_URL=http://stalwart:8080
       - STALWART_SMTP_HOST=stalwart
-      - STALWART_SMTP_PORT=587
-      - STALWART_SMTP_SECURE=false
+      - STALWART_SMTP_PORT=465
+      - STALWART_SMTP_SECURE=true
     env_file:
       - .env
     volumes:
@@ -26,22 +26,22 @@ services:
       start_period: 60s
 
   stalwart:
-    image: stalwartlabs/stalwart:v0.15.3@sha256:8c977e1dc736f0078179074aa97f46aca6b387692fec09352cf160e9f5010c9c
+    image: stalwartlabs/stalwart:v0.16.27@sha256:c429b311c93db5606598abc1c68225a85a6953183848ae01bee9c6a98885836c
     container_name: homemail-stalwart-dev
     restart: unless-stopped
     ports:
       - '1025:25'
-      - '1143:143'
-      - '9080:8080'
-      - '1587:587'
+      - '1465:465'
       - '1993:993'
+      - '127.0.0.1:8443:443'
+      - '127.0.0.1:9080:8080'
     volumes:
-      - stalwart-data:/opt/stalwart
-      - ./config/stalwart/config.toml:/opt/stalwart/etc/config.toml:ro
+      - stalwart-etc:/etc/stalwart
+      - stalwart-data:/var/lib/stalwart
     networks:
       - homemail-network
     healthcheck:
-      test: ['CMD-SHELL', 'wget -qO- http://localhost:8080/.well-known/jmap || exit 1']
+      test: ['CMD-SHELL', 'curl -fsS http://127.0.0.1:8080/healthz/live || exit 1']
       interval: 30s
       timeout: 10s
       retries: 3
@@ -68,6 +68,8 @@ services:
       retries: 3
 
 volumes:
+  stalwart-etc:
+    driver: local
   stalwart-data:
     driver: local
 

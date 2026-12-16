@@ -43,26 +43,6 @@ if [ ! -f ".env.production" ]; then
     fi
 fi
 
-# Install dependencies
-echo "📦 Installing dependencies..."
-npm ci --production=false
-
-# Run tests (optional, uncomment if needed)
-# echo "🧪 Running tests..."
-# npm test
-
-# Build the application
-echo "🔨 Building application..."
-NODE_ENV=production npm run build
-
-# Check if build was successful
-if [ ! -d ".next" ]; then
-    echo "❌ Build failed: .next directory not found"
-    exit 1
-fi
-
-echo "✅ Build completed successfully!"
-
 # Volume names as Compose will actually mount them: the migrate override renames
 # the data volume, so the declared key alone says nothing about what is used.
 compose_volume_name() {
@@ -121,17 +101,30 @@ if [ -n "${COMPOSE:-}" ] && [ -f "$COMPOSE_MAIN" ]; then
         if [ "$ENVIRONMENT" = "production" ] && [ "${STALWART_MIGRATION_CONFIRMED:-}" != "1" ]; then
             stalwart_migration_guard || exit 1
         fi
-        # Pull or build before stopping anything, so a failed download leaves the
-        # running stack untouched.
+        # Pull or build before touching the running stack, so a failed download
+        # leaves it untouched. In production the web client ships as a GHCR image,
+        # so the host never builds Next.js.
         if [ "$ENVIRONMENT" = "production" ]; then
             echo "🐳 Pulling Docker images..."
-            $COMPOSE $COMPOSE_FILES pull
+            $COMPOSE $COMPOSE_FILES pull webmail
         else
             echo "🐳 Building Docker images..."
-            $COMPOSE $COMPOSE_FILES build --no-cache
+            $COMPOSE $COMPOSE_FILES build --no-cache webmail
         fi
-        $COMPOSE $COMPOSE_FILES down
-        $COMPOSE $COMPOSE_FILES up -d
+        if ! stalwart_container="$($COMPOSE $COMPOSE_FILES ps -a -q stalwart 2>/dev/null)"; then
+            echo "❌ Не удалось проверить наличие контейнера Stalwart через docker compose ps."
+            exit 1
+        fi
+        if [ -n "$stalwart_container" ]; then
+            # Existing stack: recreate only the web client and restart nginx so it
+            # resolves the new container; Stalwart keeps running untouched even
+            # when the webmail container is currently stopped.
+            $COMPOSE $COMPOSE_FILES up -d --no-deps webmail
+            $COMPOSE $COMPOSE_FILES restart nginx
+        else
+            # First install: create every service, including Stalwart and nginx.
+            $COMPOSE $COMPOSE_FILES up -d --remove-orphans
+        fi
         if [ -n "${STALWART_DATA_VOLUME:-}" ]; then
             # A fresh install had no data volume until up -d created it; the marker
             # keeps the next run from reading that empty store as an unmigrated 0.15.
@@ -144,6 +137,24 @@ if [ -n "${COMPOSE:-}" ] && [ -f "$COMPOSE_MAIN" ]; then
         exit 0
     fi
 fi
+
+# Install dependencies and build only for non-container deployments.
+echo "📦 Installing dependencies..."
+npm ci --production=false
+
+# Run tests (optional, uncomment if needed)
+# echo "🧪 Running tests..."
+# npm test
+
+echo "🔨 Building application..."
+NODE_ENV=production npm run build
+
+if [ ! -d ".next" ]; then
+    echo "❌ Build failed: .next directory not found"
+    exit 1
+fi
+
+echo "✅ Build completed successfully!"
 
 # If using PM2
 if command -v pm2 &> /dev/null; then

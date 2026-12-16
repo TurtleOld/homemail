@@ -1,9 +1,6 @@
-# Template for local development only: docker-compose.yml still runs Stalwart 0.15,
-# which reads TOML from /opt/stalwart/etc/config.toml. Copy this file to
-# config/stalwart/config.toml before the first start.
-#
-# Production runs Stalwart 0.16, which does not read TOML at all and instead takes
-# config.json (see config.json.example).
+# Legacy Stalwart 0.15 TOML reference. Development and production compose
+# definitions run Stalwart 0.16, which does not read TOML and takes config.json
+# instead (see config.json.example).
 #
 # There is deliberately no admin section here. Create the administrator yourself:
 # either add [authentication.fallback-admin] with your own bcrypt hash, or let

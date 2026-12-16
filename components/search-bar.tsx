@@ -65,8 +65,11 @@ export function SearchBar({
   const [saveName, setSaveName] = useState('');
   const inputRef = useRef<HTMLInputElement>(null);
   const onFilterChangeRef = useRef(onFilterChange);
-  onFilterChangeRef.current = onFilterChange;
   const mountedRef = useRef(false);
+
+  useEffect(() => {
+    onFilterChangeRef.current = onFilterChange;
+  }, [onFilterChange]);
   const queryClient = useQueryClient();
 
   const { data: savedFilters = [] } = useQuery({

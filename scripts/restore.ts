@@ -15,7 +15,7 @@ const IV_LENGTH = 16;
 const TAG_LENGTH = 16;
 const MIN_ENCRYPTION_KEY_LENGTH = 32;
 
-/** Modes applied to what a restore writes, matching docker-entrypoint.sh. */
+/** Modes applied to what a restore writes, matching the runtime's owner-only data files. */
 const RESTORED_FILE_MODE = 0o600;
 const RESTORED_DIR_MODE = 0o700;
 
@@ -67,7 +67,7 @@ async function listBackups(): Promise<string[]> {
  * the application made its data files owner-only carries `0644` entries, so
  * leaving them as packed would make sessions, OAuth tokens and account settings
  * readable by every local user despite the runtime writing `0600` since. The
- * modes match what `docker-entrypoint.sh` applies to the data volume.
+ * modes match what the runtime applies to the data directory.
  *
  * Called on the staging tree, where every entry came from the archive: files the
  * data directory already held keep the permissions their owner gave them.

@@ -296,8 +296,24 @@ export function MessageList({
   const conversationScrollRef = useRef<HTMLDivElement>(null);
   const virtuosoRef = useRef<VirtuosoHandle>(null);
   const t = useTranslations('messageList');
-  const [focusedIndex, setFocusedIndex] = useState<number | null>(null);
+  const [focusState, setFocusState] = useState<{ folderId: string | undefined; index: number | null }>({
+    folderId,
+    index: null,
+  });
+  const focusedIndex = focusState.folderId === folderId ? focusState.index : null;
   const [expandedThreads, setExpandedThreads] = useState<Set<string>>(new Set());
+  const setFocusedIndex = useCallback(
+    (update: number | null | ((prev: number | null) => number | null)) => {
+      setFocusState((prev) => {
+        const prevIndex = prev.folderId === folderId ? prev.index : null;
+        return {
+          folderId,
+          index: typeof update === 'function' ? update(prevIndex) : update,
+        };
+      });
+    },
+    [folderId]
+  );
   const messagesRef = useRef(messages);
   const onMessageClickRef = useRef(onMessageClick);
   const focusedIndexRef = useRef<number | null>(null);
@@ -321,10 +337,6 @@ export function MessageList({
   useEffect(() => {
     focusedIndexRef.current = focusedIndex;
   }, [focusedIndex]);
-
-  useEffect(() => {
-    setFocusedIndex(null);
-  }, [folderId]);
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -376,7 +388,7 @@ export function MessageList({
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [onClearSelection, selectedIds.size]);
+  }, [onClearSelection, selectedIds.size, setFocusedIndex]);
 
   const groupedMessages = useMemo(() => {
     if (groupBy === 'none') {

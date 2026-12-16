@@ -1,7 +1,7 @@
 /** @vitest-environment node */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { NextRequest } from 'next/server';
-import JSZip from 'jszip';
+import { strToU8, zipSync } from 'fflate';
 
 const mocks = vi.hoisted(() => ({
   getSession: vi.fn(),
@@ -31,11 +31,11 @@ import { POST } from '@/app/api/backup/route';
 const ACCOUNT_ID = 'account-1';
 
 async function buildArchive(files: Record<string, string>): Promise<Buffer> {
-  const zip = new JSZip();
+  const zippable: Record<string, Uint8Array> = {};
   for (const [name, content] of Object.entries(files)) {
-    zip.file(name, content);
+    zippable[name] = strToU8(content);
   }
-  return zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
+  return Buffer.from(zipSync(zippable));
 }
 
 function restoreRequest(body: Buffer): NextRequest {

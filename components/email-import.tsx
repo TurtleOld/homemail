@@ -52,6 +52,15 @@ function readFileAsBase64(file: File): Promise<string> {
   });
 }
 
+function readFileAsBytes(file: File): Promise<Uint8Array> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(new Uint8Array(reader.result as ArrayBuffer));
+    reader.onerror = () => reject(reader.error ?? new Error('Failed to read file'));
+    reader.readAsArrayBuffer(file);
+  });
+}
+
 interface EmailImportProps {
   open: boolean;
   onClose: () => void;
@@ -92,14 +101,16 @@ export function EmailImport({ open, onClose }: EmailImportProps) {
         setSelectedFiles((prev) => [...prev, file]);
       } else if (file.name.endsWith('.zip')) {
         try {
-          const JSZip = (await import('jszip')).default;
-          const zip = await JSZip.loadAsync(file);
-          const emlFiles = Object.keys(zip.files).filter((name) => name.endsWith('.eml'));
-          
+          const { unzipSync } = await import('fflate');
+          const archive = await readFileAsBytes(file);
+          const entries = unzipSync(archive, {
+            filter: ({ name }) => name.endsWith('.eml'),
+          });
+          const emlFiles = Object.keys(entries);
+
           for (const emlName of emlFiles) {
-            const emlFile = zip.files[emlName];
-            if (emlFile && !emlFile.dir) {
-              const bytes = await emlFile.async('uint8array');
+            const bytes = entries[emlName];
+            if (bytes) {
               const blob = new Blob([bytes as unknown as BlobPart], {
                 type: 'message/rfc822',
               });
@@ -107,7 +118,7 @@ export function EmailImport({ open, onClose }: EmailImportProps) {
               setSelectedFiles((prev) => [...prev, extractedFile]);
             }
           }
-          
+
           if (emlFiles.length === 0) {
             toast.error(t('archiveEmpty', { name: file.name }));
           } else {

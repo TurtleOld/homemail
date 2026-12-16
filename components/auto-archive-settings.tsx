@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { useTranslations } from 'next-intl';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { Button } from '@/components/ui/button';
@@ -35,7 +35,7 @@ async function archiveMessages(folderId: string, days: number): Promise<{ archiv
 export function AutoArchiveSettings() {
   const t = useTranslations('settings.autoArchive');
   const tFolderRoles = useTranslations('folderRoles');
-  const [selectedFolderId, setSelectedFolderId] = useState<string>('');
+  const [chosenFolderId, setSelectedFolderId] = useState<string>('');
   const [days, setDays] = useState<number>(30);
   const queryClient = useQueryClient();
 
@@ -44,15 +44,10 @@ export function AutoArchiveSettings() {
     queryFn: getFolders,
   });
 
-  useEffect(() => {
-    if (folders.length === 0) return;
-    setSelectedFolderId((current) => {
-      if (current && folders.some((folder) => folder.id === current)) {
-        return current;
-      }
-      return folders.find((folder) => folder.role === 'inbox')?.id ?? folders[0]?.id ?? '';
-    });
-  }, [folders]);
+  const selectedFolderId =
+    chosenFolderId && folders.some((folder) => folder.id === chosenFolderId)
+      ? chosenFolderId
+      : folders.find((folder) => folder.role === 'inbox')?.id ?? folders[0]?.id ?? '';
 
   const archiveMutation = useMutation({
     mutationFn: ({ folderId, days }: { folderId: string; days: number }) =>

@@ -8,7 +8,7 @@
 
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
-import JSZip from 'jszip';
+import { zipSync } from 'fflate';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const toastMocks = vi.hoisted(() => ({ success: vi.fn(), error: vi.fn() }));
@@ -93,9 +93,7 @@ describe('EmailImport raw byte handling', () => {
       0x46, 0x72, 0x6f, 0x6d, 0x3a, 0x20, 0x61, 0x40, 0x62, 0x2e, 0x74, 0x65, 0x73,
       0x74, 0x0d, 0x0a, 0x0d, 0x0a, 0xc3, 0x28, 0x00, 0xff,
     ]);
-    const zip = new JSZip();
-    zip.file('nested/message.eml', raw);
-    const archive = await zip.generateAsync({ type: 'uint8array' });
+    const archive = zipSync({ 'nested/message.eml': raw });
     renderImport();
 
     await chooseFile(new File([archive as unknown as BlobPart], 'archive.zip', { type: 'application/zip' }));

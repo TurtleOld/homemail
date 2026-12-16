@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import JSZip from 'jszip';
+import { strFromU8, unzipSync } from 'fflate';
 import type { NextRequest } from 'next/server';
 
 const mocks = vi.hoisted(() => ({
@@ -65,8 +65,8 @@ describe('backup settings slot', () => {
     const response = await GET();
     expect(response.status).toBe(200);
 
-    const zip = await JSZip.loadAsync(await response.arrayBuffer());
-    const settings = JSON.parse(await zip.file('settings.json')!.async('string'));
+    const zip = unzipSync(new Uint8Array(await response.arrayBuffer()));
+    const settings = JSON.parse(strFromU8(zip['settings.json']!));
 
     expect(settings).toMatchObject({
       signature: 'Best regards',

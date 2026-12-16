@@ -2,18 +2,19 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getSession } from '@/lib/session';
 import { readStorage, writeStorage } from '@/lib/storage';
 import { getAccountSettings, setAccountSettings } from '@/lib/settings-store';
-import JSZip from 'jszip';
+import { strToU8, zipSync } from 'fflate';
 import { z } from 'zod';
 import { logger } from '@/lib/logger';
 import { checkRateLimit } from '@/lib/rate-limit';
 import { getClientIp } from '@/lib/client-ip';
 import {
+  BackupFileCountExceededError,
   BackupLimitExceededError,
   MAX_ARCHIVE_FILES,
   MAX_BACKUP_SIZE_BYTES,
   MAX_SINGLE_FILE_BYTES,
   MAX_UNCOMPRESSED_BYTES,
-  readZipEntryLimited,
+  extractZipEntriesLimited,
 } from '@/lib/backup-archive';
 
 // ─── Zod schemas for each backup slot ────────────────────────────────────────
@@ -62,7 +63,6 @@ interface RestoreSlot<T> {
   restore: (accountId: string, value: T) => Promise<void>;
 }
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
 const RESTORE_SLOTS: RestoreSlot<any>[] = [
   { filename: 'contacts.json',       schema: z.array(ContactSchema),       restore: (id, value) => writeStorage(`contacts:${id}`, value) },
   { filename: 'labels.json',         schema: z.array(LabelSchema),         restore: (id, value) => writeStorage(`labels:${id}`, value) },
@@ -89,8 +89,6 @@ export async function GET() {
   }
 
   try {
-    const zip = new JSZip();
-
     const contacts      = await readStorage<unknown[]>(`contacts:${session.accountId}`, []);
     const labels        = await readStorage<unknown[]>(`labels:${session.accountId}`, []);
     const messageLabels = await readStorage<Record<string, string[]>>(`messageLabels:${session.accountId}`, {});
@@ -98,19 +96,19 @@ export async function GET() {
     const emailTemplates = await readStorage<unknown[]>(`emailTemplates:${session.accountId}`, []);
     const contactGroups = await readStorage<unknown[]>(`contactGroups:${session.accountId}`, []);
 
-    zip.file('contacts.json',       JSON.stringify(contacts, null, 2));
-    zip.file('labels.json',         JSON.stringify(labels, null, 2));
-    zip.file('messageLabels.json',  JSON.stringify(messageLabels, null, 2));
-    zip.file('settings.json',       JSON.stringify(settings, null, 2));
-    zip.file('emailTemplates.json', JSON.stringify(emailTemplates, null, 2));
-    zip.file('contactGroups.json',  JSON.stringify(contactGroups, null, 2));
-    zip.file('backup-metadata.json', JSON.stringify({
-      accountId: session.accountId,
-      backupDate: new Date().toISOString(),
-      version: '1.0',
-    }, null, 2));
-
-    const zipBuffer = await zip.generateAsync({ type: 'nodebuffer' });
+    const zipBuffer = zipSync({
+      'contacts.json':       strToU8(JSON.stringify(contacts, null, 2)),
+      'labels.json':         strToU8(JSON.stringify(labels, null, 2)),
+      'messageLabels.json':  strToU8(JSON.stringify(messageLabels, null, 2)),
+      'settings.json':       strToU8(JSON.stringify(settings, null, 2)),
+      'emailTemplates.json': strToU8(JSON.stringify(emailTemplates, null, 2)),
+      'contactGroups.json':  strToU8(JSON.stringify(contactGroups, null, 2)),
+      'backup-metadata.json': strToU8(JSON.stringify({
+        accountId: session.accountId,
+        backupDate: new Date().toISOString(),
+        version: '1.0',
+      }, null, 2)),
+    });
     const filename = `backup_${Date.now()}.zip`;
 
     return new NextResponse(new Uint8Array(zipBuffer), {
@@ -162,27 +160,23 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: 'Backup file too large' }, { status: 413 });
     }
 
-    const arrayBuffer = await file.arrayBuffer();
-    const zip = await JSZip.loadAsync(arrayBuffer);
-
-    // ── File count guard ────────────────────────────────────────────────────
-    const fileEntries = Object.values(zip.files).filter((f) => !f.dir);
-    if (fileEntries.length > MAX_ARCHIVE_FILES) {
-      logger.warn('[Restore] Archive contains too many files', { count: fileEntries.length, accountId: session.accountId });
-      return NextResponse.json({ error: 'Backup archive contains too many files' }, { status: 400 });
-    }
+    const archive = new Uint8Array(await file.arrayBuffer());
+    const wantedNames = new Set([
+      'backup-metadata.json',
+      ...RESTORE_SLOTS.map((slot) => slot.filename),
+    ]);
+    const entries = await extractZipEntriesLimited(archive, wantedNames, {
+      maxFiles: MAX_ARCHIVE_FILES,
+      maxEntryBytes: MAX_SINGLE_FILE_BYTES,
+      maxTotalBytes: MAX_UNCOMPRESSED_BYTES,
+    });
 
     // ── Validate metadata and accountId binding ─────────────────────────────
-    const metaFile = zip.files['backup-metadata.json'];
-    if (!metaFile || metaFile.dir) {
+    const metaBytes = entries.get('backup-metadata.json');
+    if (!metaBytes) {
       return NextResponse.json({ error: 'Backup is missing metadata' }, { status: 400 });
     }
-    const metaBytes = await readZipEntryLimited(
-      metaFile,
-      Math.min(MAX_SINGLE_FILE_BYTES, MAX_UNCOMPRESSED_BYTES)
-    );
     const metaContent = metaBytes.toString('utf8');
-    let totalUncompressed = metaBytes.byteLength;
     let metadata: z.infer<typeof BackupMetadataSchema>;
     try {
       metadata = BackupMetadataSchema.parse(JSON.parse(metaContent));
@@ -206,25 +200,16 @@ export async function POST(request: NextRequest) {
     const errors: string[] = [];
 
     for (const slot of RESTORE_SLOTS) {
-      const entry = zip.files[slot.filename];
-      if (!entry || entry.dir) continue;
+      const content = entries.get(slot.filename);
+      if (!content) continue;
 
       try {
-        const remaining = MAX_UNCOMPRESSED_BYTES - totalUncompressed;
-        const content = await readZipEntryLimited(
-          entry,
-          Math.min(MAX_SINGLE_FILE_BYTES, remaining)
-        );
-        totalUncompressed += content.byteLength;
-
         const validated = slot.schema.parse(JSON.parse(content.toString('utf8')));
         pendingWrites.push({
           filename: slot.filename,
           restore: () => slot.restore(session.accountId, validated),
         });
       } catch (err) {
-        if (err instanceof BackupLimitExceededError) throw err;
-
         // Log detail server-side, return generic message to client.
         logger.error('[Restore] Failed to restore slot', {
           filename: slot.filename,
@@ -256,6 +241,10 @@ export async function POST(request: NextRequest) {
       ...(errors.length > 0 && { errors }),
     });
   } catch (error) {
+    if (error instanceof BackupFileCountExceededError) {
+      logger.warn('[Restore] Archive contains too many files', { accountId: session.accountId });
+      return NextResponse.json({ error: 'Backup archive contains too many files' }, { status: 400 });
+    }
     if (error instanceof BackupLimitExceededError) {
       logger.warn('[Restore] Zip bomb guard triggered', { accountId: session.accountId });
       return NextResponse.json({ error: 'Backup archive is too large when decompressed' }, { status: 400 });
