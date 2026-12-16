@@ -54,7 +54,7 @@ describe('StalwartJMAPProvider.getAttachmentStream', () => {
 
     expect(getEmails).toHaveBeenCalledWith(['message-1'], {
       accountId: 'jmap-account',
-      properties: ['id', 'bodyStructure'],
+      properties: ['id', 'bodyStructure', 'attachments'],
     });
     expect(handle).toMatchObject({
       id: 'blob-report',
@@ -63,6 +63,38 @@ describe('StalwartJMAPProvider.getAttachmentStream', () => {
       disposition: 'attachment',
     });
     expect(downloadBlob).not.toHaveBeenCalled();
+  });
+
+  it('resolves an attachment from the server attachments list with a null disposition', async () => {
+    const provider = new StalwartJMAPProvider();
+    const getEmails = vi.fn().mockResolvedValue([
+      {
+        id: 'message-1',
+        bodyStructure: {
+          type: 'multipart/mixed',
+          subParts: [{ type: 'text/plain', partId: '1', blobId: 'body-blob' }],
+        },
+        attachments: [
+          {
+            type: 'application/pdf',
+            blobId: 'blob-report',
+            name: 'report.pdf',
+            size: 9,
+            disposition: null,
+          },
+        ],
+      },
+    ]);
+    withClient(provider, { getEmails, downloadBlob: vi.fn() });
+
+    const handle = await provider.getAttachmentStream('account-1', 'message-1', 'blob-report');
+
+    expect(handle).toMatchObject({
+      id: 'blob-report',
+      filename: 'report.pdf',
+      mime: 'application/pdf',
+      disposition: 'attachment',
+    });
   });
 
   it('streams the content only when the caller opens it', async () => {

@@ -1,5 +1,5 @@
 import { draftAttachmentsFromMessage } from '@/lib/draft-attachments';
-import type { Draft, MessageDetail } from '@/lib/types';
+import type { Draft, MessageDetail, MessageListItem } from '@/lib/types';
 
 /**
  * Converts a stored draft message into the composer draft shape.
@@ -23,4 +23,33 @@ export function draftFromMessageDetail(messageDetail: MessageDetail): Draft {
       messageDetail.body.html || messageDetail.body.text?.replace(/\n/g, '<br>') || '',
     attachments: draftAttachmentsFromMessage(messageDetail.attachments),
   };
+}
+
+type DraftCandidate = Pick<MessageListItem, 'isDraft' | 'flags'> & {
+  keywords?: Record<string, boolean>;
+} | Pick<MessageDetail, 'isDraft' | 'flags'> & {
+  keywords?: Record<string, boolean>;
+};
+
+/**
+ * Tells whether a message is still an editable draft.
+ *
+ * The folder a message is listed in does not prove it is a draft: a sent
+ * message left in the Drafts folder has lost its `$draft` keyword and must be
+ * read instead of reopened in the composer.
+ *
+ * Args:
+ *   message: Message carrying the draft state reported by the provider.
+ *
+ * Returns:
+ *   True only when the message is marked as a draft.
+ */
+export function isDraftMessage(
+  message: DraftCandidate | null | undefined
+): boolean {
+  if (!message) return false;
+  if (typeof message.isDraft === 'boolean') return message.isDraft;
+  const flag = (message.flags as { isDraft?: unknown } | undefined)?.isDraft;
+  if (typeof flag === 'boolean') return flag;
+  return message.keywords?.['$draft'] === true;
 }

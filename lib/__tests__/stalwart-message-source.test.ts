@@ -1,5 +1,19 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { StalwartJMAPProvider } from '@/providers/stalwart-jmap/stalwart-provider';
+
+const originalAuthServId = process.env.STALWART_AUTH_SERV_ID;
+
+beforeEach(() => {
+  process.env.STALWART_AUTH_SERV_ID = 'mx.example.test';
+});
+
+afterEach(() => {
+  if (originalAuthServId === undefined) {
+    delete process.env.STALWART_AUTH_SERV_ID;
+  } else {
+    process.env.STALWART_AUTH_SERV_ID = originalAuthServId;
+  }
+});
 
 function mockClient(overrides: Partial<Record<string, unknown>> = {}) {
   return {
@@ -16,10 +30,11 @@ function mockClient(overrides: Partial<Record<string, unknown>> = {}) {
         subject: 'Quarterly report',
         size: 1234,
         'header:Message-ID:asText': '<abc@example.test>\r\n',
-        'header:Authentication-Results:asText':
+        'header:Authentication-Results:asText:all': [
           'mx.example.test; dkim=pass header.d=example.test; spf=pass smtp.mailfrom=sender@example.test; dmarc=pass header.from=example.test',
-        'header:Received-SPF:asText': '',
-        'header:DKIM-Signature:asText': 'v=1; d=example.test; s=selector',
+        ],
+        'header:Received-SPF:asText:all': [],
+        'header:DKIM-Signature:asText:all': ['v=1; d=example.test; s=selector'],
       },
     ]),
     downloadBlob: vi.fn().mockResolvedValue(new Response('raw rfc822 bytes', { status: 200 })),
@@ -76,9 +91,9 @@ describe('StalwartJMAPProvider.getMessageSource', () => {
             to: [],
             subject: 'No auth headers',
             size: 10,
-            'header:Authentication-Results:asText': '',
-            'header:Received-SPF:asText': '',
-            'header:DKIM-Signature:asText': '',
+            'header:Authentication-Results:asText:all': [],
+            'header:Received-SPF:asText:all': [],
+            'header:DKIM-Signature:asText:all': [],
           },
         ]),
       })
@@ -108,9 +123,9 @@ describe('StalwartJMAPProvider.getMessageSource', () => {
             // raw content blob of its own — only leaf parts do. Real
             // messages hit this path far more often than single-part ones.
             bodyStructure: { type: 'multipart/mixed', blobId: null, subParts: [] },
-            'header:Authentication-Results:asText': '',
-            'header:Received-SPF:asText': '',
-            'header:DKIM-Signature:asText': '',
+            'header:Authentication-Results:asText:all': [],
+            'header:Received-SPF:asText:all': [],
+            'header:DKIM-Signature:asText:all': [],
           },
         ]),
       })
@@ -120,6 +135,156 @@ describe('StalwartJMAPProvider.getMessageSource', () => {
 
     expect(handle).not.toBeNull();
     expect(handle?.size).toBe(4321);
+  });
+
+  it('reads the top Authentication-Results header instead of a forged lower one', async () => {
+    const provider = new StalwartJMAPProvider();
+    withMockedClient(
+      provider,
+      mockClient({
+        getEmails: vi.fn().mockResolvedValue([
+          {
+            id: 'message-1',
+            blobId: 'server-blob-77',
+            from: [{ email: 'sender@example.test' }],
+            to: [],
+            subject: 'Authentication results',
+            size: 10,
+            'header:Authentication-Results:asText:all': [
+              'mx.example.test; spf=pass smtp.mailfrom=sender@example.test; dkim=pass header.d=example.test; dmarc=pass header.from=example.test',
+              'mx.forged.test; spf=fail smtp.mailfrom=evil.test; dkim=fail header.d=evil.test; dmarc=fail header.from=evil.test',
+            ],
+            'header:Received-SPF:asText:all': [],
+            'header:DKIM-Signature:asText:all': [],
+          },
+        ]),
+      })
+    );
+
+    const handle = await provider.getMessageSource('account-1', 'message-1');
+
+    expect(handle?.diagnostics.spf).toEqual({ status: 'pass', domain: 'example.test' });
+    expect(handle?.diagnostics.dkim).toEqual({ status: 'pass', domain: 'example.test' });
+    expect(handle?.diagnostics.dmarc).toEqual({ status: 'pass', domain: 'example.test' });
+  });
+
+  it('accepts an authserv-id under the account mailbox domain when configured', async () => {
+    const provider = new StalwartJMAPProvider();
+    withMockedClient(
+      provider,
+      mockClient({
+        getEmails: vi.fn().mockResolvedValue([
+          {
+            id: 'message-1',
+            blobId: 'server-blob-91',
+            from: [{ email: 'sender@example.test' }],
+            to: [],
+            subject: 'Account domain authentication results',
+            size: 10,
+            'header:Authentication-Results:asText:all': [
+              'mail.example.test; spf=pass smtp.mailfrom=sender@example.test',
+            ],
+            'header:Received-SPF:asText:all': [],
+            'header:DKIM-Signature:asText:all': [],
+          },
+        ]),
+      })
+    );
+
+    const handle = await provider.getMessageSource('user@example.test', 'message-1');
+
+    expect(handle?.diagnostics.spf).toEqual({ status: 'pass', domain: 'example.test' });
+  });
+
+  it('parses a Received-SPF header when Authentication-Results is absent', async () => {
+    const provider = new StalwartJMAPProvider();
+    withMockedClient(
+      provider,
+      mockClient({
+        getEmails: vi.fn().mockResolvedValue([
+          {
+            id: 'message-1',
+            blobId: 'server-blob-88',
+            from: [{ email: 'sender@example.test' }],
+            to: [],
+            subject: 'Received-SPF fallback',
+            size: 10,
+            'header:Authentication-Results:asText:all': [],
+            'header:Received-SPF:asText:all': [
+              'Pass (sender SPF authorized) identity=mailfrom; client-ip=192.0.2.1; envelope-from="user@example.test"; helo=mail.example.test',
+              'Fail (forged) identity=mailfrom; envelope-from=forged@evil.test',
+            ],
+            'header:DKIM-Signature:asText:all': ['v=1; d=example.test; s=selector'],
+          },
+        ]),
+      })
+    );
+
+    const handle = await provider.getMessageSource('account-1', 'message-1');
+
+    expect(handle?.diagnostics.spf).toEqual({ status: 'pass', domain: 'example.test' });
+    expect(handle?.diagnostics.dkim).toEqual({ status: 'unavailable', domain: 'example.test' });
+    expect(handle?.diagnostics.dmarc).toEqual({ status: 'unavailable' });
+  });
+
+  it('takes the helo domain from Received-SPF when identity is helo', async () => {
+    const provider = new StalwartJMAPProvider();
+    withMockedClient(
+      provider,
+      mockClient({
+        getEmails: vi.fn().mockResolvedValue([
+          {
+            id: 'message-1',
+            blobId: 'server-blob-89',
+            from: [{ email: 'sender@example.test' }],
+            to: [],
+            subject: 'Received-SPF helo identity',
+            size: 10,
+            'header:Authentication-Results:asText:all': [],
+            'header:Received-SPF:asText:all': [
+              'Pass (sender SPF authorized) identity=helo; client-ip=192.0.2.1; envelope-from="user@example.test"; helo="mx.sender.example.test"',
+            ],
+            'header:DKIM-Signature:asText:all': [],
+          },
+        ]),
+      })
+    );
+
+    const handle = await provider.getMessageSource('account-1', 'message-1');
+
+    expect(handle?.diagnostics.spf).toEqual({ status: 'pass', domain: 'mx.sender.example.test' });
+  });
+
+  it('marks authentication results unavailable when authserv-id is untrusted', async () => {
+    const provider = new StalwartJMAPProvider();
+    withMockedClient(
+      provider,
+      mockClient({
+        getEmails: vi.fn().mockResolvedValue([
+          {
+            id: 'message-1',
+            blobId: 'server-blob-90',
+            from: [{ email: 'sender@example.test' }],
+            to: [],
+            subject: 'Untrusted authentication results',
+            size: 10,
+            'header:Authentication-Results:asText:all': [
+              'mx.attacker.test; spf=pass smtp.mailfrom=sender@example.test; dkim=pass header.d=example.test; dmarc=pass header.from=example.test',
+            ],
+            'header:Received-SPF:asText:all': [
+              'Pass (sender SPF authorized) identity=mailfrom; envelope-from="user@example.test"; helo=mail.example.test',
+            ],
+            'header:DKIM-Signature:asText:all': [],
+          },
+        ]),
+      })
+    );
+
+    const handle = await provider.getMessageSource('account-1', 'message-1');
+
+    expect(handle?.diagnostics.spf).toEqual({ status: 'unavailable' });
+    expect(handle?.diagnostics.dkim).toEqual({ status: 'unavailable', domain: undefined });
+    expect(handle?.diagnostics.dmarc).toEqual({ status: 'unavailable' });
   });
 
   it('returns null when the message is outside the account scope', async () => {

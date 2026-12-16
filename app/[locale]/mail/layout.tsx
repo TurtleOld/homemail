@@ -25,7 +25,7 @@ import type {
   Label,
 } from '@/lib/types';
 import { redirectToLoginAfterReauthorization } from '@/lib/realtime-reauth';
-import { draftFromMessageDetail } from '@/lib/draft-message';
+import { draftFromMessageDetail, isDraftMessage } from '@/lib/draft-message';
 import { Button } from '@/components/ui/button';
 import {
   Trash2,
@@ -718,9 +718,10 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
 
     const ids = Array.from(messageIds);
     // A delete has to know where it came from: one started inside the trash
-    // empties it, one started elsewhere may only move messages into it.
+    // empties it, one started elsewhere may only move messages into it. A move
+    // needs the source folder too to patch the destination and removal atomically.
     const requestPayload =
-      action === 'delete' && !payload?.sourceFolderId
+      (action === 'delete' || action === 'move') && !payload?.sourceFolderId
         ? { ...payload, sourceFolderId: selectedFolderId }
         : payload;
     let applied = 0;
@@ -790,7 +791,11 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
       const res = await fetch('/api/mail/messages/bulk', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ids: [messageId], action: 'move', payload: { folderId } }),
+        body: JSON.stringify({
+          ids: [messageId],
+          action: 'move',
+          payload: { folderId, sourceFolderId: selectedFolderId },
+        }),
       });
 
       if (!res.ok) {
@@ -1060,6 +1065,10 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
           return;
         }
         const messageDetail: MessageDetail = await res.json();
+        if (!isDraftMessage(messageDetail)) {
+          navigateToMessage(messageId);
+          return;
+        }
         const draft: Draft = draftFromMessageDetail(messageDetail);
         setLoadedDraft(draft);
         setActiveDraftTabId(null);
@@ -1074,15 +1083,13 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
         openingDraftIdRef.current = null;
       }
     },
-    [navigateToList, t]
+    [navigateToList, navigateToMessage, t]
   );
 
   const handleMessageDoubleClick = useCallback(
     (message: MessageListItem) => {
       const selectedFolder = folders.find((f) => f.id === selectedFolderId);
-      const isDraft = selectedFolder?.role === 'drafts';
-
-      if (isDraft) {
+      if (selectedFolder?.role === 'drafts' && isDraftMessage(message)) {
         void openDraftForEditing(message.id);
       } else {
         navigateToMessage(message.id);
@@ -1162,7 +1169,7 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
   );
 
   const handleMessageClick = (message: MessageListItem) => {
-    if (selectedFolder?.role === 'drafts') {
+    if (selectedFolder?.role === 'drafts' && isDraftMessage(message)) {
       void openDraftForEditing(message.id);
       if (isMobile) setSidebarOpen(false);
       return;
@@ -1173,8 +1180,10 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
 
   useEffect(() => {
     if (selectedFolder?.role !== 'drafts' || !routeMessageId || composeOpen) return;
+    const routeMessage = messages.find((message) => message.id === routeMessageId);
+    if (routeMessage && !isDraftMessage(routeMessage)) return;
     void openDraftForEditing(routeMessageId);
-  }, [composeOpen, openDraftForEditing, routeMessageId, selectedFolder?.role]);
+  }, [composeOpen, messages, openDraftForEditing, routeMessageId, selectedFolder?.role]);
 
   const folderIcons: Record<string, React.ReactNode> = {
     inbox: <Inbox className="h-4 w-4" />,

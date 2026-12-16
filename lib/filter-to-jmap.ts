@@ -234,8 +234,7 @@ export function convertFilterToJMAP(
   }
 
   if (securityFilter) {
-    const securityCondition = convertSecurityFilter(securityFilter);
-    if (securityCondition) parts.push(securityCondition);
+    parts.push(...convertSecurityFilter(securityFilter));
   }
 
   if (folderId && !parts.some(isFullyScoped)) {
@@ -474,23 +473,23 @@ function convertCondition(condition: FilterCondition): JMAPEmailFilter | null {
  *   securityFilter: Authentication results the user wants to require.
  *
  * Returns:
- *   The header condition, or null when nothing was required.
+ *   One RFC 8621 header condition per required result, in the order given.
  */
-function convertSecurityFilter(securityFilter: any): JMAPEmailFilter | null {
-  const header: string[] = [];
+function convertSecurityFilter(securityFilter: any): JMAPEmailFilter[] {
+  const conditions: JMAPEmailFilter[] = [];
 
   if (securityFilter.spf) {
-    header.push(`Authentication-Results: spf=${securityFilter.spf}`);
+    conditions.push({ header: ['Authentication-Results', `spf=${securityFilter.spf}`] });
   }
   if (securityFilter.dkim) {
-    header.push(`Authentication-Results: dkim=${securityFilter.dkim}`);
+    conditions.push({ header: ['Authentication-Results', `dkim=${securityFilter.dkim}`] });
   }
   if (securityFilter.dmarc) {
-    header.push(`Authentication-Results: dmarc=${securityFilter.dmarc}`);
+    conditions.push({ header: ['Authentication-Results', `dmarc=${securityFilter.dmarc}`] });
   }
   if (securityFilter.dangerousAttachments) {
-    header.push('X-Dangerous-Attachment: true');
+    conditions.push({ header: ['X-Dangerous-Attachment', 'true'] });
   }
 
-  return header.length > 0 ? { header } : null;
+  return conditions;
 }

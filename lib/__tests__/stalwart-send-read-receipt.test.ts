@@ -2,10 +2,9 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { StalwartJMAPProvider } from '@/providers/stalwart-jmap/stalwart-provider';
 
 const mocks = vi.hoisted(() => ({
-  request: vi.fn(),
+  createAndSendEmail: vi.fn(),
   getSession: vi.fn(),
   getMailboxes: vi.fn(),
-  sendEmail: vi.fn(),
 }));
 
 const SENDER = 'sender@example.test';
@@ -15,8 +14,7 @@ function createProvider() {
   const client = {
     getSession: mocks.getSession,
     getMailboxes: mocks.getMailboxes,
-    request: mocks.request,
-    sendEmail: mocks.sendEmail,
+    createAndSendEmail: mocks.createAndSendEmail,
   };
   (provider as unknown as { getClient: () => Promise<unknown> }).getClient = vi
     .fn()
@@ -30,11 +28,10 @@ function createProvider() {
 }
 
 function createdEmailBody() {
-  const [[methodCalls]] = mocks.request.mock.calls.at(-1) as [
-    Array<[string, { create: { message1: Record<string, unknown> } }, string]>,
+  const [params] = mocks.createAndSendEmail.mock.calls.at(-1) as [
+    { email: Record<string, unknown> },
   ];
-  expect(methodCalls[0]).toBe('Email/set');
-  return methodCalls[1].create.message1;
+  return params.email;
 }
 
 describe('StalwartJMAPProvider.sendMessage read receipt', () => {
@@ -48,10 +45,7 @@ describe('StalwartJMAPProvider.sendMessage read receipt', () => {
       { id: 'sent-mailbox', role: 'sent' },
       { id: 'drafts-mailbox', role: 'drafts' },
     ]);
-    mocks.request.mockResolvedValue({
-      methodResponses: [['Email/set', { created: { message1: { id: 'email-1' } } }, '0']],
-    });
-    mocks.sendEmail.mockResolvedValue(undefined);
+    mocks.createAndSendEmail.mockResolvedValue('email-1');
   });
 
   it('adds Disposition-Notification-To when a read receipt is requested', async () => {

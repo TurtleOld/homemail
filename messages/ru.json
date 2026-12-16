@@ -270,7 +270,8 @@
     "templateVariablePlaceholder": "Значение для {name}",
     "deleteDraft": "Удалить черновик",
     "draftDeleteError": "Не удалось удалить черновик",
-    "senderIdentityUnavailable": "Выбранный отправитель больше недоступен. Используется отправитель по умолчанию."
+    "senderIdentityUnavailable": "Выбранный отправитель больше недоступен. Используется отправитель по умолчанию.",
+    "sentFolderMoveFailed": "Письмо отправлено, но копию не удалось перенести в «Отправленные»"
   },
   "sidebar": {
     "openMenu": "Раскрыть меню",

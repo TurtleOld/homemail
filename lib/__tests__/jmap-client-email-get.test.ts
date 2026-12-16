@@ -10,9 +10,13 @@ import { JMAPClient } from '@/providers/stalwart-jmap/jmap-client';
  * Returns:
  *   A client whose session and URL resolution are stubbed.
  */
-function createClient(apiUrl = 'http://stalwart:8080/jmap') {
+function createClient(apiUrl = 'http://stalwart:8080/jmap', maxObjectsInGet?: number) {
   const client = new JMAPClient('http://stalwart:8080', 'secret', 'account');
-  vi.spyOn(client, 'getSession').mockResolvedValue({ apiUrl } as never);
+  const session: Record<string, unknown> = { apiUrl };
+  if (maxObjectsInGet !== undefined) {
+    session.capabilities = { 'urn:ietf:params:jmap:core': { maxObjectsInGet } };
+  }
+  vi.spyOn(client, 'getSession').mockResolvedValue(session as never);
   (client as unknown as { resolveUrlToIp: (url: string) => Promise<string> }).resolveUrlToIp = (
     url: string
   ) => Promise.resolve(url);
@@ -36,6 +40,33 @@ describe('JMAPClient getEmails response handling', () => {
     });
 
     await expect(client.getEmails(['message-1'])).rejects.toThrow('missing list');
+  });
+
+  it('batches Email/get by the session maxObjectsInGet', async () => {
+    const client = createClient('http://stalwart:8080/jmap', 2);
+    const request = vi.spyOn(client, 'request').mockResolvedValue({
+      methodResponses: [['Email/get', { list: [] }, '0']],
+    });
+
+    await client.getEmails(['message-1', 'message-2', 'message-3']);
+
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(request.mock.calls[0][0][0][1].ids).toEqual(['message-1', 'message-2']);
+    expect(request.mock.calls[1][0][0][1].ids).toEqual(['message-3']);
+  });
+
+  it('falls back to 200 ids per Email/get when the session does not publish a limit', async () => {
+    const client = createClient();
+    const request = vi.spyOn(client, 'request').mockResolvedValue({
+      methodResponses: [['Email/get', { list: [] }, '0']],
+    });
+    const ids = Array.from({ length: 201 }, (_, index) => `message-${index + 1}`);
+
+    await client.getEmails(ids);
+
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(request.mock.calls[0][0][0][1].ids).toHaveLength(200);
+    expect(request.mock.calls[1][0][0][1].ids).toHaveLength(1);
   });
 });
 

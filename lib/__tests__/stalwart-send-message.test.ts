@@ -15,25 +15,24 @@ function providerWithClient(client: unknown) {
   return provider;
 }
 
-describe('StalwartJMAPProvider sendMessage', () => {
-  it('adds In-Reply-To and References headers when replying', async () => {
-    const request = vi.fn().mockResolvedValue({
-      methodResponses: [['Email/set', { created: { message1: { id: 'email-1' } } }, '0']],
-    });
-    const client = {
-      getSession: vi.fn().mockResolvedValue({
-        primaryAccounts: { mail: 'account-1' },
-        accounts: { 'account-1': {} },
-      }),
-      getMailboxes: vi.fn().mockResolvedValue([
-        { id: 'drafts-1', role: 'drafts' },
-        { id: 'sent-1', role: 'sent' },
-      ]),
-      request,
-      sendEmail: vi.fn().mockResolvedValue(undefined),
-    };
+function sendClient(createAndSendEmail: ReturnType<typeof vi.fn>) {
+  return {
+    getSession: vi.fn().mockResolvedValue({
+      primaryAccounts: { mail: 'account-1' },
+      accounts: { 'account-1': {} },
+    }),
+    getMailboxes: vi.fn().mockResolvedValue([
+      { id: 'drafts-1', role: 'drafts' },
+      { id: 'sent-1', role: 'sent' },
+    ]),
+    createAndSendEmail,
+  };
+}
 
-    const provider = providerWithClient(client);
+describe('StalwartJMAPProvider sendMessage', () => {
+  it('sends a draft with threading headers through the combined create-and-submit batch', async () => {
+    const createAndSendEmail = vi.fn().mockResolvedValue('email-1');
+    const provider = providerWithClient(sendClient(createAndSendEmail));
 
     await provider.sendMessage('account-1', {
       to: ['recipient@example.test'],
@@ -43,37 +42,43 @@ describe('StalwartJMAPProvider sendMessage', () => {
       references: ['root@example.test', 'original@example.test'],
     });
 
-    const [methodCalls] = request.mock.calls[0];
-    const [method, args] = methodCalls[0];
-    expect(method).toBe('Email/set');
-    expect(args.create.message1.inReplyTo).toEqual(['original@example.test']);
-    expect(args.create.message1.references).toEqual([
-      'root@example.test',
-      'original@example.test',
-    ]);
+    expect(createAndSendEmail).toHaveBeenCalledOnce();
+    expect(createAndSendEmail).toHaveBeenCalledWith(
+      expect.objectContaining({
+        accountId: 'account-1',
+        fromEmail: 'user@example.test',
+        sentMailboxId: 'sent-1',
+        email: expect.objectContaining({
+          mailboxIds: { 'drafts-1': true },
+          keywords: { $draft: true },
+          inReplyTo: ['original@example.test'],
+          references: ['root@example.test', 'original@example.test'],
+        }),
+      })
+    );
   });
 
-  it('keeps the email out of Sent when EmailSubmission/set is rejected', async () => {
-    const request = vi.fn().mockResolvedValue({
-      methodResponses: [['Email/set', { created: { message1: { id: 'email-1' } } }, '0']],
+  it('reports when the email was sent but could not be moved to Sent', async () => {
+    const createAndSendEmail = vi.fn(async (params: { onSentFolderMoveFailed?: () => void }) => {
+      params.onSentFolderMoveFailed?.();
+      return 'email-1';
     });
-    const sendEmail = vi
-      .fn()
-      .mockRejectedValue(new Error('JMAP email submission error: forbiddenFrom'));
-    const client = {
-      getSession: vi.fn().mockResolvedValue({
-        primaryAccounts: { mail: 'account-1' },
-        accounts: { 'account-1': {} },
-      }),
-      getMailboxes: vi.fn().mockResolvedValue([
-        { id: 'drafts-1', role: 'drafts' },
-        { id: 'sent-1', role: 'sent' },
-      ]),
-      request,
-      sendEmail,
-    };
+    const provider = providerWithClient(sendClient(createAndSendEmail));
 
-    const provider = providerWithClient(client);
+    await expect(
+      provider.sendMessage('account-1', {
+        to: ['recipient@example.test'],
+        subject: 'Subject',
+        html: '<p>Hello</p>',
+      })
+    ).resolves.toEqual({ messageId: 'email-1', sentFolderMoveFailed: true });
+  });
+
+  it('propagates a rejected submission from the combined batch', async () => {
+    const createAndSendEmail = vi
+      .fn()
+      .mockRejectedValue(new Error('EmailSubmission/set notCreated: forbiddenFrom: not allowed'));
+    const provider = providerWithClient(sendClient(createAndSendEmail));
 
     await expect(
       provider.sendMessage('account-1', {
@@ -83,15 +88,24 @@ describe('StalwartJMAPProvider sendMessage', () => {
       })
     ).rejects.toThrow(/forbiddenFrom/);
 
-    const [methodCalls] = request.mock.calls[0];
-    const [method, args] = methodCalls[0];
-    expect(method).toBe('Email/set');
-    expect(args.create.message1.mailboxIds).toEqual({ 'drafts-1': true });
-    expect(request).toHaveBeenCalledTimes(1);
-    expect(sendEmail).toHaveBeenCalledWith('email-1', 'account-1', undefined, {
-      fromEmail: 'user@example.test',
-      sentMailboxId: 'sent-1',
-    });
+    const sent = createAndSendEmail.mock.calls[0]![0];
+    expect(sent.email.keywords).toEqual({ $draft: true });
+    expect(sent.sentMailboxId).toBe('sent-1');
+  });
+});
+
+describe('StalwartJMAPProvider sendMessage result', () => {
+  it('returns the bare message id when the Sent move succeeds', async () => {
+    const createAndSendEmail = vi.fn().mockResolvedValue('email-1');
+    const provider = providerWithClient(sendClient(createAndSendEmail));
+
+    await expect(
+      provider.sendMessage('account-1', {
+        to: ['recipient@example.test'],
+        subject: 'Subject',
+        html: '<p>Hello</p>',
+      })
+    ).resolves.toBe('email-1');
   });
 });
 
