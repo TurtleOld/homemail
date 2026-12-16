@@ -8,6 +8,7 @@ import { notFound } from 'next/navigation';
 import { routing } from '@/i18n/routing';
 import { getTranslations } from 'next-intl/server';
 import { Providers } from '../providers';
+import { PWAInstallPrompt } from '@/components/pwa-install-prompt';
 import { DEFAULT_ACCENT_HEX } from '@/lib/theme-colors';
 import '../globals.css';
 
@@ -80,6 +81,7 @@ export default async function LocaleLayout({
         <NextIntlClientProvider messages={messages}>
           <Providers>
             {children}
+            <PWAInstallPrompt />
           </Providers>
         </NextIntlClientProvider>
         <script

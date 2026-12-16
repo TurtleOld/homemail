@@ -5,7 +5,6 @@ import { useState, useEffect } from 'react';
 import { Toaster } from '@/components/ui/toast';
 import { PerformanceReporter } from '@/components/performance-reporter';
 import { TooltipProvider } from '@/components/ui/tooltip';
-import { PWAInstallPrompt } from '@/components/pwa-install-prompt';
 import { RouteAwareShell } from '@/components/product-shell/route-aware-shell';
 import { installCsrfFetch } from '@/lib/csrf-client';
 import { applyAccessibilityPreferences } from '@/lib/accessibility';
@@ -159,7 +158,6 @@ export function Providers({
       <TooltipProvider delayDuration={300}>
         <RouteAwareShell>{children}</RouteAwareShell>
         <PerformanceReporter />
-        <PWAInstallPrompt />
         <Toaster />
       </TooltipProvider>
     </QueryClientProvider>
