@@ -86,6 +86,17 @@ describe('sanitizeHtml image sources', () => {
   });
 });
 
+describe('sanitizeHtml class attribute', () => {
+  it('removes class attributes so email classes cannot affect app styles', () => {
+    const result = sanitizeHtml(
+      '<div class="fixed inset-0 z-50 bg-black/50">Overlay</div>',
+    );
+
+    expect(result).not.toMatch(/\sclass=/i);
+    expect(result).toContain('Overlay');
+  });
+});
+
 describe('sanitizeHtml anchor hardening', () => {
   it('adds target/rel when the URL query string mimics the attributes', () => {
     const result = sanitizeHtml('<a href="https://example.com/?target=1&rel=1">x</a>');

@@ -1,11 +1,11 @@
 'use client';
 
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { useMutation } from '@tanstack/react-query';
 import { Button } from '@/components/ui/button';
 import { toast } from 'sonner';
 import { Languages, Loader2 } from 'lucide-react';
-import { sanitizeHtml } from '@/lib/sanitize';
+import { htmlToPlainText, splitTextForTranslation } from '@/lib/translation';
 
 /** Escape plain text for safe HTML rendering (newlines → <br>). */
 function escapePlainText(text: string): string {
@@ -33,21 +33,28 @@ const LANGUAGES = [
 ];
 
 async function translateText(text: string, targetLang: string, sourceLang?: string): Promise<string> {
-  const res = await fetch('/api/translate', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ text, targetLang, sourceLang }),
-  });
-  if (!res.ok) {
-    const data = await res.json().catch(() => ({}));
-    throw new Error(data.error || 'Failed to translate');
+  const chunks = splitTextForTranslation(text);
+  const translatedChunks: string[] = [];
+
+  for (const chunk of chunks) {
+    const res = await fetch('/api/translate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: chunk, targetLang, sourceLang }),
+    });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      throw new Error(data.error || 'Failed to translate');
+    }
+    const data = await res.json();
+    translatedChunks.push(data.translatedText);
   }
-  const data = await res.json();
-  return data.translatedText;
+
+  return translatedChunks.join(' ');
 }
 
 interface MessageTranslatorProps {
-  originalText: string;
+  originalText?: string;
   originalHtml?: string;
   onTranslated?: (translatedText: string, translatedHtml: string) => void;
 }
@@ -55,24 +62,19 @@ interface MessageTranslatorProps {
 export function MessageTranslator({ originalText, originalHtml, onTranslated }: MessageTranslatorProps) {
   const [targetLang, setTargetLang] = useState('ru');
   const [translatedText, setTranslatedText] = useState<string | null>(null);
-  const [translatedHtml, setTranslatedHtml] = useState<string | null>(null);
-  const [showOriginal, setShowOriginal] = useState(true);
+  const [showOriginal, setShowOriginal] = useState(false);
+
+  const sourceText = useMemo(() => {
+    if (originalText?.trim()) return originalText;
+    return originalHtml ? htmlToPlainText(originalHtml) : '';
+  }, [originalText, originalHtml]);
 
   const translateMutation = useMutation({
-    mutationFn: () => translateText(originalText, targetLang),
+    mutationFn: () => translateText(sourceText, targetLang),
     onSuccess: (translated) => {
       setTranslatedText(translated);
-      const htmlTranslated = originalHtml
-        ? originalHtml.replace(/<[^>]*>/g, (match) => {
-            const textContent = originalHtml.replace(/<[^>]*>/g, '');
-            const translatedContent = translated;
-            return match;
-          })
-        : translated.replace(/\n/g, '<br>');
-      setTranslatedHtml(htmlTranslated);
-      if (onTranslated) {
-        onTranslated(translated, htmlTranslated);
-      }
+      setShowOriginal(false);
+      onTranslated?.(translated, escapePlainText(translated));
       toast.success('Письмо переведено');
     },
     onError: (error: Error) => {
@@ -84,13 +86,7 @@ export function MessageTranslator({ originalText, originalHtml, onTranslated }: 
     translateMutation.mutate();
   };
 
-  // Sanitize HTML before rendering to prevent XSS from email content.
-  const safeOriginal = originalHtml
-    ? sanitizeHtml(originalHtml)
-    : escapePlainText(originalText);
-  const safeTranslated = translatedHtml
-    ? sanitizeHtml(translatedHtml)
-    : escapePlainText(translatedText ?? '');
+  const displayedText = showOriginal ? sourceText : translatedText ?? '';
 
   return (
     <div className="space-y-4">
@@ -113,7 +109,7 @@ export function MessageTranslator({ originalText, originalHtml, onTranslated }: 
         </select>
         <Button
           onClick={handleTranslate}
-          disabled={translateMutation.isPending}
+          disabled={translateMutation.isPending || !sourceText.trim()}
           size="sm"
         >
           {translateMutation.isPending ? (
@@ -128,7 +124,7 @@ export function MessageTranslator({ originalText, originalHtml, onTranslated }: 
             </>
           )}
         </Button>
-        {translatedText && (
+        {translatedText !== null && (
           <Button
             variant="outline"
             onClick={() => setShowOriginal(!showOriginal)}
@@ -139,17 +135,14 @@ export function MessageTranslator({ originalText, originalHtml, onTranslated }: 
         )}
       </div>
 
-      {translatedText && (
+      {translatedText !== null && (
         <div className="rounded-lg border bg-card p-4">
           <div className="text-sm font-medium mb-2">
             {showOriginal ? 'Оригинал' : 'Перевод'}
           </div>
-          <div
-            className="prose prose-sm max-w-none"
-            dangerouslySetInnerHTML={{
-              __html: showOriginal ? safeOriginal : safeTranslated,
-            }}
-          />
+          <div className="prose prose-sm max-w-none whitespace-pre-wrap break-words">
+            {displayedText}
+          </div>
         </div>
       )}
     </div>

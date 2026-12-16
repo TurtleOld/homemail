@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getSession } from '@/lib/session';
 import { z } from 'zod';
 import { logger } from '@/lib/logger';
+import { MAX_TRANSLATE_TEXT_LENGTH } from '@/lib/translation';
 
 // ── Feature flag ──────────────────────────────────────────────────────────────
 //
@@ -14,13 +15,11 @@ import { logger } from '@/lib/logger';
 // Users should be informed of this in the UI.
 const TRANSLATE_PROVIDER = (process.env.TRANSLATE_PROVIDER ?? 'google').toLowerCase();
 
-/** Maximum characters allowed in a single translate request. */
-const MAX_TEXT_LENGTH = 5000;
 
 const TRANSLATE_REQUEST_TIMEOUT_MS = 10_000;
 
 const translateSchema = z.object({
-  text: z.string().min(1).max(MAX_TEXT_LENGTH),
+  text: z.string().min(1).max(MAX_TRANSLATE_TEXT_LENGTH),
   targetLang: z.string().length(2),
   sourceLang: z.string().length(2).optional(),
 });
