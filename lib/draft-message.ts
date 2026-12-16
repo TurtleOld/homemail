@@ -22,6 +22,8 @@ export function draftFromMessageDetail(messageDetail: MessageDetail): Draft {
     html:
       messageDetail.body.html || messageDetail.body.text?.replace(/\n/g, '<br>') || '',
     attachments: draftAttachmentsFromMessage(messageDetail.attachments),
+    ...(messageDetail.inReplyTo ? { inReplyTo: messageDetail.inReplyTo } : {}),
+    ...(messageDetail.references?.length ? { references: messageDetail.references } : {}),
   };
 }
 

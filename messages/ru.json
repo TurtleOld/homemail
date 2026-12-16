@@ -239,6 +239,8 @@
     "defaultBadge": "(по умолчанию)",
     "attachments": "Вложения ({count}):",
     "removeAttachment": "Удалить вложение {filename}",
+    "insertImage": "Вставить изображение",
+    "inlineImageUnsupported": "Формат файла \"{filename}\" не поддерживается для вставки в письмо",
     "dropzone": "Перетащите файл сюда или нажмите для выбора",
     "maxFileSize": "Максимальный размер файла: {size}MB",
     "scheduleSend": "Запланировать отправку",

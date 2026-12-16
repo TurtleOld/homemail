@@ -142,6 +142,8 @@ async function processScheduledMessages() {
               filename: att.filename,
               mime: att.mime,
               data: Buffer.from(att.data, 'base64'),
+              ...(att.disposition ? { disposition: att.disposition } : {}),
+              ...(att.contentId ? { contentId: att.contentId } : {}),
             })),
           });
           sentMessageId =

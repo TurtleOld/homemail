@@ -13,7 +13,9 @@ import {
   MAX_ATTACHMENT_BYTES,
   MAX_ATTACHMENT_COUNT,
   MAX_ATTACHMENT_TOTAL_BYTES,
+  MAX_INLINE_IMAGE_BYTES,
 } from '@/lib/mail-request-limits';
+import { isAllowedInlineImageMime } from '@/lib/inline-images';
 
 /**
  * Checks that a string is padded standard base64, without recursing over it.
@@ -69,24 +71,63 @@ export function decodedBase64Size(value: string): number {
 const attachmentFile = {
   filename: z.string().min(1).max(255),
   mime: z.string().min(1).max(100),
+  disposition: z.enum(['attachment', 'inline']).optional(),
+  contentId: z.string().min(1).max(255).optional(),
 };
 
+function validateInlineAttachment(
+  attachment: { disposition?: 'attachment' | 'inline'; contentId?: string; mime: string },
+  context: z.RefinementCtx
+): void {
+  if (attachment.disposition !== 'inline') return;
+  if (!attachment.contentId?.trim()) {
+    context.addIssue({
+      code: 'custom',
+      path: ['contentId'],
+      message: 'Inline attachment requires a contentId',
+    });
+  }
+  if (!isAllowedInlineImageMime(attachment.mime)) {
+    context.addIssue({
+      code: 'custom',
+      path: ['mime'],
+      message: 'Inline attachment must be an allowed image type',
+    });
+  }
+}
+
 export const attachmentInputSchema = z.union([
-  z.object({
-    ...attachmentFile,
-    data: z
-      .string()
-      .refine(isBase64, {
-        message: 'Attachment content must be base64',
-      })
-      .refine((value) => decodedBase64Size(value) <= MAX_ATTACHMENT_BYTES, {
-        message: `Attachment content must be at most ${MAX_ATTACHMENT_BYTES / (1024 * 1024)} MiB`,
-      }),
-  }),
-  z.object({
-    ...attachmentFile,
-    blobId: z.string().min(1).max(255),
-  }),
+  z
+    .object({
+      ...attachmentFile,
+      data: z
+        .string()
+        .refine(isBase64, {
+          message: 'Attachment content must be base64',
+        })
+        .refine((value) => decodedBase64Size(value) <= MAX_ATTACHMENT_BYTES, {
+          message: `Attachment content must be at most ${MAX_ATTACHMENT_BYTES / (1024 * 1024)} MiB`,
+        }),
+    })
+    .superRefine((attachment, context) => {
+      validateInlineAttachment(attachment, context);
+      if (
+        attachment.disposition === 'inline' &&
+        decodedBase64Size(attachment.data) > MAX_INLINE_IMAGE_BYTES
+      ) {
+        context.addIssue({
+          code: 'custom',
+          path: ['data'],
+          message: `Inline image must be at most ${MAX_INLINE_IMAGE_BYTES / (1024 * 1024)} MiB`,
+        });
+      }
+    }),
+  z
+    .object({
+      ...attachmentFile,
+      blobId: z.string().min(1).max(255),
+    })
+    .superRefine(validateInlineAttachment),
 ]);
 
 /**
@@ -122,13 +163,23 @@ export type AttachmentInputPayload = z.infer<typeof attachmentInputSchema>;
 export function toOutgoingAttachments(
   attachments: AttachmentInputPayload[] | undefined
 ): OutgoingAttachment[] | undefined {
-  return attachments?.map((attachment) =>
-    'blobId' in attachment
-      ? { filename: attachment.filename, mime: attachment.mime, blobId: attachment.blobId }
+  return attachments?.map((attachment) => {
+    const meta = {
+      ...(attachment.disposition ? { disposition: attachment.disposition } : {}),
+      ...(attachment.contentId ? { contentId: attachment.contentId } : {}),
+    };
+    return 'blobId' in attachment
+      ? {
+          filename: attachment.filename,
+          mime: attachment.mime,
+          blobId: attachment.blobId,
+          ...meta,
+        }
       : {
           filename: attachment.filename,
           mime: attachment.mime,
           data: Buffer.from(attachment.data, 'base64'),
-        }
-  );
+          ...meta,
+        };
+  });
 }

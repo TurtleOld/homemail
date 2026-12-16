@@ -76,6 +76,8 @@ async function resolveScheduledAttachments(
       filename: attachment.filename,
       mime: attachment.mime,
       data: content.toString('base64'),
+      ...(attachment.disposition ? { disposition: attachment.disposition } : {}),
+      ...(attachment.contentId ? { contentId: attachment.contentId } : {}),
     });
   }
 

@@ -35,6 +35,8 @@ export interface ScheduledMessage {
     filename: string;
     mime: string;
     data: string;
+    disposition?: 'attachment' | 'inline';
+    contentId?: string;
   }>;
   sendAt: string;
   draftId?: string;

@@ -3,8 +3,9 @@ import dns from 'node:dns/promises';
 import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
+import { MAX_INLINE_IMAGE_BYTES } from '@/lib/mail-request-limits';
 
-const MAX_BYTES = 8 * 1024 * 1024;
+const MAX_BYTES = MAX_INLINE_IMAGE_BYTES;
 const MAX_REDIRECTS = 4;
 const TIMEOUT_MS = 8_000;
 const CACHE_TTL_MS = 10 * 60 * 1000;

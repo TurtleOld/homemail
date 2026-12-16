@@ -24,6 +24,7 @@ import type {
   SavedDraft,
 } from '@/lib/types';
 import { draftAttachmentsFromMessage } from '@/lib/draft-attachments';
+import { createInlineContentId } from '@/lib/inline-images';
 import { logger } from '@/lib/logger';
 import {
   JMAPClient,
@@ -550,7 +551,8 @@ type AttachmentPart = {
   blobId: string;
   type: string;
   name: string;
-  disposition: 'attachment';
+  disposition: 'attachment' | 'inline';
+  cid?: string;
 };
 
 /**
@@ -579,11 +581,15 @@ async function uploadAttachmentPart(
     blobId = await client.uploadBlob(attachment.data, accountId, attachment.mime);
   }
 
+  const disposition = attachment.disposition === 'inline' ? 'inline' : 'attachment';
+  const contentId = attachment.contentId?.trim().replace(/^<|>$/g, '');
+
   return {
     blobId,
     type: attachment.mime,
     name: attachment.filename,
-    disposition: 'attachment',
+    disposition,
+    ...(disposition === 'inline' ? { cid: contentId || createInlineContentId() } : {}),
   };
 }
 
@@ -607,7 +613,25 @@ function buildBodyStructure(
   if (attachmentParts.length === 0) {
     return bodyPart;
   }
-  return { type: 'multipart/mixed', subParts: [bodyPart, ...attachmentParts] };
+
+  const inlineParts = attachmentParts.filter((part) => part.disposition === 'inline');
+  const regularParts = attachmentParts.filter((part) => part.disposition !== 'inline');
+  // Inline images referenced from the HTML belong in multipart/related next to
+  // the body, or clients show them as separate attachments instead of in place.
+  // RFC 2387 section 3.1 requires the type parameter naming the root part.
+  const rootType = typeof bodyPart.type === 'string' ? bodyPart.type : 'text/html';
+  const bodyWithInline =
+    inlineParts.length > 0
+      ? {
+          type: `multipart/related; type="${rootType}"`,
+          subParts: [bodyPart, ...inlineParts],
+        }
+      : bodyPart;
+
+  if (regularParts.length === 0) {
+    return bodyWithInline;
+  }
+  return { type: 'multipart/mixed', subParts: [bodyWithInline, ...regularParts] };
 }
 
 /**
@@ -2977,6 +3001,10 @@ export class StalwartJMAPProvider implements MailProvider {
               value: draft.html || '',
             },
           },
+          ...(draft.inReplyTo ? { inReplyTo: [draft.inReplyTo] } : {}),
+          ...(draft.references && draft.references.length > 0
+            ? { references: draft.references }
+            : {}),
         };
 
         // bodyValues is immutable on update in JMAP (RFC 8621), so the draft is
@@ -3100,7 +3128,17 @@ export class StalwartJMAPProvider implements MailProvider {
 
       const emails = await client.getEmails([draftId], {
         accountId: actualAccountId,
-        properties: ['id', 'to', 'cc', 'bcc', 'subject', 'bodyValues', 'htmlBody'],
+        properties: [
+          'id',
+          'to',
+          'cc',
+          'bcc',
+          'subject',
+          'bodyValues',
+          'htmlBody',
+          'inReplyTo',
+          'references',
+        ],
         fetchHTMLBodyValues: true,
         fetchTextBodyValues: true,
       });
@@ -3125,6 +3163,8 @@ export class StalwartJMAPProvider implements MailProvider {
         bcc: email.bcc?.map((b) => b.email),
         subject: email.subject || '',
         html,
+        ...(email.inReplyTo?.[0] ? { inReplyTo: email.inReplyTo[0] } : {}),
+        ...(email.references?.length ? { references: email.references } : {}),
       };
     } catch (error) {
       throw error;

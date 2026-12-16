@@ -74,6 +74,68 @@ describe('StalwartJMAPProvider sendMessage', () => {
     ).resolves.toEqual({ messageId: 'email-1', sentFolderMoveFailed: true });
   });
 
+  it('sends inline images as related parts with their content ids', async () => {
+    const createAndSendEmail = vi.fn().mockResolvedValue('email-1');
+    const uploadBlob = vi
+      .fn()
+      .mockImplementation(async (_data: Buffer, _account: string, mime: string) =>
+        mime === 'image/png' ? 'blob-logo' : 'blob-report'
+      );
+    const provider = providerWithClient({ ...sendClient(createAndSendEmail), uploadBlob });
+
+    await provider.sendMessage('account-1', {
+      to: ['recipient@example.test'],
+      subject: 'Inline image',
+      html: '<p><img src="cid:logo@homemail"></p>',
+      attachments: [
+        {
+          filename: 'logo.png',
+          mime: 'image/png',
+          data: Buffer.from('png-bytes'),
+          disposition: 'inline',
+          contentId: 'logo@homemail',
+        },
+        {
+          filename: 'report.pdf',
+          mime: 'application/pdf',
+          data: Buffer.from('pdf-bytes'),
+        },
+      ],
+    });
+
+    const sent = createAndSendEmail.mock.calls[0]![0] as { email: Record<string, any> };
+    expect(sent.email.bodyStructure).toEqual({
+      type: 'multipart/mixed',
+      subParts: [
+        {
+          type: 'multipart/related; type="multipart/alternative"',
+          subParts: [
+            {
+              type: 'multipart/alternative',
+              subParts: [
+                { partId: 'plain', type: 'text/plain' },
+                { partId: 'html', type: 'text/html' },
+              ],
+            },
+            {
+              blobId: 'blob-logo',
+              type: 'image/png',
+              name: 'logo.png',
+              disposition: 'inline',
+              cid: 'logo@homemail',
+            },
+          ],
+        },
+        {
+          blobId: 'blob-report',
+          type: 'application/pdf',
+          name: 'report.pdf',
+          disposition: 'attachment',
+        },
+      ],
+    });
+  });
+
   it('propagates a rejected submission from the combined batch', async () => {
     const createAndSendEmail = vi
       .fn()

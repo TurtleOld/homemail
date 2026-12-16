@@ -61,6 +61,41 @@ describe('draftFromMessageDetail', () => {
 
     expect(draft.html).toBe('line one<br>line two');
   });
+
+  it('keeps threading headers and inline images of a saved reply draft', () => {
+    const draft = draftFromMessageDetail(
+      messageDetail({
+        inReplyTo: 'original@example.test',
+        references: ['root@example.test', 'original@example.test'],
+        body: { html: '<p><img src="/api/mail/resources/image/token.sig"></p>' },
+        attachments: [
+          {
+            id: 'blob-logo',
+            filename: 'logo.png',
+            mime: 'image/png',
+            size: 12,
+            contentId: 'logo@homemail',
+            disposition: 'inline',
+          },
+        ],
+      })
+    );
+
+    expect(draft).toMatchObject({
+      inReplyTo: 'original@example.test',
+      references: ['root@example.test', 'original@example.test'],
+      attachments: [
+        {
+          filename: 'logo.png',
+          mime: 'image/png',
+          size: 12,
+          blobId: 'blob-logo',
+          contentId: 'logo@homemail',
+          disposition: 'inline',
+        },
+      ],
+    });
+  });
 });
 
 const base = {

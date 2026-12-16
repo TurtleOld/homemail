@@ -46,6 +46,17 @@ function attachmentPart(blobId: string, name = 'report.pdf', size = 9) {
   };
 }
 
+function inlineImagePart(blobId: string, contentId = 'logo@homemail') {
+  return {
+    blobId,
+    type: 'image/png',
+    name: 'logo.png',
+    size: 12,
+    disposition: 'inline',
+    cid: contentId,
+  };
+}
+
 function draftClient(
   request: ReturnType<typeof vi.fn>,
   options: {
@@ -256,6 +267,168 @@ describe('StalwartJMAPProvider saveDraft attachments', () => {
     expect(second.attachments).toEqual([
       { filename: 'report.pdf', mime: 'application/pdf', size: 9, blobId: 'blob-c' },
     ]);
+  });
+
+  it('stores an inline image as a related part with a Content-ID', async () => {
+    const request = vi.fn().mockResolvedValue(createdResponse('draft-1'));
+    const uploadBlob = vi.fn().mockResolvedValue('blob-logo');
+    const provider = providerWithClient(
+      draftClient(request, {
+        uploadBlob,
+        storedDrafts: {
+          'draft-1': {
+            id: 'draft-1',
+            bodyStructure: {
+              type: 'multipart/related',
+              subParts: [
+                { partId: 'body', type: 'text/html' },
+                inlineImagePart('blob-logo'),
+              ],
+            },
+          },
+        },
+      })
+    );
+
+    const saved = await provider.saveDraft('account-1', {
+      to: [],
+      subject: 'Inline',
+      html: '<p><img src="cid:logo@homemail"></p>',
+      attachments: [
+        {
+          filename: 'logo.png',
+          mime: 'image/png',
+          data: Buffer.from('png-bytes'),
+          disposition: 'inline',
+          contentId: 'logo@homemail',
+        },
+      ],
+    });
+
+    expect(uploadBlob).toHaveBeenCalledWith(
+      Buffer.from('png-bytes'),
+      'account-1',
+      'image/png'
+    );
+    const body = setArgs(request, 0).create!.draft1!;
+    expect(body.bodyStructure).toEqual({
+      type: 'multipart/related; type="text/html"',
+      subParts: [
+        { partId: 'body', type: 'text/html' },
+        {
+          blobId: 'blob-logo',
+          type: 'image/png',
+          name: 'logo.png',
+          disposition: 'inline',
+          cid: 'logo@homemail',
+        },
+      ],
+    });
+    expect(saved).toEqual({
+      id: 'draft-1',
+      attachments: [
+        {
+          filename: 'logo.png',
+          mime: 'image/png',
+          size: 12,
+          blobId: 'blob-logo',
+          contentId: 'logo@homemail',
+          disposition: 'inline',
+        },
+      ],
+    });
+  });
+
+  it('keeps inline images related to the body and regular attachments separate', async () => {
+    const request = vi.fn().mockResolvedValue(createdResponse('draft-1'));
+    const uploadBlob = vi
+      .fn()
+      .mockImplementation(async (_data: Buffer, _account: string, mime: string) =>
+        mime === 'image/png' ? 'blob-logo' : 'blob-report'
+      );
+    const provider = providerWithClient(
+      draftClient(request, {
+        uploadBlob,
+        storedDrafts: {
+          'draft-1': {
+            id: 'draft-1',
+            bodyStructure: {
+              type: 'multipart/mixed',
+              subParts: [
+                {
+                  type: 'multipart/related',
+                  subParts: [{ partId: 'body', type: 'text/html' }, inlineImagePart('blob-logo')],
+                },
+                attachmentPart('blob-report'),
+              ],
+            },
+          },
+        },
+      })
+    );
+
+    await provider.saveDraft('account-1', {
+      to: [],
+      subject: 'Mixed',
+      html: '<p><img src="cid:logo@homemail"></p>',
+      attachments: [
+        {
+          filename: 'logo.png',
+          mime: 'image/png',
+          data: Buffer.from('png-bytes'),
+          disposition: 'inline',
+          contentId: 'logo@homemail',
+        },
+        {
+          filename: 'report.pdf',
+          mime: 'application/pdf',
+          data: Buffer.from('pdf-bytes'),
+        },
+      ],
+    });
+
+    const body = setArgs(request, 0).create!.draft1!;
+    expect(body.bodyStructure).toEqual({
+      type: 'multipart/mixed',
+      subParts: [
+        {
+          type: 'multipart/related; type="text/html"',
+          subParts: [
+            { partId: 'body', type: 'text/html' },
+            {
+              blobId: 'blob-logo',
+              type: 'image/png',
+              name: 'logo.png',
+              disposition: 'inline',
+              cid: 'logo@homemail',
+            },
+          ],
+        },
+        {
+          blobId: 'blob-report',
+          type: 'application/pdf',
+          name: 'report.pdf',
+          disposition: 'attachment',
+        },
+      ],
+    });
+  });
+
+  it('keeps threading headers on the saved draft', async () => {
+    const request = vi.fn().mockResolvedValue(createdResponse('draft-1'));
+    const provider = providerWithClient(draftClient(request));
+
+    await provider.saveDraft('account-1', {
+      to: [] as string[],
+      subject: 'Re: Subject',
+      html: '<p>Reply</p>',
+      inReplyTo: 'original@example.test',
+      references: ['root@example.test', 'original@example.test'],
+    });
+
+    const body = setArgs(request, 0).create!.draft1!;
+    expect(body.inReplyTo).toEqual(['original@example.test']);
+    expect(body.references).toEqual(['root@example.test', 'original@example.test']);
   });
 
   it('keeps the draft body alone when nothing is attached', async () => {

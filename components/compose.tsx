@@ -1,7 +1,8 @@
 'use client';
 
 import { useState, useEffect, useCallback, useRef } from 'react';
-import { useEditor, EditorContent } from '@tiptap/react';
+import { Node, mergeAttributes } from '@tiptap/core';
+import { useEditor, EditorContent, type Editor } from '@tiptap/react';
 import StarterKit from '@tiptap/starter-kit';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -22,6 +23,7 @@ import {
   Mail,
   Maximize2,
   Minimize2,
+  ImagePlus,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { validateEmail, parseEmailList } from '@/lib/utils';
@@ -31,13 +33,31 @@ import {
   applySavedAttachments,
   draftAttachmentPayload,
   mergeReopenedAttachments,
+  pairSavedAttachments,
 } from '@/lib/draft-attachments';
 import { createSaveQueue } from '@/lib/draft-save-queue';
 import {
   MAX_ATTACHMENT_BYTES,
   MAX_ATTACHMENT_COUNT,
   MAX_ATTACHMENT_TOTAL_BYTES,
+  MAX_INLINE_IMAGE_BYTES,
 } from '@/lib/mail-request-limits';
+import {
+  INLINE_IMAGE_MIME_TYPES,
+  annotateInlineImageCids,
+  attachInlineImagePreviews,
+  createInlineContentId,
+  inlineImagePreviewSrc,
+  isAllowedInlineImageMime,
+  isInlineImageSizeAllowed,
+  normalizeInlineContentId,
+  containsPastedDataImage,
+  prepareOutgoingInlineImages,
+  preparePastedHtmlInlineImages,
+  pruneUnreferencedInlineAttachments,
+  refreshInlinePreviewSources,
+  stripUnsafeInlineImageTags,
+} from '@/lib/inline-images';
 import { ContactAutocomplete } from './contact-autocomplete';
 import {
   DropdownMenu,
@@ -53,7 +73,127 @@ import {
   templateBodyToHtml,
 } from '@/lib/email-templates';
 
-export const composeExtensions = [StarterKit.configure({ link: { openOnClick: false } })];
+const InlineImage = Node.create({
+  name: 'image',
+  inline: true,
+  group: 'inline',
+  atom: true,
+  draggable: true,
+  addAttributes() {
+    return {
+      src: { default: null },
+      alt: { default: null },
+      title: { default: null },
+      cid: {
+        default: null,
+        parseHTML: (element) => element.getAttribute('data-cid'),
+        renderHTML: (attributes) =>
+          attributes.cid ? { 'data-cid': String(attributes.cid) } : {},
+      },
+    };
+  },
+  parseHTML() {
+    return [{ tag: 'img[src]' }];
+  },
+  renderHTML({ HTMLAttributes }) {
+    return ['img', mergeAttributes(HTMLAttributes)];
+  },
+});
+
+export const composeExtensions = [
+  StarterKit.configure({ link: { openOnClick: false } }),
+  InlineImage,
+];
+
+/**
+ * Collects image files from a paste event.
+ *
+ * Args:
+ *   event: Clipboard event of the editor.
+ *
+ * Returns:
+ *   Image files pasted into the editor, in paste order.
+ */
+function hasVisibleHtml(html: string): boolean {
+  const text = html.replace(/<[^>]*>/g, '').replace(/&nbsp;/gi, ' ').trim();
+  if (text) return true;
+  return /<(img|hr|table|ul|ol|blockquote)\b/i.test(html);
+}
+
+/**
+ * Rewrites image sources in the live editor without replacing its document.
+ *
+ * Args:
+ *   editor: TipTap editor holding the draft body.
+ *   replacements: Previous source to refreshed source.
+ *
+ * Returns:
+ *   True when at least one node was updated.
+ */
+function refreshEditorInlineImageSources(
+  editor: Editor | null,
+  replacements: Map<string, string>
+): boolean {
+  if (!editor || replacements.size === 0) return false;
+  const state = editor.state;
+  const view = editor.view;
+  if (!state || !view || typeof view.dispatch !== 'function') return false;
+
+  const byContentId = new Map<string, string>();
+  for (const [contentId, source] of replacements) {
+    byContentId.set(normalizeInlineContentId(contentId), source);
+  }
+  const changes: Array<{ pos: number; attrs: Record<string, unknown> }> = [];
+  state.doc.descendants((node, pos) => {
+    if (node.type?.name !== 'image') return;
+    const cid = typeof node.attrs?.cid === 'string' ? node.attrs.cid : '';
+    const next = cid ? byContentId.get(normalizeInlineContentId(cid)) : undefined;
+    if (next && node.attrs?.src !== next) {
+      changes.push({ pos, attrs: { ...node.attrs, src: next } });
+    }
+  });
+  if (changes.length === 0) return false;
+
+  let transaction = state.tr;
+  for (const change of changes) {
+    transaction = transaction.setNodeMarkup(change.pos, undefined, change.attrs);
+  }
+  view.dispatch(transaction);
+  return true;
+}
+
+function previewSourceReplacements(
+  sent: Array<DraftAttachment & { id: string }>,
+  saved: DraftAttachment[]
+): Map<string, string> {
+  const replacements = new Map<string, string>();
+  const pairs = pairSavedAttachments(sent, saved);
+  for (const row of sent) {
+    if (row.disposition !== 'inline' || !row.contentId) continue;
+    const savedItem = pairs.get(row.id);
+    if (!savedItem?.previewSrc) continue;
+    replacements.set(normalizeInlineContentId(row.contentId), savedItem.previewSrc);
+  }
+  return replacements;
+}
+
+function clipboardImageFiles(event: ClipboardEvent): File[] {
+  const files: File[] = [];
+  const items = event.clipboardData?.items;
+  if (items) {
+    for (const item of Array.from(items)) {
+      if (item.kind !== 'file' || !item.type.startsWith('image/')) continue;
+      const file = item.getAsFile();
+      if (file) files.push(file);
+    }
+  }
+  if (files.length === 0) {
+    for (const file of Array.from(event.clipboardData?.files ?? [])) {
+      if (file.type.startsWith('image/')) files.push(file);
+    }
+  }
+  return files;
+}
 
 function removeSignatureFromHtml(html: string, signatures: Signature[]): string {
   if (signatures.length === 0) return html;
@@ -83,6 +223,8 @@ export interface MinimizedDraft {
   html: string;
   identityId?: string;
   attachments?: DraftAttachment[];
+  inReplyTo?: string;
+  references?: string[];
 }
 
 /**
@@ -101,6 +243,8 @@ export interface SavedDraftTab {
   html: string;
   identityId?: string;
   attachments: DraftAttachment[];
+  inReplyTo?: string;
+  references?: string[];
 }
 
 let attachmentIdCounter = 0;
@@ -291,6 +435,10 @@ export function Compose({
     return defaultSig?.id || (signatures.length > 0 ? signatures[0]!.id : null);
   });
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const imageInputRef = useRef<HTMLInputElement>(null);
+  const inlineImageInsertRef = useRef<(files: File[]) => void>(() => {});
+  const htmlInsertRef = useRef<(html: string) => boolean>(() => false);
+  const editorRef = useRef<Editor | null>(null);
   const suppressDirtyRef = useRef(false);
   const hydratedAttachmentsRef = useRef<string | null>(null);
   const hydratedRowsRef = useRef<AttachmentFile[]>([]);
@@ -302,6 +450,8 @@ export function Compose({
   const isDirtyRef = useRef(false);
   const sessionIdRef = useRef(0);
   const attachmentsRef = useRef(attachments);
+  const pendingAttachmentCountRef = useRef(0);
+  const pendingAttachmentBytesRef = useRef(0);
   const fileAddQueueRef = useRef<Promise<void>>(Promise.resolve());
   const sendInProgressRef = useRef(false);
   const deleteInProgressRef = useRef(false);
@@ -432,8 +582,43 @@ export function Compose({
           mode === 'inline' ? 'min-h-[180px]' : 'min-h-[300px] max-md:min-h-[220px]'
         ),
       },
+      handlePaste: (_view, event) => {
+        const html = event.clipboardData?.getData?.('text/html') ?? '';
+        if (html && containsPastedDataImage(html)) {
+          if (!htmlInsertRef.current(html)) return false;
+          event.preventDefault();
+          return true;
+        }
+        const files = clipboardImageFiles(event);
+        if (files.length > 0) {
+          event.preventDefault();
+          inlineImageInsertRef.current(files);
+          return true;
+        }
+        if (!html || !htmlInsertRef.current(html)) return false;
+        event.preventDefault();
+        return true;
+      },
+      handleDrop: (_view, event) => {
+        const files = Array.from(event.dataTransfer?.files ?? []).filter((file) =>
+          file.type.startsWith('image/')
+        );
+        if (files.length > 0) {
+          event.preventDefault();
+          event.stopPropagation();
+          inlineImageInsertRef.current(files);
+          return true;
+        }
+        const html = event.dataTransfer?.getData?.('text/html') ?? '';
+        if (!html || !htmlInsertRef.current(html)) return false;
+        event.preventDefault();
+        event.stopPropagation();
+        return true;
+      },
+      transformPastedHTML: (html) => stripUnsafeInlineImageTags(html),
     },
   });
+  editorRef.current = editor;
 
   useEffect(() => {
     if (!editor || !open) {
@@ -460,8 +645,17 @@ export function Compose({
 
     tabIdRef.current = tabId ?? `draft_${Date.now()}`;
     sessionIdRef.current += 1;
+    pendingAttachmentCountRef.current = 0;
+    pendingAttachmentBytesRef.current = 0;
     isDirtyRef.current = false;
     setSelectedIdentityId(initialDraft?.identityId);
+    const restoredRows = (initialDraft?.attachments ?? []).map((attachment, index) => {
+      // The row identity survives a reopening of the tab, so a save can still
+      // map its answer onto this row after the draft was replaced.
+      const id = attachment.clientId ?? `${index}-${attachment.blobId ?? 'attachment'}`;
+      return { ...attachment, id, clientId: id };
+    });
+    const previewRows = attachInlineImagePreviews(initialDraft?.html ?? '', restoredRows);
 
     let fields: ComposerFields = {
       to: '',
@@ -484,7 +678,8 @@ export function Compose({
       };
       setDraftId(initialDraft.id);
       if (initialDraft.html) {
-        editor.commands.setContent(removeSignatureFromHtml(initialDraft.html, signatures));
+        const annotatedHtml = annotateInlineImageCids(initialDraft.html, previewRows);
+        editor.commands.setContent(removeSignatureFromHtml(annotatedHtml, signatures));
       }
     } else if (replyTo) {
       fields.to = (replyTo.recipients?.length ? replyTo.recipients : [replyTo.from.email]).join(
@@ -519,14 +714,10 @@ export function Compose({
     });
     setIsDirty(false);
 
-    const rows = (initialDraft?.attachments ?? []).map((attachment, index) => {
-      // The row identity survives a reopening of the tab, so a save can still
-      // map its answer onto this row after the draft was replaced.
-      const id = attachment.clientId ?? `${index}-${attachment.blobId ?? 'attachment'}`;
-      return { ...attachment, id, clientId: id };
-    });
-    hydratedRowsRef.current = rows;
-    setAttachments(rows);
+    hydratedRowsRef.current = previewRows;
+    attachmentsRef.current = previewRows;
+    draftStateRef.current = { ...draftStateRef.current, attachments: previewRows };
+    setAttachments(previewRows);
     didInitRef.current = true;
   }, [initialDraft, replyTo, forwardFrom, editor, open, signatures, tabId]);
 
@@ -674,13 +865,24 @@ export function Compose({
 
     // The response describes this snapshot: its attachment references line up
     // with `sent`, not with whatever the user changes while the request runs.
-    const sent = state.attachments;
+    const snapshotHtml = removeSignatureFromHtml(editor.getHTML(), signatures);
+    const prepared = prepareOutgoingInlineImages(snapshotHtml, state.attachments);
+    const sent = prepared.attachments;
     const revision = revisionRef.current;
+    const threading = {
+      ...(initialDraft?.inReplyTo ?? replyTo?.inReplyTo
+        ? { inReplyTo: initialDraft?.inReplyTo ?? replyTo?.inReplyTo }
+        : {}),
+      ...((initialDraft?.references ?? replyTo?.references)?.length
+        ? { references: initialDraft?.references ?? replyTo?.references }
+        : {}),
+    };
     let reopened = false;
 
     setSaving(true);
     try {
-      const html = removeSignatureFromHtml(editor.getHTML(), signatures);
+      const html = snapshotHtml;
+      const outgoingHtml = prepared.html;
 
       const res = await fetch('/api/mail/drafts', {
         method: 'POST',
@@ -691,9 +893,10 @@ export function Compose({
           cc: ccList,
           bcc: bccList,
           subject: state.subject,
-          html,
+          html: outgoingHtml,
           identityId: state.identityId,
           attachments: draftAttachmentPayload(sent),
+          ...threading,
         }),
       });
 
@@ -712,6 +915,8 @@ export function Compose({
 
       const data = (await res.json()) as { id: string; attachments?: DraftAttachment[] };
       const draft: SavedDraft = { id: data.id, attachments: data.attachments ?? [] };
+      const previewReplacements = previewSourceReplacements(sent, draft.attachments);
+      const refreshedHtml = refreshInlinePreviewSources(html, previewReplacements);
       const tabAttachments = applySavedAttachments(sent, sent, draft.attachments);
       const savedTab: SavedDraftTab = {
         tabId,
@@ -722,9 +927,10 @@ export function Compose({
         showCc: state.showCc,
         showBcc: state.showBcc,
         subject: state.subject,
-        html,
+        html: refreshedHtml,
         identityId: state.identityId,
         attachments: tabAttachments,
+        ...threading,
       };
 
       if (sessionIdRef.current !== session) {
@@ -739,9 +945,11 @@ export function Compose({
       // The reference swap is written into the request state as well, because the
       // next save reads it before React has rendered this response.
       const live = draftStateRef.current;
+      const prunedLive = pruneUnreferencedInlineAttachments(editor.getHTML(), live.attachments);
       const attachments = reopened
-        ? mergeReopenedAttachments(tabAttachments, hydratedRowsRef.current, live.attachments)
-        : applySavedAttachments(live.attachments, sent, draft.attachments);
+        ? mergeReopenedAttachments(tabAttachments, hydratedRowsRef.current, prunedLive)
+        : applySavedAttachments(prunedLive, sent, draft.attachments);
+      attachmentsRef.current = attachments;
 
       if (reopened) {
         const hydrated = hydratedFieldsRef.current;
@@ -787,11 +995,28 @@ export function Compose({
         setDraftId(draft.id);
       }
 
-      setAttachments((prev) =>
-        reopened
-          ? mergeReopenedAttachments(tabAttachments, hydratedRowsRef.current, prev)
-          : applySavedAttachments(prev, sent, draft.attachments)
-      );
+      if (previewReplacements.size > 0) {
+        const suppressed = suppressDirtyRef.current;
+        suppressDirtyRef.current = true;
+        const changed = refreshEditorInlineImageSources(editor, previewReplacements);
+        if (changed && !suppressed) {
+          requestAnimationFrame(() => {
+            suppressDirtyRef.current = false;
+          });
+        } else if (!changed) {
+          suppressDirtyRef.current = suppressed;
+        }
+      }
+
+      setAttachments((prev) => {
+        const pruned = pruneUnreferencedInlineAttachments(editor.getHTML(), prev);
+        const next = reopened
+          ? mergeReopenedAttachments(tabAttachments, hydratedRowsRef.current, pruned)
+          : applySavedAttachments(pruned, sent, draft.attachments);
+        attachmentsRef.current = next;
+        draftStateRef.current = { ...draftStateRef.current, attachments: next };
+        return next;
+      });
       onDraftSavedRef.current?.(savedTab);
       if (!reopened && revisionRef.current === revision) {
         isDirtyRef.current = false;
@@ -809,7 +1034,7 @@ export function Compose({
     } finally {
       setSaving(false);
     }
-  }, [editor, signatures, getCsrfHeader, t]);
+  }, [editor, signatures, getCsrfHeader, t, initialDraft, replyTo]);
 
   /**
    * Saves run one at a time; a caller arriving mid-request joins the running
@@ -931,18 +1156,21 @@ export function Compose({
         }
       }
 
+      const inReplyTo = initialDraft?.inReplyTo ?? replyTo?.inReplyTo;
+      const references = initialDraft?.references ?? replyTo?.references;
+      const prepared = prepareOutgoingInlineImages(html, sendState.attachments);
       const body: any = {
         to: toList,
         cc: sendState.showCc ? parseEmailList(sendState.cc) : [],
         bcc: sendState.showBcc ? parseEmailList(sendState.bcc) : [],
         subject: sendState.subject,
-        html,
+        html: prepared.html,
         draftId: sendState.draftId,
         identityId: sendState.identityId,
-        attachments: draftAttachmentPayload(sendState.attachments),
+        attachments: draftAttachmentPayload(prepared.attachments),
         requestReadReceipt,
-        ...(replyTo?.inReplyTo ? { inReplyTo: replyTo.inReplyTo } : {}),
-        ...(replyTo?.references?.length ? { references: replyTo.references } : {}),
+        ...(inReplyTo ? { inReplyTo } : {}),
+        ...(references?.length ? { references } : {}),
       };
 
       if (scheduledSend) {
@@ -1070,66 +1298,225 @@ export function Compose({
     });
   };
 
-  const addFiles = async (files: File[]) => {
+  const appendAttachmentRows = (newRows: AttachmentFile[]) => {
+    if (newRows.length === 0) return;
+    attachmentsRef.current = [...attachmentsRef.current, ...newRows];
+    draftStateRef.current = { ...draftStateRef.current, attachments: attachmentsRef.current };
+    setAttachments((prev) => [...prev, ...newRows]);
+  };
+
+  const addFiles = async (files: File[], options: { inline?: boolean } = {}) => {
+    const inline = options.inline === true;
     const session = sessionIdRef.current;
     const newAttachments: AttachmentFile[] = [];
-    const existing = attachmentsRef.current;
-    let totalBytes = existing.reduce((total, attachment) => total + (attachment.size ?? 0), 0);
-    let count = existing.length;
+    const insertedImages: Array<{
+      type: 'image';
+      attrs: { src: string; alt: string; cid: string };
+    }> = [];
+    const activeEditor = editorRef.current;
+    const currentCounted = () =>
+      activeEditor
+        ? pruneUnreferencedInlineAttachments(activeEditor.getHTML(), attachmentsRef.current)
+        : attachmentsRef.current;
+    let reservedCount = 0;
+    let reservedBytes = 0;
 
-    for (let i = 0; i < files.length; i++) {
-      const file = files[i];
+    try {
+      for (let i = 0; i < files.length; i++) {
+        const file = files[i];
+        const mime = (file.type || '').trim().toLowerCase();
 
-      if (file.size > MAX_ATTACHMENT_BYTES) {
-        toast.error(
-          t('fileTooLarge', {
-            filename: file.name,
-            size: (MAX_ATTACHMENT_BYTES / 1024 / 1024).toFixed(0),
-          })
+        if (inline && !isAllowedInlineImageMime(mime)) {
+          toast.error(t('inlineImageUnsupported', { filename: file.name || 'image' }));
+          continue;
+        }
+
+        const exceedsSize = inline
+          ? !isInlineImageSizeAllowed(file.size)
+          : file.size > MAX_ATTACHMENT_BYTES;
+        if (exceedsSize) {
+          const maxBytes = inline ? MAX_INLINE_IMAGE_BYTES : MAX_ATTACHMENT_BYTES;
+          toast.error(
+            t('fileTooLarge', {
+              filename: file.name,
+              size: (maxBytes / 1024 / 1024).toFixed(0),
+            })
+          );
+          continue;
+        }
+
+        const counted = currentCounted();
+        const effectiveCount = counted.length + pendingAttachmentCountRef.current;
+        const effectiveBytes =
+          counted.reduce((total, attachment) => total + (attachment.size ?? 0), 0) +
+          pendingAttachmentBytesRef.current;
+
+        if (effectiveCount >= MAX_ATTACHMENT_COUNT) {
+          toast.error(t('tooManyAttachments', { count: MAX_ATTACHMENT_COUNT }));
+          break;
+        }
+
+        if (effectiveBytes + file.size > MAX_ATTACHMENT_TOTAL_BYTES) {
+          toast.error(
+            t('attachmentsTooLarge', { size: (MAX_ATTACHMENT_TOTAL_BYTES / 1024 / 1024).toFixed(0) })
+          );
+          break;
+        }
+
+        pendingAttachmentCountRef.current += 1;
+        pendingAttachmentBytesRef.current += file.size;
+        reservedCount += 1;
+        reservedBytes += file.size;
+
+        try {
+          const data = await readFileAsBase64(file);
+          // Another draft may have been opened while the file was read; a file
+          // picked for one draft must not land in another.
+          if (sessionIdRef.current !== session) return;
+          const id = createAttachmentId();
+          const filename = file.name || 'image';
+          if (inline) {
+            const contentId = createInlineContentId();
+            const previewSrc = inlineImagePreviewSrc(mime, data);
+            newAttachments.push({
+              id,
+              clientId: id,
+              filename,
+              size: file.size,
+              data,
+              mime,
+              disposition: 'inline',
+              contentId,
+              previewSrc,
+            });
+            insertedImages.push({
+              type: 'image',
+              attrs: { src: previewSrc, alt: filename, cid: contentId },
+            });
+          } else {
+            newAttachments.push({
+              id,
+              clientId: id,
+              filename,
+              size: file.size,
+              data,
+              mime: file.type || 'application/octet-stream',
+            });
+          }
+        } catch (error) {
+          if (sessionIdRef.current === session) {
+            pendingAttachmentCountRef.current = Math.max(
+              0,
+              pendingAttachmentCountRef.current - 1
+            );
+            pendingAttachmentBytesRef.current = Math.max(
+              0,
+              pendingAttachmentBytesRef.current - file.size
+            );
+          }
+          reservedCount -= 1;
+          reservedBytes -= file.size;
+          console.error('Error reading file:', error);
+          toast.error(t('fileReadError', { filename: file.name }));
+        }
+      }
+
+      if (newAttachments.length > 0) {
+        appendAttachmentRows(newAttachments);
+        if (insertedImages.length > 0) {
+          editor?.chain().focus().insertContent(insertedImages).run();
+        }
+        markDirty();
+      }
+    } finally {
+      if (sessionIdRef.current === session) {
+        pendingAttachmentCountRef.current = Math.max(
+          0,
+          pendingAttachmentCountRef.current - reservedCount
         );
-        continue;
-      }
-
-      if (count >= MAX_ATTACHMENT_COUNT) {
-        toast.error(t('tooManyAttachments', { count: MAX_ATTACHMENT_COUNT }));
-        break;
-      }
-
-      if (totalBytes + file.size > MAX_ATTACHMENT_TOTAL_BYTES) {
-        toast.error(
-          t('attachmentsTooLarge', { size: (MAX_ATTACHMENT_TOTAL_BYTES / 1024 / 1024).toFixed(0) })
+        pendingAttachmentBytesRef.current = Math.max(
+          0,
+          pendingAttachmentBytesRef.current - reservedBytes
         );
-        break;
       }
-
-      try {
-        const data = await readFileAsBase64(file);
-        // Another draft may have been opened while the file was read; a file
-        // picked for one draft must not land in another.
-        if (sessionIdRef.current !== session) return;
-        const id = createAttachmentId();
-        newAttachments.push({
-          id,
-          clientId: id,
-          filename: file.name,
-          size: file.size,
-          data,
-          mime: file.type || 'application/octet-stream',
-        });
-        totalBytes += file.size;
-        count += 1;
-      } catch (error) {
-        console.error('Error reading file:', error);
-        toast.error(t('fileReadError', { filename: file.name }));
-      }
-    }
-
-    if (newAttachments.length > 0) {
-      attachmentsRef.current = [...existing, ...newAttachments];
-      setAttachments(attachmentsRef.current);
-      markDirty();
     }
   };
+
+  const insertPastedHtml = (html: string): boolean => {
+    const activeEditor = editorRef.current;
+    if (!activeEditor) return false;
+    const counted = pruneUnreferencedInlineAttachments(
+      activeEditor.getHTML(),
+      attachmentsRef.current
+    );
+    let totalBytes =
+      counted.reduce((total, attachment) => total + (attachment.size ?? 0), 0) +
+      pendingAttachmentBytesRef.current;
+    let count = counted.length + pendingAttachmentCountRef.current;
+    let countLimitReached = false;
+    let totalLimitReached = false;
+    const prepared = preparePastedHtmlInlineImages(html, {
+      acceptImage: (image) => {
+        if (!isAllowedInlineImageMime(image.mime)) {
+          toast.error(t('inlineImageUnsupported', { filename: image.filename }));
+          return false;
+        }
+        if (!isInlineImageSizeAllowed(image.size)) {
+          toast.error(
+            t('fileTooLarge', {
+              filename: image.filename,
+              size: (MAX_INLINE_IMAGE_BYTES / 1024 / 1024).toFixed(0),
+            })
+          );
+          return false;
+        }
+        if (count >= MAX_ATTACHMENT_COUNT) {
+          if (!countLimitReached) {
+            toast.error(t('tooManyAttachments', { count: MAX_ATTACHMENT_COUNT }));
+            countLimitReached = true;
+          }
+          return false;
+        }
+        if (totalBytes + image.size > MAX_ATTACHMENT_TOTAL_BYTES) {
+          if (!totalLimitReached) {
+            toast.error(
+              t('attachmentsTooLarge', {
+                size: (MAX_ATTACHMENT_TOTAL_BYTES / 1024 / 1024).toFixed(0),
+              })
+            );
+            totalLimitReached = true;
+          }
+          return false;
+        }
+        totalBytes += image.size;
+        count += 1;
+        return true;
+      },
+    });
+    if (!prepared.changed) return false;
+
+    const newRows: AttachmentFile[] = prepared.images.map((image) => {
+      const id = createAttachmentId();
+      return {
+        id,
+        clientId: id,
+        filename: image.filename,
+        size: image.size,
+        data: image.base64,
+        mime: image.mime,
+        disposition: 'inline',
+        contentId: image.contentId,
+        previewSrc: image.previewSrc,
+      };
+    });
+    appendAttachmentRows(newRows);
+    if (hasVisibleHtml(prepared.html)) {
+      activeEditor.chain().focus().insertContent(prepared.html).run();
+    }
+    markDirty();
+    return true;
+  };
+  htmlInsertRef.current = insertPastedHtml;
 
   /**
    * Adds picked files one batch at a time.
@@ -1150,10 +1537,29 @@ export function Compose({
     return fileAddQueueRef.current;
   };
 
+  const handleInlineImageFiles = (files: File[]): Promise<void> => {
+    if (files.length === 0) return Promise.resolve();
+
+    fileAddQueueRef.current = fileAddQueueRef.current
+      .then(() => addFiles(files, { inline: true }))
+      .catch(() => {});
+    return fileAddQueueRef.current;
+  };
+  inlineImageInsertRef.current = (files: File[]) => {
+    void handleInlineImageFiles(files);
+  };
+
   const handleFileInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     void handleFileSelect(e.target.files);
     if (fileInputRef.current) {
       fileInputRef.current.value = '';
+    }
+  };
+
+  const handleImageInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    void handleInlineImageFiles(Array.from(e.target.files ?? []));
+    if (imageInputRef.current) {
+      imageInputRef.current.value = '';
     }
   };
 
@@ -1170,6 +1576,7 @@ export function Compose({
   };
 
   const handleDrop = (e: React.DragEvent) => {
+    if (e.nativeEvent.defaultPrevented) return;
     e.preventDefault();
     e.stopPropagation();
     setIsDragging(false);
@@ -1177,7 +1584,9 @@ export function Compose({
   };
 
   const removeAttachment = (id: string) => {
-    setAttachments((prev) => prev.filter((att) => att.id !== id));
+    attachmentsRef.current = attachmentsRef.current.filter((att) => att.id !== id);
+    draftStateRef.current = { ...draftStateRef.current, attachments: attachmentsRef.current };
+    setAttachments(attachmentsRef.current);
     markDirty();
   };
 
@@ -1186,6 +1595,8 @@ export function Compose({
     if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
     return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
   };
+
+  const visibleAttachments = attachments.filter((attachment) => attachment.disposition !== 'inline');
 
   const handleClose = async () => {
     if (
@@ -1227,6 +1638,12 @@ export function Compose({
         html: editor?.getHTML() || '',
         identityId: snapshot.identityId,
         attachments: snapshot.attachments,
+        ...(initialDraft?.inReplyTo ?? replyTo?.inReplyTo
+          ? { inReplyTo: initialDraft?.inReplyTo ?? replyTo?.inReplyTo }
+          : {}),
+        ...((initialDraft?.references ?? replyTo?.references)?.length
+          ? { references: initialDraft?.references ?? replyTo?.references }
+          : {}),
       });
     } else {
       onClose();
@@ -1451,13 +1868,13 @@ export function Compose({
             </DropdownMenu>
           </div>
         )}
-        {attachments.length > 0 && (
+        {visibleAttachments.length > 0 && (
           <div className="rounded-control border border-border bg-surface-subtle p-2 max-md:p-1.5">
             <div className="text-sm font-medium mb-2 max-md:text-xs">
-              {t('attachments', { count: attachments.length })}
+              {t('attachments', { count: visibleAttachments.length })}
             </div>
             <div className="space-y-1">
-              {attachments.map((att) => (
+              {visibleAttachments.map((att) => (
                 <div
                   key={att.id}
                   className="flex items-center justify-between rounded-control border border-border bg-background p-2 max-md:p-1.5"
@@ -1505,6 +1922,15 @@ export function Compose({
             onChange={handleFileInputChange}
             className="hidden"
             id="file-upload"
+          />
+          <input
+            ref={imageInputRef}
+            type="file"
+            accept={INLINE_IMAGE_MIME_TYPES.join(',')}
+            multiple
+            onChange={handleImageInputChange}
+            className="hidden"
+            aria-label={t('insertImage')}
           />
           <label
             htmlFor="file-upload"
@@ -1610,6 +2036,17 @@ export function Compose({
               )}
             >
               <Code className="h-4 w-4 max-md:h-3 max-md:w-3" />
+            </Button>
+            <Button
+              variant="ghost"
+              size="sm"
+              type="button"
+              onClick={() => imageInputRef.current?.click()}
+              className="max-md:h-7 max-md:w-7 max-md:p-0"
+              aria-label={t('insertImage')}
+              title={t('insertImage')}
+            >
+              <ImagePlus className="h-4 w-4 max-md:h-3 max-md:w-3" />
             </Button>
           </div>
           <EditorContent editor={editor} />

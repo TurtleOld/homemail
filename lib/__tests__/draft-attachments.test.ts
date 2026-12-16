@@ -30,19 +30,28 @@ describe('draftAttachmentsFromMessage', () => {
     ]);
   });
 
-  it('leaves inline parts out of the attachment list', () => {
+  it('restores inline parts with their content id so they travel back with the draft', () => {
     const restored = draftAttachmentsFromMessage([
       {
         id: 'blob-logo',
         filename: 'logo.png',
         mime: 'image/png',
         size: 4,
-        contentId: 'logo',
+        contentId: 'logo@homemail',
         disposition: 'inline',
       },
     ]);
 
-    expect(restored).toEqual([]);
+    expect(restored).toEqual([
+      {
+        filename: 'logo.png',
+        mime: 'image/png',
+        size: 4,
+        blobId: 'blob-logo',
+        contentId: 'logo@homemail',
+        disposition: 'inline',
+      },
+    ]);
   });
 });
 
@@ -63,6 +72,31 @@ describe('draftAttachmentPayload', () => {
         { filename: 'report.pdf', mime: 'application/pdf', size: 9, data: 'cGRmLWJ5dGVz' },
       ])
     ).toEqual([{ filename: 'report.pdf', mime: 'application/pdf', size: 9, data: 'cGRmLWJ5dGVz' }]);
+  });
+
+  it('sends inline images with their disposition and content id', () => {
+    expect(
+      draftAttachmentPayload([
+        {
+          filename: 'inline.png',
+          mime: 'image/png',
+          size: 4,
+          data: 'cG5nLWJ5dGVz',
+          disposition: 'inline',
+          contentId: 'inline-1@homemail',
+          previewSrc: 'data:image/png;base64,cG5nLWJ5dGVz',
+        },
+      ])
+    ).toEqual([
+      {
+        filename: 'inline.png',
+        mime: 'image/png',
+        size: 4,
+        data: 'cG5nLWJ5dGVz',
+        disposition: 'inline',
+        contentId: 'inline-1@homemail',
+      },
+    ]);
   });
 
   it('omits the attachment list when nothing is attached', () => {
@@ -128,6 +162,51 @@ describe('applySavedAttachments', () => {
     ]);
 
     expect(applied[1]).toEqual(row('file-2'));
+  });
+
+  it('pairs inline and regular rows when the server reports them in body-structure order', () => {
+    const regularRow = {
+      ...row('file-1'),
+      filename: 'report.pdf',
+      mime: 'application/pdf',
+    };
+    const inlineRow = {
+      id: 'file-2',
+      filename: 'logo.png',
+      mime: 'image/png',
+      size: 4,
+      data: undefined,
+      blobId: 'blob-old-logo',
+      disposition: 'inline' as const,
+      contentId: 'logo@homemail',
+      previewSrc: 'data:image/png;base64,cG5n',
+    };
+    const sent = [regularRow, inlineRow];
+
+    const applied = applySavedAttachments(sent, sent, [
+      {
+        filename: 'logo.png',
+        mime: 'image/png',
+        size: 4,
+        blobId: 'blob-new-logo',
+        disposition: 'inline',
+        contentId: 'logo@homemail',
+      },
+      { filename: 'report.pdf', mime: 'application/pdf', size: 9, blobId: 'blob-new-report' },
+    ]);
+
+    expect(applied[0]).toEqual(
+      expect.objectContaining({ id: 'file-1', blobId: 'blob-new-report' })
+    );
+    expect(applied[1]).toEqual(
+      expect.objectContaining({
+        id: 'file-2',
+        blobId: 'blob-new-logo',
+        disposition: 'inline',
+        contentId: 'logo@homemail',
+        previewSrc: 'data:image/png;base64,cG5n',
+      })
+    );
   });
 
   it('leaves the composer state alone when the save reports other attachments', () => {

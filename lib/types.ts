@@ -189,6 +189,10 @@ export type DraftAttachment = {
   data?: string;
   blobId?: string;
   clientId?: string;
+  disposition?: 'attachment' | 'inline';
+  contentId?: string;
+  /** Previewable source the composer edits with; never sent to the server. */
+  previewSrc?: string;
 };
 
 /** A saved draft and the attachment references that hold its content. */
@@ -203,6 +207,8 @@ export type OutgoingAttachment = {
   mime: string;
   data?: Buffer;
   blobId?: string;
+  disposition?: 'attachment' | 'inline';
+  contentId?: string;
 };
 
 export type Draft = {
@@ -215,6 +221,8 @@ export type Draft = {
   html: string;
   identityId?: string;
   attachments?: DraftAttachment[];
+  inReplyTo?: string;
+  references?: string[];
 };
 
 export type QuickFilterType =
