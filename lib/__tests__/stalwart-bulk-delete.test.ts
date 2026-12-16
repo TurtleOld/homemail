@@ -68,10 +68,11 @@ describe('StalwartJMAPProvider bulk delete', () => {
     });
 
     expect(client.destroyEmails).not.toHaveBeenCalled();
+    expect(client.getEmails).not.toHaveBeenCalled();
     expect(client.bulkSetEmails).toHaveBeenCalledWith(
       {
-        'message-1': { mailboxIds: { 'trash-1': true } },
-        'message-2': { mailboxIds: { 'trash-1': true } },
+        'message-1': { 'mailboxIds/trash-1': true, 'mailboxIds/inbox-1': null },
+        'message-2': { 'mailboxIds/trash-1': true, 'mailboxIds/inbox-1': null },
       },
       'account-1'
     );
@@ -91,7 +92,7 @@ describe('StalwartJMAPProvider bulk delete', () => {
     expect(client.bulkSetEmails).not.toHaveBeenCalled();
   });
 
-  it('skips a message the server no longer has instead of destroying it', async () => {
+  it('moves every requested id into the trash with one idempotent patch', async () => {
     const client = deleteClient([{ id: 'message-1', mailboxIds: { 'inbox-1': true } }]);
     const provider = providerWithClient(client);
 
@@ -102,8 +103,12 @@ describe('StalwartJMAPProvider bulk delete', () => {
     });
 
     expect(client.destroyEmails).not.toHaveBeenCalled();
+    expect(client.getEmails).not.toHaveBeenCalled();
     expect(client.bulkSetEmails).toHaveBeenCalledWith(
-      { 'message-1': { mailboxIds: { 'trash-1': true } } },
+      {
+        'message-1': { 'mailboxIds/trash-1': true, 'mailboxIds/inbox-1': null },
+        'message-gone': { 'mailboxIds/trash-1': true, 'mailboxIds/inbox-1': null },
+      },
       'account-1'
     );
   });

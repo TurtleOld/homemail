@@ -193,4 +193,32 @@ describe('applyRuleActions', () => {
     ).rejects.toBe(error);
   });
 
+  it('skips a move to the current folder and passes the source folder when it changes', async () => {
+    const provider = {
+      bulkUpdateMessages: vi.fn().mockResolvedValue(undefined),
+      getFolders: vi.fn().mockResolvedValue([]),
+    };
+
+    await applyRuleActions(
+      'msg-1',
+      actionRule([{ type: 'move', folderId: 'inbox-1' }]),
+      provider as never,
+      'acc',
+      'inbox-1'
+    );
+    expect(provider.bulkUpdateMessages).not.toHaveBeenCalled();
+
+    await applyRuleActions(
+      'msg-1',
+      actionRule([{ type: 'move', folderId: 'spam-1' }]),
+      provider as never,
+      'acc',
+      'inbox-1'
+    );
+    expect(provider.bulkUpdateMessages).toHaveBeenCalledWith('acc', {
+      ids: ['msg-1'],
+      action: 'move',
+      payload: { folderId: 'spam-1', sourceFolderId: 'inbox-1' },
+    });
+  });
 });

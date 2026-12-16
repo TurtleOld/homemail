@@ -76,4 +76,36 @@ describe('applyRuleActions autoArchive', () => {
 
     expect(mailProvider.bulkUpdateMessages).not.toHaveBeenCalled();
   });
+
+  it('skips archiving a message that already sits in the archive folder', async () => {
+    const mailProvider = provider({ folders: [TRASH, ARCHIVE] });
+    mailProvider.getMessage.mockResolvedValue({
+      id: 'msg-1',
+      subject: 'Old newsletter',
+      folderIds: ['archive-1'],
+      date: new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString(),
+    });
+
+    await applyRuleActions('msg-1', archiveRule(), mailProvider as never, 'account-1');
+
+    expect(mailProvider.bulkUpdateMessages).not.toHaveBeenCalled();
+  });
+
+  it('passes the source folder of the archived message to the move', async () => {
+    const mailProvider = provider({ folders: [TRASH, ARCHIVE] });
+    mailProvider.getMessage.mockResolvedValue({
+      id: 'msg-1',
+      subject: 'Old newsletter',
+      folderIds: ['inbox-1'],
+      date: new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString(),
+    });
+
+    await applyRuleActions('msg-1', archiveRule(), mailProvider as never, 'account-1');
+
+    expect(mailProvider.bulkUpdateMessages).toHaveBeenCalledWith('account-1', {
+      ids: ['msg-1'],
+      action: 'move',
+      payload: { folderId: 'archive-1', sourceFolderId: 'inbox-1' },
+    });
+  });
 });

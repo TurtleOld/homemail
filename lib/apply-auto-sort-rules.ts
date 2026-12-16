@@ -303,12 +303,15 @@ async function resolveFolderId(
  *   rule: Rule whose actions are applied.
  *   provider: Provider of the account the message belongs to.
  *   accountId: Account that owns the message.
+ *   sourceFolderId: Folder the message is known to sit in, when the caller
+ *     has it, so a move can skip a no-op and patch individual mailbox ids.
  */
 export async function applyRuleActions(
   messageId: string,
   rule: AutoSortRule,
   provider: MailProvider,
-  accountId: string
+  accountId: string,
+  sourceFolderId?: string
 ): Promise<void> {
   for (let i = 0; i < rule.actions.length; i++) {
     const action = rule.actions[i];
@@ -324,10 +327,17 @@ export async function applyRuleActions(
           if (!folderId) {
             break;
           }
+          const targetFolderId = await resolveFolderId(provider, accountId, folderId);
+          if (sourceFolderId && sourceFolderId === targetFolderId) {
+            break;
+          }
           await provider.bulkUpdateMessages(accountId, {
             ids: [messageId],
             action: 'move',
-            payload: { folderId: await resolveFolderId(provider, accountId, folderId) },
+            payload: {
+              folderId: targetFolderId,
+              ...(sourceFolderId ? { sourceFolderId } : {}),
+            },
           });
           break;
         }
@@ -350,11 +360,16 @@ export async function applyRuleActions(
             if (action.payload?.days && daysSinceMessage >= action.payload.days) {
               const folders = await provider.getFolders(accountId);
               const archiveFolder = findArchiveFolder(folders);
-              if (archiveFolder) {
+              if (archiveFolder && !message.folderIds?.includes(archiveFolder.id)) {
+                const sourceFolderId =
+                  message.folderIds?.length === 1 ? message.folderIds[0] : undefined;
                 await provider.bulkUpdateMessages(accountId, {
                   ids: [messageId],
                   action: 'move',
-                  payload: { folderId: archiveFolder.id },
+                  payload: {
+                    folderId: archiveFolder.id,
+                    ...(sourceFolderId ? { sourceFolderId } : {}),
+                  },
                 });
               }
             }

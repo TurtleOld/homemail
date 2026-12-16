@@ -45,6 +45,11 @@ export class SendUnknownError extends Error {
   }
 }
 
+export interface SendMessageResult {
+  messageId: string;
+  sentFolderMoveFailed?: boolean;
+}
+
 export interface MailProvider {
   getAccount(accountId: string): Promise<Account | null>;
   /** Addresses the server itself reports as identities of the account. */
@@ -111,7 +116,7 @@ export interface MailProvider {
       references?: string[];
       requestReadReceipt?: boolean;
     }
-  ): Promise<string>;
+  ): Promise<string | SendMessageResult>;
   saveDraft(accountId: string, draft: ProviderDraft): Promise<SavedDraft>;
   getDraft(accountId: string, draftId: string): Promise<Draft | null>;
   deleteDraft(accountId: string, draftId: string): Promise<void>;

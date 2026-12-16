@@ -228,7 +228,7 @@ export async function POST(request: NextRequest) {
 
     const provider = getMailProviderForAccount(session.accountId);
 
-    const messageId = await provider.sendMessage(session.accountId, {
+    const sendResult = await provider.sendMessage(session.accountId, {
       to: validatedData.to,
       cc: validatedData.cc,
       bcc: validatedData.bcc,
@@ -240,6 +240,9 @@ export async function POST(request: NextRequest) {
       requestReadReceipt: validatedData.requestReadReceipt,
       attachments: toOutgoingAttachments(validatedData.attachments),
     });
+    const messageId = typeof sendResult === 'string' ? sendResult : sendResult.messageId;
+    const sentFolderMoveFailed =
+      typeof sendResult !== 'string' && sendResult.sentFolderMoveFailed === true;
 
     if (validatedData.requestReadReceipt) {
       const tracking: DeliveryTracking = {
@@ -271,7 +274,11 @@ export async function POST(request: NextRequest) {
       }
     }
 
-    return NextResponse.json({ success: true, messageId });
+    return NextResponse.json({
+      success: true,
+      messageId,
+      ...(sentFolderMoveFailed ? { sentFolderMoveFailed: true } : {}),
+    });
   } catch (error) {
     const reauthorization = oauthReauthorizationResponse(error);
     if (reauthorization) {

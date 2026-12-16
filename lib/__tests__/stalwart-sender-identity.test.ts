@@ -56,7 +56,7 @@ function sendClient(options: { identities?: typeof IDENTITIES; request?: ReturnT
     vi.fn().mockResolvedValue({
       methodResponses: [['Email/set', { created: { message1: { id: 'email-1' } } }, '0']],
     });
-  const sendEmail = vi.fn().mockResolvedValue('submission-1');
+  const createAndSendEmail = vi.fn().mockResolvedValue('email-1');
   const getIdentities = vi.fn().mockResolvedValue(options.identities ?? IDENTITIES);
   const client = {
     getSession: vi.fn().mockResolvedValue(SESSION),
@@ -66,9 +66,9 @@ function sendClient(options: { identities?: typeof IDENTITIES; request?: ReturnT
     ]),
     getIdentities,
     request,
-    sendEmail,
+    createAndSendEmail,
   };
-  return { client, request, sendEmail, getIdentities };
+  return { client, request, createAndSendEmail, getIdentities };
 }
 
 /**
@@ -87,7 +87,7 @@ function createdMessage(request: ReturnType<typeof vi.fn>, key = 'message1') {
 
 describe('StalwartJMAPProvider sender identity', () => {
   it('sends from the selected identity with its display name', async () => {
-    const { client, request, sendEmail } = sendClient();
+    const { client, createAndSendEmail } = sendClient();
     const provider = providerWithClient(client);
 
     await provider.sendMessage('account-1', {
@@ -97,17 +97,20 @@ describe('StalwartJMAPProvider sender identity', () => {
       identityId: 'identity-alias',
     });
 
-    expect(createdMessage(request).from).toEqual([
+    const params = createAndSendEmail.mock.calls[0]![0] as Record<string, any>;
+    expect(params.email.from).toEqual([
       { email: 'alias@example.test', name: 'Alias Name' },
     ]);
-    expect(sendEmail).toHaveBeenCalledWith('email-1', 'account-1', 'identity-alias', {
+    expect(params).toMatchObject({
+      accountId: 'account-1',
+      identityId: 'identity-alias',
       fromEmail: 'alias@example.test',
       sentMailboxId: 'sent-1',
     });
   });
 
   it('refuses a sender identity that belongs to another account', async () => {
-    const { client, request } = sendClient();
+    const { client, createAndSendEmail } = sendClient();
     const provider = providerWithClient(client);
 
     await expect(
@@ -118,7 +121,7 @@ describe('StalwartJMAPProvider sender identity', () => {
         identityId: 'someone-elses-identity',
       })
     ).rejects.toThrow(/identity/i);
-    expect(request).not.toHaveBeenCalled();
+    expect(createAndSendEmail).not.toHaveBeenCalled();
   });
 
   it('saves a draft with the selected identity address and name', async () => {

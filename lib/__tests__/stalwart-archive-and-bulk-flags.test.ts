@@ -57,6 +57,7 @@ function mailClient(options: {
     getSession: vi.fn().mockResolvedValue(SESSION),
     getMailboxes: vi.fn().mockResolvedValue(options.mailboxes),
     getEmails: vi.fn().mockResolvedValue(options.emails ?? []),
+    setEmailFlags: vi.fn().mockResolvedValue(undefined),
     bulkSetEmails: vi.fn().mockResolvedValue(undefined),
     request: options.request ?? vi.fn(),
   };
@@ -97,11 +98,12 @@ describe('StalwartJMAPProvider bulk archive', () => {
       action: 'archive',
     });
 
+    expect(client.getEmails).not.toHaveBeenCalled();
     expect(client.bulkSetEmails).toHaveBeenCalledTimes(1);
     expect(client.bulkSetEmails).toHaveBeenCalledWith(
       {
-        'msg-1': { mailboxIds: { 'archive-1': true } },
-        'msg-2': { mailboxIds: { 'archive-1': true } },
+        'msg-1': { 'mailboxIds/archive-1': true, 'mailboxIds/inbox-1': null },
+        'msg-2': { 'mailboxIds/archive-1': true, 'mailboxIds/inbox-1': null },
       },
       'account-1'
     );
@@ -133,7 +135,7 @@ describe('StalwartJMAPProvider bulk archive', () => {
       ],
     ]);
     expect(client.bulkSetEmails).toHaveBeenCalledWith(
-      { 'msg-1': { mailboxIds: { 'archive-new': true } } },
+      { 'msg-1': { 'mailboxIds/archive-new': true, 'mailboxIds/inbox-1': null } },
       'account-1'
     );
   });
@@ -171,7 +173,7 @@ describe('StalwartJMAPProvider bulk archive', () => {
       ],
     ]);
     expect(client.bulkSetEmails).toHaveBeenCalledWith(
-      { 'msg-1': { mailboxIds: { 'archive-plain': true } } },
+      { 'msg-1': { 'mailboxIds/archive-plain': true, 'mailboxIds/inbox-1': null } },
       'account-1'
     );
   });
@@ -199,7 +201,7 @@ describe('StalwartJMAPProvider bulk archive', () => {
 
     expect(client.getMailboxes).toHaveBeenCalledTimes(2);
     expect(client.bulkSetEmails).toHaveBeenCalledWith(
-      { 'msg-1': { mailboxIds: { 'archive-1': true } } },
+      { 'msg-1': { 'mailboxIds/archive-1': true, 'mailboxIds/inbox-1': null } },
       'account-1'
     );
   });
@@ -282,7 +284,7 @@ describe('StalwartJMAPProvider folder deletion', () => {
 });
 
 describe('StalwartJMAPProvider bulk flags', () => {
-  it('patches keywords of the email the server returned for that id', async () => {
+  it('patches keywords of every selected email without reading the current keyword map', async () => {
     const client = mailClient({
       mailboxes: [INBOX],
       emails: [{ id: 'msg-2', keywords: { $flagged: true } }, { id: 'msg-1', keywords: {} }],
@@ -293,33 +295,17 @@ describe('StalwartJMAPProvider bulk flags', () => {
       action: 'markRead',
     });
 
+    expect(client.getEmails).not.toHaveBeenCalled();
     expect(client.bulkSetEmails).toHaveBeenCalledWith(
       {
-        'msg-1': { keywords: { $seen: true } },
-        'msg-2': { keywords: { $flagged: true, $seen: true } },
+        'msg-1': { 'keywords/$seen': true },
+        'msg-2': { 'keywords/$seen': true },
       },
       'account-1'
     );
   });
 
-  it('skips ids the server did not return', async () => {
-    const client = mailClient({
-      mailboxes: [INBOX],
-      emails: [{ id: 'msg-2', keywords: {} }],
-    });
-
-    await providerWithClient(client).bulkUpdateMessages('account-1', {
-      ids: ['msg-1', 'msg-2', 'msg-3'],
-      action: 'star',
-    });
-
-    expect(client.bulkSetEmails).toHaveBeenCalledWith(
-      { 'msg-2': { keywords: { $flagged: true } } },
-      'account-1'
-    );
-  });
-
-  it('does not send an update when the server returned no email at all', async () => {
+  it('removes a keyword with a null patch value', async () => {
     const client = mailClient({ mailboxes: [INBOX], emails: [] });
 
     await providerWithClient(client).bulkUpdateMessages('account-1', {
@@ -327,6 +313,154 @@ describe('StalwartJMAPProvider bulk flags', () => {
       action: 'markUnread',
     });
 
+    expect(client.getEmails).not.toHaveBeenCalled();
+    expect(client.bulkSetEmails).toHaveBeenCalledWith(
+      {
+        'msg-1': { 'keywords/$seen': null },
+        'msg-2': { 'keywords/$seen': null },
+      },
+      'account-1'
+    );
+  });
+
+  it('patches each flag action with its own keyword path', async () => {
+    const cases: Array<[string, Record<string, boolean | null>]> = [
+      ['star', { 'keywords/$flagged': true }],
+      ['unstar', { 'keywords/$flagged': null }],
+      ['markImportant', { 'keywords/$important': true }],
+      ['unmarkImportant', { 'keywords/$important': null }],
+    ];
+
+    for (const [action, patch] of cases) {
+      const client = mailClient({ mailboxes: [INBOX], emails: [] });
+      await providerWithClient(client).bulkUpdateMessages('account-1', {
+        ids: ['msg-1'],
+        action: action as 'star',
+      });
+      expect(client.bulkSetEmails).toHaveBeenCalledWith({ 'msg-1': patch }, 'account-1');
+    }
+  });
+
+  it('does not send an update when no ids were selected', async () => {
+    const client = mailClient({ mailboxes: [INBOX], emails: [] });
+
+    await providerWithClient(client).bulkUpdateMessages('account-1', {
+      ids: [],
+      action: 'markRead',
+    });
+
     expect(client.bulkSetEmails).not.toHaveBeenCalled();
+  });
+});
+
+describe('StalwartJMAPProvider bulk move', () => {
+  it('skips writing when the move targets the folder the message is already in', async () => {
+    const client = mailClient({ mailboxes: [INBOX, ARCHIVE] });
+
+    await providerWithClient(client).bulkUpdateMessages('account-1', {
+      ids: ['msg-1'],
+      action: 'move',
+      payload: { folderId: 'archive-1', sourceFolderId: 'archive-1' },
+    });
+
+    expect(client.getEmails).not.toHaveBeenCalled();
+    expect(client.bulkSetEmails).not.toHaveBeenCalled();
+  });
+
+  it('splits mailboxIds reads by the session maxObjectsInGet', async () => {
+    const getEmails = vi.fn(async (batch: string[]) =>
+      batch.map((id) => ({ id, mailboxIds: { 'inbox-1': true } }))
+    );
+    const client = {
+      ...mailClient({ mailboxes: [INBOX, ARCHIVE] }),
+      getSession: vi.fn().mockResolvedValue({
+        ...SESSION,
+        capabilities: { 'urn:ietf:params:jmap:core': { maxObjectsInGet: 2 } },
+      }),
+      getEmails,
+    };
+
+    await providerWithClient(client).bulkUpdateMessages('account-1', {
+      ids: ['msg-1', 'msg-2', 'msg-3'],
+      action: 'move',
+      payload: { folderId: 'archive-1' },
+    });
+
+    expect(getEmails.mock.calls.map(([batch]) => batch)).toEqual([
+      ['msg-1', 'msg-2'],
+      ['msg-3'],
+    ]);
+    expect(client.bulkSetEmails).toHaveBeenCalledWith(
+      {
+        'msg-1': { 'mailboxIds/inbox-1': null, 'mailboxIds/archive-1': true },
+        'msg-2': { 'mailboxIds/inbox-1': null, 'mailboxIds/archive-1': true },
+        'msg-3': { 'mailboxIds/inbox-1': null, 'mailboxIds/archive-1': true },
+      },
+      'account-1'
+    );
+  });
+
+  it('reads the current mailboxes and patches individual keys when no source folder is given', async () => {
+    const client = mailClient({
+      mailboxes: [INBOX, ARCHIVE],
+      emails: [
+        { id: 'msg-1', mailboxIds: { 'inbox-1': true } },
+        { id: 'msg-2', mailboxIds: { 'archive-1': true } },
+        { id: 'msg-3', mailboxIds: { 'inbox-1': true, 'archive-1': true } },
+      ],
+    });
+
+    await providerWithClient(client).bulkUpdateMessages('account-1', {
+      ids: ['msg-1', 'msg-2', 'msg-3'],
+      action: 'move',
+      payload: { folderId: 'archive-1' },
+    });
+
+    expect(client.getEmails).toHaveBeenCalledWith(['msg-1', 'msg-2', 'msg-3'], {
+      accountId: 'account-1',
+      properties: ['mailboxIds'],
+    });
+    expect(client.bulkSetEmails).toHaveBeenCalledWith(
+      {
+        'msg-1': { 'mailboxIds/inbox-1': null, 'mailboxIds/archive-1': true },
+        'msg-3': { 'mailboxIds/inbox-1': null, 'mailboxIds/archive-1': true },
+      },
+      'account-1'
+    );
+  });
+});
+
+describe('StalwartJMAPProvider updateMessageFlags', () => {
+  it('patches a single message flag without reading the current keyword map', async () => {
+    const client = mailClient({ mailboxes: [INBOX] });
+
+    await providerWithClient(client).updateMessageFlags('account-1', 'msg-1', {
+      unread: false,
+      starred: true,
+    });
+
+    expect(client.getEmails).not.toHaveBeenCalled();
+    expect(client.setEmailFlags).toHaveBeenCalledWith('msg-1', {
+      accountId: 'account-1',
+      'keywords/$seen': true,
+      'keywords/$flagged': true,
+    });
+  });
+
+  it('removes cleared flags with null patch values', async () => {
+    const client = mailClient({ mailboxes: [INBOX] });
+
+    await providerWithClient(client).updateMessageFlags('account-1', 'msg-1', {
+      unread: true,
+      starred: false,
+      important: false,
+    });
+
+    expect(client.setEmailFlags).toHaveBeenCalledWith('msg-1', {
+      accountId: 'account-1',
+      'keywords/$seen': null,
+      'keywords/$flagged': null,
+      'keywords/$important': null,
+    });
   });
 });

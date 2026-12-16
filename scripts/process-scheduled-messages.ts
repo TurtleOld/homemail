@@ -128,7 +128,7 @@ async function processScheduledMessages() {
 
         let sentMessageId: string;
         try {
-          sentMessageId = await provider.sendMessage(accountId, {
+          const sendResult = await provider.sendMessage(accountId, {
             to: message.to,
             cc: message.cc,
             bcc: message.bcc,
@@ -144,6 +144,13 @@ async function processScheduledMessages() {
               data: Buffer.from(att.data, 'base64'),
             })),
           });
+          sentMessageId =
+            typeof sendResult === 'string' ? sendResult : sendResult.messageId;
+          if (typeof sendResult !== 'string' && sendResult.sentFolderMoveFailed) {
+            logger.warn(
+              `Scheduled message ${message.id} was sent but could not be moved to Sent`
+            );
+          }
         } catch (error) {
           if (error instanceof SendUnknownError) {
             logger.error(

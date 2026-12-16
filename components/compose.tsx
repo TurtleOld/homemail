@@ -1038,6 +1038,12 @@ export function Compose({
         }
       }
 
+      if (responseData.sentFolderMoveFailed) {
+        const warningMessage = t('sentFolderMoveFailed');
+        const warningToast = (toast as { warning?: (message: string) => void }).warning;
+        if (typeof warningToast === 'function') warningToast(warningMessage);
+        else toast.error(warningMessage);
+      }
       toast.success(t('sent'));
       onDraftSent?.(sendTabId);
       if (sessionIdRef.current === sendSession) onClose();

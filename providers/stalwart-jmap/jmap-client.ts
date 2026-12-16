@@ -82,6 +82,18 @@ interface JMAPIdentity {
   mayDelete?: boolean;
 }
 
+export interface JMAPBodyPart {
+  partId?: string | null;
+  blobId?: string | null;
+  size?: number;
+  name?: string | null;
+  type?: string;
+  charset?: string | null;
+  disposition?: string | null;
+  cid?: string | null;
+  subParts?: JMAPBodyPart[] | null;
+}
+
 export interface JMAPEmail {
   id: string;
   blobId?: string;
@@ -97,6 +109,7 @@ export interface JMAPEmail {
   to?: Array<{ name?: string; email: string }>;
   cc?: Array<{ name?: string; email: string }>;
   bcc?: Array<{ name?: string; email: string }>;
+  replyTo?: Array<{ name?: string; email: string }>;
   messageId?: string[];
   inReplyTo?: string[];
   references?: string[];
@@ -105,8 +118,9 @@ export interface JMAPEmail {
     string,
     { value: string; isEncodingProblem?: boolean; isTruncated?: boolean }
   >;
-  textBody?: Array<{ partId: string; type: string }>;
-  htmlBody?: Array<{ partId: string; type: string }>;
+  textBody?: JMAPBodyPart[];
+  htmlBody?: JMAPBodyPart[];
+  attachments?: JMAPBodyPart[];
 }
 
 interface JMAPThread {
@@ -179,6 +193,42 @@ function throwIfEmailsRejected(data: unknown, field: 'notUpdated' | 'notDestroye
   throw new Error(
     `JMAP email set error: server rejected the ${action} of ${failedIds.length} message(s) (e.g. ${firstId}: ${JSON.stringify(rejected[firstId])})`
   );
+}
+
+/**
+ * Formats a JMAP SetError for an error message.
+ *
+ * Args:
+ *   error: SetError value returned by the server.
+ *
+ * Returns:
+ *   The SetError type and description when present, or its JSON form.
+ */
+function formatJmapError(error: unknown): string {
+  if (!error || typeof error !== 'object') return String(error ?? 'unknown');
+  const data = error as { type?: string; description?: string };
+  const parts = [data.type, data.description].filter(Boolean);
+  return parts.length > 0 ? parts.join(': ') : JSON.stringify(error);
+}
+
+/**
+ * Returns why the implicit Email/set update of a successful submission failed.
+ *
+ * RFC 8621 section 7.5 appends an implicit Email/set response after the
+ * EmailSubmission/set response, with the same call id; its `notUpdated` or a
+ * method error means the message was sent but the Sent copy was not updated.
+ */
+function findSubmissionEmailUpdateFailure(
+  responses: JMAPResponse['methodResponses'],
+  emailId: string
+): string | undefined {
+  const updateResponse = responses.find(([method]) => method === 'Email/set' || method === 'error');
+  if (!updateResponse) return undefined;
+  if (updateResponse[0] === 'error') return formatJmapError(updateResponse[1]);
+  const data = updateResponse[1] as { notUpdated?: Record<string, unknown> };
+  const notUpdated = data?.notUpdated;
+  if (!notUpdated || Object.keys(notUpdated).length === 0) return undefined;
+  return formatJmapError(notUpdated[emailId] ?? Object.values(notUpdated)[0]);
 }
 
 /**
@@ -1028,11 +1078,18 @@ export class JMAPClient {
       return [];
     }
 
-    const BATCH_SIZE = 500;
+    let maxObjectsInGet = 200;
+    try {
+      const session = await this.getSession();
+      const configured = session?.capabilities?.['urn:ietf:params:jmap:core']?.maxObjectsInGet;
+      if (typeof configured === 'number' && Number.isFinite(configured) && configured > 0) {
+        maxObjectsInGet = Math.floor(configured);
+      }
+    } catch {}
     const allEmails: JMAPEmail[] = [];
 
-    for (let i = 0; i < ids.length; i += BATCH_SIZE) {
-      const batchIds = ids.slice(i, i + BATCH_SIZE);
+    for (let i = 0; i < ids.length; i += maxObjectsInGet) {
+      const batchIds = ids.slice(i, i + maxObjectsInGet);
       const targetAccountId = options?.accountId || this.accountId;
       const properties = options?.properties;
       const requestBody: any = {
@@ -1111,11 +1168,7 @@ export class JMAPClient {
 
   async setEmailFlags(
     emailId: string,
-    flags: {
-      accountId?: string;
-      keywords?: Record<string, boolean>;
-      mailboxIds?: Record<string, boolean>;
-    }
+    flags: { accountId?: string } & Record<string, unknown>
   ): Promise<void> {
     const targetAccountId = flags.accountId || this.accountId;
     const { accountId: _, ...flagsData } = flags;
@@ -1141,10 +1194,7 @@ export class JMAPClient {
   }
 
   async bulkSetEmails(
-    updates: Record<
-      string,
-      { keywords?: Record<string, boolean>; mailboxIds?: Record<string, boolean> }
-    >,
+    updates: Record<string, Record<string, unknown>>,
     accountId?: string
   ): Promise<void> {
     const targetAccountId = accountId || this.accountId;
@@ -1315,6 +1365,51 @@ export class JMAPClient {
   }
 
   /**
+   * Resolves the submission identity for a sender address.
+   *
+   * Args:
+   *   targetAccountId: Account whose identities are queried.
+   *   fromEmail: Sender address to match; the first identity when omitted.
+   *
+   * Returns:
+   *   Id of the matching Identity object.
+   *
+   * Raises:
+   *   Error: The account has no identity or none matches the sender address.
+   */
+  private async resolveIdentityId(targetAccountId: string, fromEmail?: string): Promise<string> {
+    const identities = await this.getIdentities(targetAccountId);
+    if (identities.length === 0) {
+      throw new Error('No identity found for account');
+    }
+    const matchingIdentity = fromEmail
+      ? identities.find((identity) => identity.email.toLowerCase() === fromEmail.toLowerCase())
+      : undefined;
+    if (fromEmail && !matchingIdentity) {
+      throw new Error(`No identity found for sender address ${fromEmail}`);
+    }
+    return matchingIdentity?.id ?? identities[0].id;
+  }
+
+  /**
+   * Destroys a created draft after its submission was explicitly rejected.
+   *
+   * Args:
+   *   emailId: Email that was created for the rejected submission.
+   *   accountId: Account that stores the email.
+   */
+  private async discardRejectedDraft(emailId: string, accountId: string): Promise<void> {
+    try {
+      await this.destroyEmails([emailId], accountId);
+    } catch (error) {
+      logger.error('[JMAPClient] Failed to destroy a rejected draft', {
+        emailId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
+  /**
    * Submits an email that already exists in the account.
    *
    * Args:
@@ -1343,23 +1438,8 @@ export class JMAPClient {
   ): Promise<string> {
     const targetAccountId = accountId || this.accountId;
 
-    let actualIdentityId = identityId;
-    if (!actualIdentityId) {
-      const identities = await this.getIdentities(targetAccountId);
-      if (identities.length === 0) {
-        throw new Error('No identity found for account');
-      }
-      const fromEmail = options?.fromEmail;
-      const matchingIdentity = fromEmail
-        ? identities.find(
-            (identity) => identity.email.toLowerCase() === fromEmail.toLowerCase()
-          )
-        : undefined;
-      if (fromEmail && !matchingIdentity) {
-        throw new Error(`No identity found for sender address ${fromEmail}`);
-      }
-      actualIdentityId = matchingIdentity?.id ?? identities[0].id;
-    }
+    const actualIdentityId =
+      identityId ?? (await this.resolveIdentityId(targetAccountId, options?.fromEmail));
 
     const submission: Record<string, any> = {
       emailId,
@@ -1428,6 +1508,197 @@ export class JMAPClient {
     return created.id;
   }
 
+  /**
+   * Creates an email draft and submits it in one JMAP request.
+   *
+   * The submission references the created email with a creation id, so the
+   * server either sends the message and applies the Sent updates or rejects the
+   * submission; a rejected submission is answered with the created draft
+   * destroyed again so no orphan remains.
+   *
+   * Args:
+   *   params: Account, sender address, optional Sent mailbox and email body.
+   *
+   * Returns:
+   *   Id of the email created by the first method call.
+   *
+   * Raises:
+   *   SendUnknownError: The connection dropped or the response did not report
+   *     whether the submission happened.
+   *   Error: The server rejected the email creation or the submission.
+   */
+  async createAndSendEmail(params: {
+    accountId?: string;
+    identityId?: string;
+    fromEmail?: string;
+    sentMailboxId?: string;
+    email: Record<string, any>;
+    onSentFolderMoveFailed?: () => void;
+  }): Promise<string> {
+    const targetAccountId = params.accountId || this.accountId;
+    const identityId =
+      params.identityId ?? (await this.resolveIdentityId(targetAccountId, params.fromEmail));
+
+    const setArguments: Record<string, any> = {
+      accountId: targetAccountId,
+      create: {
+        submission1: {
+          emailId: '#message1',
+          identityId,
+          envelope: null,
+        },
+      },
+    };
+    if (params.sentMailboxId) {
+      setArguments.onSuccessUpdateEmail = {
+        '#submission1': {
+          mailboxIds: { [params.sentMailboxId]: true },
+          keywords: { $seen: true },
+        },
+      };
+    }
+
+    let response: JMAPResponse;
+    try {
+      response = await this.requestWithUsing(
+        [
+          [
+            'Email/set',
+            {
+              accountId: targetAccountId,
+              create: { message1: params.email },
+            },
+            '0',
+          ],
+          ['EmailSubmission/set', setArguments, '1'],
+        ],
+        ['urn:ietf:params:jmap:core', 'urn:ietf:params:jmap:mail', 'urn:ietf:params:jmap:submission']
+      );
+    } catch (error) {
+      throw new SendUnknownError('Email submission result is unknown', { cause: error });
+    }
+
+    const responses = response.methodResponses || [];
+    const emailResponse = responses.find(([, , callId]) => callId === '0') ?? responses[0];
+    if (!emailResponse) {
+      throw new SendUnknownError('Email create response contained no method response');
+    }
+    if (emailResponse[0] === 'error') {
+      throw new Error(`Email create rejected: ${formatJmapError(emailResponse[1])}`);
+    }
+    if (emailResponse[0] !== 'Email/set') {
+      throw new Error('Invalid email create response');
+    }
+
+    const emailData = emailResponse[1] as {
+      created?: Record<string, { id: string }>;
+      notCreated?: Record<string, unknown>;
+    };
+    if (emailData.notCreated && Object.keys(emailData.notCreated).length > 0) {
+      const failure = emailData.notCreated.message1 ?? Object.values(emailData.notCreated)[0];
+      throw new Error(`Email/set notCreated: ${formatJmapError(failure)}`);
+    }
+    const emailId =
+      emailData.created?.message1?.id ??
+      Object.values(emailData.created ?? {})[0]?.id;
+    if (!emailId) {
+      throw new Error('Email/set notCreated: response did not report a created email');
+    }
+
+    const submissionResponse =
+      responses.find(([, , callId]) => callId === '1') ??
+      responses.find(
+        ([method]) => method === 'EmailSubmission/set' || method === 'error'
+      );
+    if (!submissionResponse) {
+      throw new SendUnknownError('Email submission response contained no method response');
+    }
+    if (submissionResponse[0] === 'error') {
+      await this.discardRejectedDraft(emailId, targetAccountId);
+      const errorData = submissionResponse[1] as { type?: string; description?: string };
+      throw new Error(
+        `Email submission rejected: ${errorData.type || 'unknown'}: ${errorData.description || 'no description'}`
+      );
+    }
+    if (submissionResponse[0] !== 'EmailSubmission/set') {
+      await this.discardRejectedDraft(emailId, targetAccountId);
+      throw new SendUnknownError('Invalid email submission response');
+    }
+
+    const submissionData = submissionResponse[1] as {
+      created?: Record<string, { id: string }>;
+      notCreated?: Record<string, unknown>;
+      notUpdated?: Record<string, unknown>;
+    };
+    if (submissionData.notCreated && Object.keys(submissionData.notCreated).length > 0) {
+      await this.discardRejectedDraft(emailId, targetAccountId);
+      const failure =
+        submissionData.notCreated.submission1 ?? Object.values(submissionData.notCreated)[0];
+      throw new Error(`EmailSubmission/set notCreated: ${formatJmapError(failure)}`);
+    }
+    if (!submissionData.created || Object.keys(submissionData.created).length === 0) {
+      throw new SendUnknownError('Email submission response did not report a created submission');
+    }
+    const created = Object.values(submissionData.created)[0];
+    if (!created?.id) {
+      throw new SendUnknownError('Email submission response did not include a submission id');
+    }
+
+    if (params.sentMailboxId) {
+      const submissionIndex = responses.indexOf(submissionResponse);
+      const inlineUpdateFailure =
+        submissionData.notUpdated && Object.keys(submissionData.notUpdated).length > 0
+          ? formatJmapError(
+              submissionData.notUpdated[emailId] ?? Object.values(submissionData.notUpdated)[0]
+            )
+          : undefined;
+      const updateFailure =
+        inlineUpdateFailure ??
+        findSubmissionEmailUpdateFailure(responses.slice(submissionIndex + 1), emailId);
+      if (updateFailure) {
+        logger.warn(
+          '[JMAPClient] Email was submitted but updating the Sent copy failed; retrying only the move',
+          { emailId, error: updateFailure }
+        );
+        try {
+          await this.setEmailFlags(emailId, {
+            accountId: targetAccountId,
+            mailboxIds: { [params.sentMailboxId]: true },
+            keywords: { $seen: true },
+          });
+        } catch (retryError) {
+          logger.error(
+            '[JMAPClient] Email was submitted but the Sent copy update retry failed',
+            {
+              emailId,
+              error: retryError instanceof Error ? retryError.message : String(retryError),
+            }
+          );
+          params.onSentFolderMoveFailed?.();
+          // A permanently failed Sent move must not leave the delivered message
+          // looking like an unsent draft.
+          try {
+            await this.setEmailFlags(emailId, {
+              accountId: targetAccountId,
+              'keywords/$draft': null,
+              'keywords/$seen': true,
+            });
+          } catch (clearError) {
+            logger.error(
+              '[JMAPClient] Email was submitted but clearing the draft flag also failed',
+              {
+                emailId,
+                error: clearError instanceof Error ? clearError.message : String(clearError),
+              }
+            );
+          }
+        }
+      }
+    }
+
+    return emailId;
+  }
+
   // ── Sieve (RFC 9661) ──────────────────────────────────────────────────────
 
   private readonly SIEVE_USING = ['urn:ietf:params:jmap:core', 'urn:ietf:params:jmap:sieve'];
@@ -1440,6 +1711,14 @@ export class JMAPClient {
       isActive: boolean;
     }>
   > {
+    const { scripts } = await this.getSieveScriptsWithState(accountId);
+    return scripts;
+  }
+
+  private async getSieveScriptsWithState(accountId?: string): Promise<{
+    scripts: Array<{ id: string; name: string | null; blobId: string; isActive: boolean }>;
+    state?: string;
+  }> {
     const targetAccountId = accountId || this.accountId;
     const response = await this.requestWithUsing(
       [['SieveScript/get', { accountId: targetAccountId, ids: null }, '0']],
@@ -1450,9 +1729,10 @@ export class JMAPClient {
       throw new Error(`SieveScript/get error: ${(res[1] as any).description || 'unknown'}`);
     }
     const data = res[1] as {
+      state?: string;
       list: Array<{ id: string; name: string | null; blobId: string; isActive: boolean }>;
     };
-    return data.list || [];
+    return { scripts: data.list || [], state: data.state };
   }
 
   async getSieveScriptContent(blobId: string, accountId?: string): Promise<string> {
@@ -1540,18 +1820,39 @@ export class JMAPClient {
   async deleteSieveScript(id: string, accountId?: string): Promise<void> {
     const targetAccountId = accountId || this.accountId;
 
-    // RFC 9661: an active script cannot be destroyed. Deactivate it first by
-    // setting onSuccessActivateScript to null (which deactivates all scripts),
-    // then destroy in the same request using a two-call JMAP batch.
-    // We use two separate requests to keep error handling simple.
+    // RFC 9661: an active script must be deactivated before it can be destroyed,
+    // but deactivating when the target is inactive would silently disable the
+    // user's current active script. `ifInState` guards the deactivation against
+    // another session activating a different script between the read and the set.
+    const { scripts, state } = await this.getSieveScriptsWithState(targetAccountId);
+    const target = scripts.find((script) => script.id === id);
 
-    // Step 1: deactivate (no-op if already inactive)
-    await this.requestWithUsing(
-      [['SieveScript/set', { accountId: targetAccountId, onSuccessActivateScript: null }, '0']],
-      this.SIEVE_USING
-    ).catch(() => {
-      // Best-effort; ignore if deactivation fails (script may already be inactive)
-    });
+    if (target?.isActive) {
+      const deactivateResponse = await this.requestWithUsing(
+        [
+          [
+            'SieveScript/set',
+            {
+              accountId: targetAccountId,
+              ...(state ? { ifInState: state } : {}),
+              onSuccessDeactivateScript: true,
+            },
+            '0',
+          ],
+        ],
+        this.SIEVE_USING
+      );
+      const deactivateResult = deactivateResponse.methodResponses[0];
+      if (deactivateResult[0] === 'error') {
+        const errorData = deactivateResult[1] as { type?: string; description?: string };
+        throw new Error(
+          `SieveScript/set deactivate error (${errorData.type || 'unknown'}): ${errorData.description || 'unknown'}`
+        );
+      }
+      if (deactivateResult[0] !== 'SieveScript/set') {
+        throw new Error('Invalid SieveScript/set deactivate response');
+      }
+    }
 
     // Step 2: destroy
     const response = await this.requestWithUsing(
@@ -1560,7 +1861,10 @@ export class JMAPClient {
     );
     const res = response.methodResponses[0];
     if (res[0] === 'error') {
-      throw new Error(`SieveScript/set destroy error: ${(res[1] as any).description || 'unknown'}`);
+      const errorData = res[1] as { type?: string; description?: string };
+      throw new Error(
+        `SieveScript/set destroy error (${errorData.type || 'unknown'}): ${errorData.description || 'unknown'}`
+      );
     }
     const data = res[1] as { notDestroyed?: Record<string, any> };
     if (data.notDestroyed?.[id]) {
@@ -1596,7 +1900,18 @@ export class JMAPClient {
       throw new Error(`SieveScript/validate error: ${errData.description || 'unknown'}`);
     }
 
-    // SieveScript/validate returns empty object on success
+    if (res[0] !== 'SieveScript/validate') {
+      throw new Error('Invalid SieveScript/validate response');
+    }
+
+    const data = res[1] as {
+      accountId?: string;
+      error?: { type?: string; description?: string } | null;
+    };
+    if (data?.error) {
+      return { valid: false, error: data.error.description || 'Invalid script' };
+    }
+
     return { valid: true };
   }
 }

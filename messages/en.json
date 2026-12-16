@@ -270,7 +270,8 @@
     "templateVariablePlaceholder": "Value for {name}",
     "deleteDraft": "Delete draft",
     "draftDeleteError": "Failed to delete draft",
-    "senderIdentityUnavailable": "The selected sender is no longer available. Using the default sender."
+    "senderIdentityUnavailable": "The selected sender is no longer available. Using the default sender.",
+    "sentFolderMoveFailed": "Message sent, but the copy could not be moved to Sent"
   },
   "sidebar": {
     "openMenu": "Expand menu",

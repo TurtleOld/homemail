@@ -101,4 +101,17 @@ describe('StalwartJMAPProvider getMessages pagination', () => {
     expect(result.messages).toHaveLength(50);
     expect(cursorPosition(result.nextCursor!)).toBe(50);
   });
+
+  it('returns messages in the order Email/query returned their ids', async () => {
+    const orderedIds = ['message-3', 'message-1', 'message-2'];
+    const provider = providerWithClient({
+      getSession: vi.fn().mockResolvedValue(SESSION),
+      queryEmails: vi.fn().mockResolvedValue({ ids: orderedIds, position: 0, total: 3 }),
+      getEmails: vi.fn().mockResolvedValue(detailsFor([...orderedIds].reverse())),
+    });
+
+    const result = await provider.getMessages('login@example.test', 'inbox-1', { limit: 50 });
+
+    expect(result.messages.map((message) => message.id)).toEqual(orderedIds);
+  });
 });

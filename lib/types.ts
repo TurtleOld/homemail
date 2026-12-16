@@ -48,6 +48,7 @@ export type MessageFlags = {
   starred: boolean;
   important: boolean;
   hasAttachments: boolean;
+  isDraft?: boolean;
 };
 
 export type AttachmentSummary = {
@@ -67,6 +68,8 @@ export type MessageListItem = {
   labels?: string[];
   size: number;
   attachments?: AttachmentSummary[];
+  isDraft?: boolean;
+  keywords?: Record<string, boolean>;
 };
 
 export type AuthResult = 'pass' | 'fail' | 'none';
@@ -98,6 +101,8 @@ export type MessageDetail = {
   messageId?: string;
   authResults?: MessageAuthResults;
   headers?: Record<string, string>;
+  isDraft?: boolean;
+  keywords?: Record<string, boolean>;
 };
 
 export type MessageThreadDetail = {

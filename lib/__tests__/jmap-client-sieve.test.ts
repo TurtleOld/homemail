@@ -1,0 +1,175 @@
+import { describe, expect, it, vi } from 'vitest';
+import { JMAPClient } from '@/providers/stalwart-jmap/jmap-client';
+
+function clientWithUploadedBlob(blobId = 'blob-1') {
+  const client = new JMAPClient('https://stalwart.example.test', 'token', 'account-1');
+  vi.spyOn(client, 'uploadBlob').mockResolvedValue(blobId);
+  return client;
+}
+
+describe('JMAPClient SieveScript/validate', () => {
+  it('reports the invalid script error returned inside the method response', async () => {
+    const client = clientWithUploadedBlob('blob-invalid');
+    vi.spyOn(client, 'requestWithUsing').mockResolvedValue({
+      methodResponses: [
+        [
+          'SieveScript/validate',
+          {
+            accountId: 'account-1',
+            error: { type: 'invalidScript', description: 'Unterminated block at line 1' },
+          },
+          '0',
+        ],
+      ],
+    });
+
+    await expect(client.validateSieveScript('if true { keep;', 'account-1')).resolves.toEqual({
+      valid: false,
+      error: 'Unterminated block at line 1',
+    });
+  });
+
+  it('reports a script as valid when the method response error is null', async () => {
+    const client = clientWithUploadedBlob('blob-valid');
+    vi.spyOn(client, 'requestWithUsing').mockResolvedValue({
+      methodResponses: [
+        ['SieveScript/validate', { accountId: 'account-1', error: null }, '0'],
+      ],
+    });
+
+    await expect(client.validateSieveScript('keep;', 'account-1')).resolves.toEqual({
+      valid: true,
+    });
+  });
+
+  it('falls back to a generic message when the error has no description', async () => {
+    const client = clientWithUploadedBlob('blob-invalid');
+    vi.spyOn(client, 'requestWithUsing').mockResolvedValue({
+      methodResponses: [
+        ['SieveScript/validate', { accountId: 'account-1', error: { type: 'invalidScript' } }, '0'],
+      ],
+    });
+
+    await expect(client.validateSieveScript('bad', 'account-1')).resolves.toEqual({
+      valid: false,
+      error: 'Invalid script',
+    });
+  });
+});
+
+describe('JMAPClient SieveScript/set destroy', () => {
+  it('destroys an inactive script without deactivating the active one', async () => {
+    const client = new JMAPClient('https://stalwart.example.test', 'token', 'account-1');
+    const requestWithUsing = vi
+      .spyOn(client, 'requestWithUsing')
+      .mockResolvedValueOnce({
+        methodResponses: [
+          [
+            'SieveScript/get',
+            {
+              list: [
+                { id: 'script-inactive', name: 'Old', blobId: 'blob-1', isActive: false },
+                { id: 'script-active', name: 'Current', blobId: 'blob-2', isActive: true },
+              ],
+            },
+            '0',
+          ],
+        ],
+      })
+      .mockResolvedValueOnce({
+        methodResponses: [['SieveScript/set', { destroyed: ['script-inactive'] }, '0']],
+      });
+
+    await client.deleteSieveScript('script-inactive', 'account-1');
+
+    expect(requestWithUsing).toHaveBeenCalledTimes(2);
+    expect(requestWithUsing.mock.calls[1][0]).toEqual([
+      ['SieveScript/set', { accountId: 'account-1', destroy: ['script-inactive'] }, '0'],
+    ]);
+    const wireRequests = JSON.stringify(requestWithUsing.mock.calls);
+    expect(wireRequests).not.toContain('onSuccessActivateScript');
+    expect(wireRequests).not.toContain('onSuccessDeactivateScript');
+  });
+
+  it('deactivates the active script before destroying it', async () => {
+    const client = new JMAPClient('https://stalwart.example.test', 'token', 'account-1');
+    const requestWithUsing = vi
+      .spyOn(client, 'requestWithUsing')
+      .mockResolvedValueOnce({
+        methodResponses: [
+          [
+            'SieveScript/get',
+            {
+              state: 'script-state-1',
+              list: [
+                { id: 'script-active', name: 'Current', blobId: 'blob-2', isActive: true },
+              ],
+            },
+            '0',
+          ],
+        ],
+      })
+      .mockResolvedValueOnce({
+        methodResponses: [
+          ['SieveScript/set', { updated: { 'script-active': { isActive: false } } }, '0'],
+        ],
+      })
+      .mockResolvedValueOnce({
+        methodResponses: [['SieveScript/set', { destroyed: ['script-active'] }, '0']],
+      });
+
+    await client.deleteSieveScript('script-active', 'account-1');
+
+    expect(requestWithUsing).toHaveBeenCalledTimes(3);
+    expect(requestWithUsing.mock.calls[1][0]).toEqual([
+      [
+        'SieveScript/set',
+        {
+          accountId: 'account-1',
+          ifInState: 'script-state-1',
+          onSuccessDeactivateScript: true,
+        },
+        '0',
+      ],
+    ]);
+    expect(requestWithUsing.mock.calls[2][0]).toEqual([
+      ['SieveScript/set', { accountId: 'account-1', destroy: ['script-active'] }, '0'],
+    ]);
+    expect(JSON.stringify(requestWithUsing.mock.calls)).not.toContain('onSuccessActivateScript');
+  });
+
+  it('aborts deletion without destroying when deactivation hits a stateMismatch', async () => {
+    const client = new JMAPClient('https://stalwart.example.test', 'token', 'account-1');
+    const requestWithUsing = vi
+      .spyOn(client, 'requestWithUsing')
+      .mockResolvedValueOnce({
+        methodResponses: [
+          [
+            'SieveScript/get',
+            {
+              state: 'script-state-1',
+              list: [
+                { id: 'script-active', name: 'Current', blobId: 'blob-2', isActive: true },
+              ],
+            },
+            '0',
+          ],
+        ],
+      })
+      .mockResolvedValueOnce({
+        methodResponses: [
+          [
+            'error',
+            { type: 'stateMismatch', description: 'Sieve script state changed' },
+            '0',
+          ],
+        ],
+      });
+
+    await expect(client.deleteSieveScript('script-active', 'account-1')).rejects.toThrow(
+      /stateMismatch/
+    );
+    expect(requestWithUsing).toHaveBeenCalledTimes(2);
+    expect(JSON.stringify(requestWithUsing.mock.calls)).not.toContain('destroy');
+  });
+});

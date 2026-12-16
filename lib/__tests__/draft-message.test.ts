@@ -1,9 +1,10 @@
 /**
- * Mapping a stored draft message back into the composer draft shape.
+ * Mapping a stored draft message back into the composer draft shape and
+ * telling drafts apart from sent messages left in the Drafts folder.
  */
 
 import { describe, expect, it } from 'vitest';
-import { draftFromMessageDetail } from '@/lib/draft-message';
+import { draftFromMessageDetail, isDraftMessage } from '@/lib/draft-message';
 import type { MessageDetail } from '@/lib/types';
 
 function messageDetail(overrides: Partial<MessageDetail> = {}): MessageDetail {
@@ -59,5 +60,33 @@ describe('draftFromMessageDetail', () => {
     );
 
     expect(draft.html).toBe('line one<br>line two');
+  });
+});
+
+const base = {
+  from: { email: 'user@example.test' },
+  to: [{ email: 'recipient@example.test' }],
+  subject: 'Subject',
+  snippet: '',
+  date: new Date(),
+  size: 10,
+  flags: { unread: false, starred: false, important: false, hasAttachments: false },
+};
+
+describe('isDraftMessage', () => {
+  it('recognises a draft from the isDraft field or the $draft keyword', () => {
+    expect(isDraftMessage({ ...base, isDraft: true })).toBe(true);
+    expect(isDraftMessage({ ...base, keywords: { $draft: true } })).toBe(true);
+  });
+
+  it('treats a message without the draft marker as a sent message', () => {
+    expect(isDraftMessage({ ...base, isDraft: false })).toBe(false);
+    expect(isDraftMessage({ ...base, keywords: {} })).toBe(false);
+    expect(
+      isDraftMessage({
+        ...base,
+        flags: { ...base.flags, isDraft: false } as typeof base.flags,
+      })
+    ).toBe(false);
   });
 });

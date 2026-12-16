@@ -101,6 +101,11 @@ function attachmentPartsOf(bodyStructure: any) {
   return bodyStructure.type === 'multipart/mixed' ? bodyStructure.subParts.slice(1) : [];
 }
 
+/** Email body handed to the combined create-and-submit batch. */
+function sentEmailBody(createAndSendEmail: ReturnType<typeof vi.fn>, callIndex = 0) {
+  return (createAndSendEmail.mock.calls[callIndex][0] as { email: Record<string, any> }).email;
+}
+
 describe('StalwartJMAPProvider saveDraft attachments', () => {
   it('appends a newly attached file to the draft body structure', async () => {
     const request = vi.fn().mockResolvedValue(createdResponse());
@@ -541,14 +546,13 @@ describe('StalwartJMAPProvider saveDraft attachments', () => {
 
 describe('StalwartJMAPProvider sendMessage attachments', () => {
   it('sends a restored attachment by its blob id', async () => {
-    const request = vi.fn().mockResolvedValue({
-      methodResponses: [['Email/set', { created: { message1: { id: 'email-1' } } }, '0']],
-    });
+    const request = vi.fn();
+    const createAndSendEmail = vi.fn().mockResolvedValue('email-1');
     const uploadBlob = vi.fn();
     const provider = providerWithClient(
       draftClient(request, {
         uploadBlob,
-        sendEmail: vi.fn().mockResolvedValue(undefined),
+        createAndSendEmail,
       })
     );
 
@@ -560,7 +564,7 @@ describe('StalwartJMAPProvider sendMessage attachments', () => {
     });
 
     expect(uploadBlob).not.toHaveBeenCalled();
-    const body = setArgs(request, 0).create!.message1!;
+    const body = sentEmailBody(createAndSendEmail);
     expect(body.attachments).toBeUndefined();
     expect(attachmentPartsOf(body.bodyStructure)).toEqual([
       {
@@ -583,12 +587,8 @@ describe('draft attachment round trip', () => {
 
   it('sends the saved attachment with the name, type and content the draft holds', async () => {
     const content = Buffer.from([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31]);
-    const request = vi
-      .fn()
-      .mockResolvedValueOnce(createdResponse('draft-b'))
-      .mockResolvedValueOnce({
-        methodResponses: [['Email/set', { created: { message1: { id: 'email-1' } } }, '0']],
-      });
+    const request = vi.fn().mockResolvedValueOnce(createdResponse('draft-b'));
+    const createAndSendEmail = vi.fn().mockResolvedValue('email-1');
     const uploadBlob = vi.fn().mockResolvedValue('blob-b');
 
     // Reopening reports the body structure the save actually created, with the
@@ -615,7 +615,7 @@ describe('draft attachment round trip', () => {
     const provider = providerWithClient(
       draftClient(request, {
         uploadBlob,
-        sendEmail: vi.fn().mockResolvedValue(undefined),
+        createAndSendEmail,
         getEmails,
       })
     );
@@ -648,7 +648,7 @@ describe('draft attachment round trip', () => {
     });
 
     expect(uploadBlob).toHaveBeenCalledOnce();
-    expect(attachmentPartsOf(setArgs(request, 1).create!.message1!.bodyStructure)).toEqual([
+    expect(attachmentPartsOf(sentEmailBody(createAndSendEmail).bodyStructure)).toEqual([
       {
         blobId: 'blob-b',
         type: 'application/pdf',
@@ -660,12 +660,11 @@ describe('draft attachment round trip', () => {
 
   it('sends a newly picked file with its bytes, name and type', async () => {
     const content = Buffer.from([0xde, 0xad, 0xbe, 0xef]);
-    const request = vi.fn().mockResolvedValue({
-      methodResponses: [['Email/set', { created: { message1: { id: 'email-1' } } }, '0']],
-    });
+    const request = vi.fn();
+    const createAndSendEmail = vi.fn().mockResolvedValue('email-1');
     const uploadBlob = vi.fn().mockResolvedValue('blob-sent');
     const provider = providerWithClient(
-      draftClient(request, { uploadBlob, sendEmail: vi.fn().mockResolvedValue(undefined) })
+      draftClient(request, { uploadBlob, createAndSendEmail })
     );
 
     await provider.sendMessage('account-1', {
@@ -676,7 +675,7 @@ describe('draft attachment round trip', () => {
     });
 
     expect(uploadBlob).toHaveBeenCalledWith(content, 'account-1', 'application/pdf');
-    expect(attachmentPartsOf(setArgs(request, 0).create!.message1!.bodyStructure)).toEqual([
+    expect(attachmentPartsOf(sentEmailBody(createAndSendEmail).bodyStructure)).toEqual([
       {
         blobId: 'blob-sent',
         type: 'application/pdf',

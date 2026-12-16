@@ -223,6 +223,33 @@ describe('convertFilterToJMAP group logic', () => {
   });
 });
 
+describe('convertFilterToJMAP security filter', () => {
+  it('builds RFC 8621 header tuples inside an AND filter', () => {
+    expect(
+      convertFilterToJMAP(
+        undefined,
+        undefined,
+        { spf: 'pass', dkim: 'pass', dmarc: 'pass', dangerousAttachments: true },
+        'inbox-id'
+      )
+    ).toEqual({
+      operator: 'AND',
+      conditions: [
+        { header: ['Authentication-Results', 'spf=pass'], inMailbox: 'inbox-id' },
+        { header: ['Authentication-Results', 'dkim=pass'] },
+        { header: ['Authentication-Results', 'dmarc=pass'] },
+        { header: ['X-Dangerous-Attachment', 'true'] },
+      ],
+    });
+  });
+
+  it('keeps one security requirement as a single two-element header tuple', () => {
+    expect(convertFilterToJMAP(undefined, undefined, { spf: 'fail' })).toEqual({
+      header: ['Authentication-Results', 'spf=fail'],
+    });
+  });
+});
+
 describe('convertFilterToJMAP date bounds', () => {
   // Stalwart keeps whole-second timestamps and compares after/before strictly, so
   // each bound moves to the second that makes the strict comparison exact.

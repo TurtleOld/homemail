@@ -159,6 +159,26 @@ describe('mail send route', () => {
     );
   });
 
+  it('warns when the message was sent but could not be moved to Sent', async () => {
+    mocks.sendMessage.mockResolvedValue({
+      messageId: 'sent-message-id',
+      sentFolderMoveFailed: true,
+    });
+
+    const response = await POST(sendRequest({
+      to: ['recipient@example.test'],
+      subject: 'Hello',
+      html: '<p>Body</p>',
+    }));
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({
+      success: true,
+      messageId: 'sent-message-id',
+      sentFolderMoveFailed: true,
+    });
+  });
+
   it('reports a provider failure as an error instead of a successful send', async () => {
     mocks.sendMessage.mockRejectedValue(new Error('upstream refused'));
 

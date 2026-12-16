@@ -8,6 +8,7 @@
 
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { toast } from 'sonner';
 import type { Draft } from '@/lib/types';
 
 const editorState = vi.hoisted(() => ({ html: '<p>Hello</p>' }));
@@ -44,7 +45,9 @@ vi.mock('@tiptap/react', () => {
 
 vi.mock('next-intl', () => ({ useTranslations: () => (key: string) => key }));
 
-vi.mock('sonner', () => ({ toast: { error: vi.fn(), success: vi.fn() } }));
+vi.mock('sonner', () => ({
+  toast: { error: vi.fn(), success: vi.fn(), warning: vi.fn() },
+}));
 
 vi.mock('@tanstack/react-query', () => ({
   useQuery: ({ queryKey }: { queryKey?: unknown[] }) =>
@@ -72,7 +75,6 @@ vi.mock('@/components/contact-autocomplete', () => ({
 }));
 
 import { Compose } from '@/components/compose';
-import { toast } from 'sonner';
 
 type SaveResponse = { success?: boolean; id: string; attachments?: unknown[] };
 
@@ -707,5 +709,26 @@ describe('Compose draft saving', () => {
     fireEvent.click(screen.getByLabelText('close'));
     await flush();
     expect(saveBodies[0]).not.toHaveProperty('identityId');
+  });
+
+  it('warns when the message was sent but could not be moved to Sent', async () => {
+    vi.mocked(toast.warning).mockClear();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url: string) => {
+        if (url === '/api/mail/send') {
+          return Promise.resolve(
+            jsonResponse({ success: true, messageId: 'sent-1', sentFolderMoveFailed: true })
+          );
+        }
+        return Promise.resolve(jsonResponse({}));
+      })
+    );
+
+    renderCompose({});
+    fireEvent.click(screen.getByRole('button', { name: 'send' }));
+    await flush();
+
+    expect(toast.warning).toHaveBeenCalledWith('sentFolderMoveFailed');
   });
 });
