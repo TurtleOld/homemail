@@ -34,12 +34,12 @@ export async function sendPushNotification({
   messageId: string;
   subject: string;
   fromName: string;
-}): Promise<void> {
+}): Promise<boolean> {
   const baseUrl = process.env.NTFY_URL?.trim();
   const authorization = buildAuthorizationHeader();
 
   if (!baseUrl || !authorization || !accountId.trim() || !messageId.trim()) {
-    return;
+    return false;
   }
 
   const topic = derivePushTopic(accountId);
@@ -70,6 +70,16 @@ export async function sendPushNotification({
     throw new Error(`ntfy error ${response.status}: ${responseText}`);
   }
 
-  await sendWakeUpPing({ topic });
+  try {
+    await sendWakeUpPing({ topic });
+  } catch (error) {
+    // ntfy already accepted the notification; a failed wake-up ping must not
+    // make the caller resend the same message into the topic.
+    console.warn(
+      '[ntfy] Wake-up ping failed:',
+      error instanceof Error ? error.message : String(error)
+    );
+  }
   console.log('[ntfy] Push sent:', responseText);
+  return true;
 }

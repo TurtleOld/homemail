@@ -116,6 +116,16 @@ describe('GET /api/auth/oauth/authorize', () => {
     expect(mocks.storeOAuthState.mock.calls[0][0]).toBe(state);
   });
 
+
+  it('gives the discovery request an explicit timeout', async () => {
+    const timeoutSpy = vi.spyOn(AbortSignal, 'timeout');
+
+    const response = await GET(authorizeRequest());
+
+    expect(response.status).toBe(307);
+    expect(timeoutSpy).toHaveBeenCalledWith(10_000);
+  });
+
   it('asks for the scopes Stalwart advertises', async () => {
     const response = await GET(authorizeRequest());
 

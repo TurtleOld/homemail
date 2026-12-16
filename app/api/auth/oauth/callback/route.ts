@@ -4,6 +4,7 @@ import { OAuthDiscovery, resolveOAuthDiscoveryUrls } from '@/lib/oauth-discovery
 import { consumeOAuthState, isStateRecentlyConsumed } from '@/lib/oauth-state-store';
 import { OAuthTokenStore, withAccountTokenLock } from '@/lib/oauth-token-store';
 import { clearRefreshFailureCache } from '@/lib/oauth-jmap-client';
+import { resumeAutoSortAccount } from '@/lib/auto-sort-pause';
 import { JMAPClient } from '@/providers/stalwart-jmap/jmap-client';
 import { resolveActualAccountId } from '@/lib/jmap-account-id';
 import { createSession, getSession } from '@/lib/session';
@@ -62,6 +63,8 @@ const KNOWN_OAUTH_ERRORS = new Set([
 ]);
 
 const UNKNOWN_OAUTH_ERROR = 'unknown_oauth_error';
+
+const OAUTH_REQUEST_TIMEOUT_MS = 10_000;
 
 /**
  * Map a provider-supplied error code onto the fixed allowlist.
@@ -267,7 +270,7 @@ export async function GET(request: NextRequest) {
     }
 
     const discovery = new OAuthDiscovery(discoveryUrl);
-    const endpoints = await discovery.discover();
+    const endpoints = await discovery.discover(AbortSignal.timeout(OAUTH_REQUEST_TIMEOUT_MS));
 
     if (!endpoints.token_endpoint) {
       throw new Error('token_endpoint not found in discovery response');
@@ -292,6 +295,7 @@ export async function GET(request: NextRequest) {
         'Accept': 'application/json',
       },
       body: tokenBody.toString(),
+      signal: AbortSignal.timeout(OAUTH_REQUEST_TIMEOUT_MS),
     });
 
     if (!tokenResponse.ok) {
@@ -369,6 +373,7 @@ export async function GET(request: NextRequest) {
       // against it would keep refusing this new token for the rest of its
       // cooldown.
       clearRefreshFailureCache(accountId);
+      resumeAutoSortAccount(accountId);
 
       // Verify token was saved correctly
       const savedToken = await tokenStore.getToken(accountId);

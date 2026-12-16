@@ -132,6 +132,7 @@ vi.mock('@/lib/rate-limit', () => ({
 import { GET as authorize } from '@/app/api/auth/oauth/authorize/route';
 import { GET as callback } from '@/app/api/auth/oauth/callback/route';
 import { POST as logout } from '@/app/api/auth/logout/route';
+import { isAutoSortAccountPaused, pauseAutoSortAccount } from '@/lib/auto-sort-pause';
 
 /** URL the authorize route used to discover endpoints. */
 async function authorizeDiscoveryUrl(): Promise<string | undefined> {
@@ -262,4 +263,13 @@ describe('OAuth discovery URL across the auth routes', () => {
     );
     expect(mocks.clearRefreshFailureCache).toHaveBeenCalledWith(ACCOUNT_ID);
   });
+
+  it('resumes background auto-sort after the callback stores a new token', async () => {
+    pauseAutoSortAccount(ACCOUNT_ID);
+
+    await callbackDiscoveryUrl();
+
+    expect(isAutoSortAccountPaused(ACCOUNT_ID)).toBe(false);
+  });
+
 });

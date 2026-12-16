@@ -73,4 +73,39 @@ describe('ntfy push requests', () => {
     expect(options.signal).toBeInstanceOf(AbortSignal);
     expect(timeoutSpy).toHaveBeenCalledWith(10_000);
   });
+
+  it('keeps the delivery when the wake-up ping fails after ntfy accepted it', async () => {
+    mocks.sendWakeUpPing.mockRejectedValue(new Error('fcm unavailable'));
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, text: async () => 'sent' });
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(
+      sendPushNotification({
+        accountId: 'user@example.test',
+        messageId: 'message-1',
+        subject: 'Subject',
+        fromName: 'Sender',
+      })
+    ).resolves.toBe(true);
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('reports a missing ntfy configuration without sending a request', async () => {
+    delete process.env.NTFY_URL;
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(
+      sendPushNotification({
+        accountId: 'user@example.test',
+        messageId: 'message-1',
+        subject: 'Subject',
+        fromName: 'Sender',
+      })
+    ).resolves.toBe(false);
+
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
 });

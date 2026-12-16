@@ -3,6 +3,12 @@ import { processNewMessage } from '@/lib/process-new-message';
 import { sendPushNotification } from '@/lib/ntfy';
 import { OAuthTokenStore } from '@/lib/oauth-token-store';
 import { OAuthReauthorizationRequiredError } from '@/lib/oauth-errors';
+import {
+  isAutoSortAccountPaused,
+  listPausedAutoSortAccounts,
+  pauseAutoSortAccount,
+  resumeAutoSortAccount,
+} from '@/lib/auto-sort-pause';
 import { claimNextPendingJob, markJobCompleted, markJobFailed, cleanupOldJobs, resetStuckProcessingJobs, type FilterJob } from '@/lib/filter-job-queue';
 import { readStorage, writeStorage, withStorageLock } from '@/lib/storage';
 import { loadRules } from '@/lib/filter-rules-store';
@@ -19,6 +25,22 @@ declare global {
   var __autoSortDaemonUnsubscribes: Map<string, Unsubscribe> | undefined;
   var __autoSortDaemonQueues: Map<string, Array<() => Promise<void>>> | undefined;
   var __autoSortDaemonProcessing: Map<string, boolean> | undefined;
+  var __autoSortDaemonQueueTokens: Map<string, object> | undefined;
+  var __autoSortDaemonAccountGenerations: Map<string, object> | undefined;
+}
+
+function queueTokens(): Map<string, object> {
+  if (!globalThis.__autoSortDaemonQueueTokens) {
+    globalThis.__autoSortDaemonQueueTokens = new Map();
+  }
+  return globalThis.__autoSortDaemonQueueTokens;
+}
+
+function accountGenerations(): Map<string, object> {
+  if (!globalThis.__autoSortDaemonAccountGenerations) {
+    globalThis.__autoSortDaemonAccountGenerations = new Map();
+  }
+  return globalThis.__autoSortDaemonAccountGenerations;
 }
 
 function isRateLimitError(error: unknown): boolean {
@@ -551,6 +573,10 @@ async function scanMatchingMessages(
             }
             totalProcessed++;
           } catch (error) {
+            if (error instanceof OAuthReauthorizationRequiredError) {
+              await pauseAccountForReauthorization(accountId);
+              throw error;
+            }
             logger.error(`[auto-sort-daemon] Job ${jobId}: Error checking message ${message.id}:`, error);
             if (isRateLimitError(error)) {
               await new Promise((resolve) => setTimeout(resolve, 2000));
@@ -570,6 +596,10 @@ async function scanMatchingMessages(
       // Delay between folders
       await new Promise((resolve) => setTimeout(resolve, 300));
     } catch (error) {
+      if (error instanceof OAuthReauthorizationRequiredError) {
+        await pauseAccountForReauthorization(accountId);
+        throw error;
+      }
       logger.error(`[auto-sort-daemon] Job ${jobId}: Error processing folder ${folder.id}:`, error);
       if (isRateLimitError(error)) {
         await new Promise((resolve) => setTimeout(resolve, 3000));
@@ -629,6 +659,9 @@ async function processApplyJob(jobId: string, accountId: string, ruleId: string)
             });
             totalApplied += batch.length;
           } catch (error) {
+            if (error instanceof OAuthReauthorizationRequiredError) {
+              throw error;
+            }
             logger.warn(`[auto-sort-daemon] Job ${jobId}: Batch move failed, falling back to individual:`, error);
             if (isRateLimitError(error)) {
               await new Promise((resolve) => setTimeout(resolve, 3000));
@@ -642,6 +675,9 @@ async function processApplyJob(jobId: string, accountId: string, ruleId: string)
                 });
                 totalApplied++;
               } catch (innerError) {
+                if (innerError instanceof OAuthReauthorizationRequiredError) {
+                  throw innerError;
+                }
                 logger.error(`[auto-sort-daemon] Job ${jobId}: Individual move failed for ${id}:`, innerError);
               }
               await new Promise((resolve) => setTimeout(resolve, 100));
@@ -674,6 +710,9 @@ async function processApplyJob(jobId: string, accountId: string, ruleId: string)
               totalApplied++;
             }
           } catch (error) {
+            if (error instanceof OAuthReauthorizationRequiredError) {
+              throw error;
+            }
             logger.error(`[auto-sort-daemon] Job ${jobId}: Error applying non-move action for ${id}:`, error);
           }
           await new Promise((resolve) => setTimeout(resolve, 50));
@@ -684,6 +723,9 @@ async function processApplyJob(jobId: string, accountId: string, ruleId: string)
     await markJobCompleted(jobId, { processed: totalProcessed, total: totalProcessed });
     logger.debug(`[auto-sort-daemon] Job ${jobId} completed: ${totalApplied} actions applied out of ${totalProcessed} messages`);
   } catch (error) {
+    if (error instanceof OAuthReauthorizationRequiredError) {
+      await pauseAccountForReauthorization(accountId);
+    }
     const errorDetail = error instanceof Error ? error.message : String(error);
     logger.error(`[auto-sort-daemon] Job ${jobId} failed:`, errorDetail);
     await markJobFailed(jobId, 'Failed to process filter job');
@@ -719,6 +761,9 @@ async function processPreviewJob(jobId: string, accountId: string, conditions: F
     await markJobCompleted(jobId, { processed: totalProcessed, total: totalProcessed }, matchedCount);
     logger.debug(`[auto-sort-daemon] Preview job ${jobId} completed: ${matchedCount} messages matched out of ${totalProcessed}`);
   } catch (error) {
+    if (error instanceof OAuthReauthorizationRequiredError) {
+      await pauseAccountForReauthorization(accountId);
+    }
     const errorDetail = error instanceof Error ? error.message : String(error);
     logger.error(`[auto-sort-daemon] Preview job ${jobId} failed:`, errorDetail);
     await markJobFailed(jobId, 'Failed to process filter job');
@@ -780,24 +825,52 @@ async function processQueue(accountId: string): Promise<void> {
     return;
   }
 
+  const processorToken = {};
+  const tokens = queueTokens();
+  const accountGeneration = accountGenerations().get(accountId);
+  tokens.set(accountId, processorToken);
   globalThis.__autoSortDaemonProcessing.set(accountId, true);
 
   const queue = globalThis.__autoSortDaemonQueues.get(accountId) || [];
   globalThis.__autoSortDaemonQueues.set(accountId, queue);
+  const isCurrentProcessor = () =>
+    tokens.get(accountId) === processorToken &&
+    globalThis.__autoSortDaemonQueues?.get(accountId) === queue;
 
+  let restart = false;
   try {
     for (;;) {
+      if (!isCurrentProcessor()) {
+        break;
+      }
+
       let task = queue.shift();
       if (!task) {
         try {
-          task = await takeDeferredTask(accountId, queue);
+          task = await takeDeferredTask(accountId, queue, isCurrentProcessor);
         } catch (error) {
+          if (!isCurrentProcessor()) {
+            break;
+          }
           // A failing backlog read must not take the processor down with it, but
           // the disk backlog would otherwise wait for the next new message.
           logger.error('[auto-sort-daemon] Failed to read the deferred backlog:', error);
-          setTimeout(() => void processQueue(accountId), 5_000).unref?.();
+          setTimeout(() => {
+            // A pause or account removal while the retry is waiting must not
+            // leave a fresh queue behind for an account nobody watches.
+            if (accountGenerations().get(accountId) !== accountGeneration) {
+              return;
+            }
+            if (globalThis.__autoSortDaemonQueues?.get(accountId) !== queue) {
+              return;
+            }
+            void processQueue(accountId);
+          }, 5_000).unref?.();
           break;
         }
+      }
+      if (!isCurrentProcessor()) {
+        break;
       }
       if (!task) {
         break;
@@ -805,9 +878,15 @@ async function processQueue(accountId: string): Promise<void> {
 
       try {
         await task();
+        if (!isCurrentProcessor()) {
+          break;
+        }
         // Rate limiting: wait between processing messages
         await new Promise((r) => setTimeout(r, 500));
       } catch (e) {
+        if (!isCurrentProcessor()) {
+          break;
+        }
         // Pause on any failure, not only a rate limit: retrying at once against
         // a failing endpoint (ntfy 503, a broken provider) spins a tight loop.
         logger.error('[auto-sort-daemon] Queue task failed:', e);
@@ -815,12 +894,16 @@ async function processQueue(accountId: string): Promise<void> {
       }
     }
   } finally {
-    globalThis.__autoSortDaemonProcessing.set(accountId, false);
+    if (tokens.get(accountId) === processorToken) {
+      tokens.delete(accountId);
+      globalThis.__autoSortDaemonProcessing?.set(accountId, false);
+      // An event can slip into the queue between the last shift and the release
+      // of the processor above; only a live queue still belongs to this account.
+      restart = queue.length > 0 && globalThis.__autoSortDaemonQueues?.get(accountId) === queue;
+    }
   }
 
-  // An event can slip into the queue between the last shift and the release of
-  // the processor above; nothing else would wake it.
-  if (queue.length > 0) {
+  if (restart) {
     void processQueue(accountId);
   }
 }
@@ -835,16 +918,18 @@ async function processQueue(accountId: string): Promise<void> {
  * Args:
  *   accountId: Account whose backlog is replayed.
  *   queue: Queue the tasks are pushed into.
+ *   isCurrentProcessor: Whether the queue still belongs to the calling processor.
  *
  * Returns:
  *   The task to run next, or undefined when no backlog is left.
  */
 async function takeDeferredTask(
   accountId: string,
-  queue: Array<() => Promise<void>>
+  queue: Array<() => Promise<void>>,
+  isCurrentProcessor: () => boolean
 ): Promise<(() => Promise<void>) | undefined> {
   const handle = messageHandlerStore().get(accountId);
-  if (!handle) {
+  if (!handle || !isCurrentProcessor()) {
     return undefined;
   }
 
@@ -856,11 +941,26 @@ async function takeDeferredTask(
     return queue.shift();
   }
 
-  for (const event of await readSpilledEvents(accountId)) {
+  const spilled = await readSpilledEvents(accountId);
+  // A pause or account removal may have replaced the queue while the disk read
+  // was in flight; the old processor must not refill it or keep running.
+  if (!isCurrentProcessor() || messageHandlerStore().get(accountId) !== handle) {
+    return undefined;
+  }
+
+  const generation = accountGenerations().get(accountId);
+  for (const event of spilled) {
     queue.push(async () => {
+      const isCurrent = () =>
+        isCurrentProcessor() &&
+        accountGenerations().get(accountId) === generation &&
+        messageHandlerStore().get(accountId) === handle;
       try {
         await handle(event, { spilled: true });
       } catch (error) {
+        if (!isCurrent()) {
+          return;
+        }
         const attempts = countSpilledAttempt(accountId, event.messageId);
 
         // A credential that needs a new authorization, and a message that keeps
@@ -881,6 +981,9 @@ async function takeDeferredTask(
         });
       }
 
+      if (!isCurrent()) {
+        return;
+      }
       // Only a handled event leaves the slot: a temporary failure keeps it for
       // the next drain.
       await removeSpilledEvent(accountId, event.messageId).catch((error) =>
@@ -981,9 +1084,13 @@ async function startWatchingAccount(accountId: string): Promise<void> {
     globalThis.__autoSortDaemonUnsubscribes = new Map();
   }
 
-  if (globalThis.__autoSortDaemonUnsubscribes.has(accountId)) {
+  if (isAutoSortAccountPaused(accountId) || globalThis.__autoSortDaemonUnsubscribes.has(accountId)) {
     return;
   }
+
+  const accountGeneration = {};
+  accountGenerations().set(accountId, accountGeneration);
+  const isCurrentGeneration = () => accountGenerations().get(accountId) === accountGeneration;
 
   // Only send push notifications for messages received after daemon startup.
   // On restart, syncMessages catches up on all changes since last state —
@@ -993,6 +1100,9 @@ async function startWatchingAccount(accountId: string): Promise<void> {
   const provider = getMailProviderForAccount(accountId);
 
   await loadFolderCache(accountId, provider);
+  if (!isCurrentGeneration()) {
+    return;
+  }
 
   let accountEmail = accountId;
   try {
@@ -1000,6 +1110,9 @@ async function startWatchingAccount(accountId: string): Promise<void> {
     if (account?.email) accountEmail = account.email;
   } catch (e) {
     logger.error('[auto-sort-daemon] Failed to load account email for:', accountId, e);
+  }
+  if (!isCurrentGeneration()) {
+    return;
   }
   logger.debug('[auto-sort-daemon] Push target accountId:', accountId, 'email:', accountEmail);
 
@@ -1011,6 +1124,10 @@ async function startWatchingAccount(accountId: string): Promise<void> {
       // Small delay to let Stalwart finish indexing the message.
       await new Promise((r) => setTimeout(r, 250));
       const message = await provider.getMessage(accountId, messageId);
+      if (!isCurrentGeneration()) {
+        // A response that lands after the watcher stopped must not sort or push.
+        return;
+      }
       if (!message) {
         return;
       }
@@ -1043,14 +1160,19 @@ async function startWatchingAccount(accountId: string): Promise<void> {
       if (reserved) {
         try {
           logger.debug('[auto-sort-daemon] Sending push to:', accountEmail, 'subject:', message.subject);
-          await sendPushNotification({
+          const delivered = await sendPushNotification({
             accountId,
             messageId: message.id,
             subject: message.subject,
             fromName: message.from.name || message.from.email,
           });
-          await markPushSent(pushKey);
-          logger.debug('[auto-sort-daemon] Push sent OK:', message.id);
+          if (delivered === false) {
+            logger.debug('[auto-sort-daemon] Push is not configured; leaving the message unmarked:', message.id);
+            await releasePushLock(pushKey);
+          } else {
+            await markPushSent(pushKey);
+            logger.debug('[auto-sort-daemon] Push sent OK:', message.id);
+          }
         } catch (pushError) {
           logger.error('[auto-sort-daemon] Push send FAILED:', pushError);
           await releasePushLock(pushKey);
@@ -1059,6 +1181,16 @@ async function startWatchingAccount(accountId: string): Promise<void> {
         }
       }
     } catch (e) {
+      if (!isCurrentGeneration()) {
+        logger.debug('[auto-sort-daemon] Ignoring a failure from a previous watcher generation:', {
+          accountId,
+          messageId,
+        });
+        return;
+      }
+      if (e instanceof OAuthReauthorizationRequiredError) {
+        await pauseAccountForReauthorization(accountId);
+      }
       logger.error('[auto-sort-daemon] Failed to process new message:', {
         accountId,
         messageId,
@@ -1082,6 +1214,13 @@ async function startWatchingAccount(accountId: string): Promise<void> {
   void processQueue(accountId);
 
   const unsubscribe = provider.subscribeToUpdates(accountId, async (event) => {
+    if (!isCurrentGeneration()) {
+      return;
+    }
+    if (event.type === 'oauth.reauthorization_required') {
+      await pauseAccountForReauthorization(accountId);
+      return;
+    }
     if (event.type !== 'message.new') {
       return;
     }
@@ -1113,6 +1252,11 @@ async function startWatchingAccount(accountId: string): Promise<void> {
     });
   });
 
+  if (isAutoSortAccountPaused(accountId) || !isCurrentGeneration()) {
+    unsubscribe();
+    return;
+  }
+
   globalThis.__autoSortDaemonUnsubscribes.set(accountId, unsubscribe);
   logger.debug('[auto-sort-daemon] Watching account for new messages:', accountId);
 }
@@ -1142,19 +1286,62 @@ async function clearSpilledEvents(accountId: string): Promise<void> {
  * Stops watching an account and forgets everything kept for it.
  *
  * An account whose token left the store can no longer be authorized, so its
- * subscription and cached state are only work spent on a mailbox no request can
- * reach.
+ * subscription, queue, retry counters and cached state are only work spent on a
+ * mailbox no request can reach.
  *
  * Args:
  *   accountId: Account that is no longer configured.
+ *   options: Keep the pause marker when the account is paused, not removed.
  */
-async function stopWatchingAccount(accountId: string): Promise<void> {
+async function stopWatchingAccount(
+  accountId: string,
+  options: { keepPause?: boolean } = {}
+): Promise<void> {
   globalThis.__autoSortDaemonUnsubscribes?.get(accountId)?.();
   globalThis.__autoSortDaemonUnsubscribes?.delete(accountId);
   messageHandlerStore().delete(accountId);
   folderCacheStore().delete(accountId);
   deferredEventsStore().delete(accountId);
+
+  accountGenerations().delete(accountId);
+  queueTokens().delete(accountId);
+  const queue = globalThis.__autoSortDaemonQueues?.get(accountId);
+  if (queue) {
+    queue.length = 0;
+  }
+  globalThis.__autoSortDaemonQueues?.delete(accountId);
+  globalThis.__autoSortDaemonProcessing?.delete(accountId);
+
+  const attempts = spilledAttemptsStore();
+  const prefix = `${accountId}:`;
+  for (const key of [...attempts.keys()]) {
+    if (key.startsWith(prefix)) {
+      attempts.delete(key);
+    }
+  }
+
+  if (!options.keepPause) {
+    resumeAutoSortAccount(accountId);
+  }
+
   await clearSpilledEvents(accountId);
+}
+
+/**
+ * Pauses an account whose OAuth grant was rejected and drops its active work.
+ *
+ * Args:
+ *   accountId: Account that needs a new authorization.
+ */
+async function pauseAccountForReauthorization(accountId: string): Promise<void> {
+  if (!isAutoSortAccountPaused(accountId)) {
+    pauseAutoSortAccount(accountId);
+    logger.warn('[auto-sort-daemon] Pausing account until OAuth reauthorization:', accountId);
+  }
+
+  // A periodic scan can set the marker before the subscription sees the same
+  // rejected grant; the open subscription and cached work still have to go.
+  await stopWatchingAccount(accountId, { keepPause: true });
 }
 
 async function startAutoSortDaemon(): Promise<void> {
@@ -1196,6 +1383,19 @@ async function startAutoSortDaemon(): Promise<void> {
         for (const accountId of tokens.keys()) {
           accountIds.add(accountId);
         }
+
+        for (const [accountId, pausedAt] of listPausedAutoSortAccounts()) {
+          const token = tokens.get(accountId);
+          if (!token) {
+            resumeAutoSortAccount(accountId);
+            await stopWatchingAccount(accountId);
+            continue;
+          }
+          if (typeof token.issuedAt === 'number' && token.issuedAt > pausedAt) {
+            resumeAutoSortAccount(accountId);
+            logger.info('[auto-sort-daemon] Resuming account after new OAuth sign-in:', accountId);
+          }
+        }
       } catch (e) {
         // A store that cannot be read says nothing about which accounts exist,
         // so the watchers are left as they are rather than torn down by it.
@@ -1217,6 +1417,9 @@ async function startAutoSortDaemon(): Promise<void> {
       }
 
       for (const accountId of accountIds) {
+        if (isAutoSortAccountPaused(accountId)) {
+          continue;
+        }
         try {
           await startWatchingAccount(accountId);
         } catch (e) {

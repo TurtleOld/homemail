@@ -108,6 +108,14 @@ export async function GET(request: NextRequest) {
 
         unsubscribe = provider.subscribeToUpdates(session.accountId, (event) => {
           if (isClosed) return;
+          if (event.type === 'oauth.reauthorization_required') {
+            sendEvent(event.type, {
+              ...(event.data && typeof event.data === 'object' ? event.data : {}),
+              requiresOAuth: true,
+            });
+            cleanup();
+            return;
+          }
           sendEvent(event.type, event.data);
         });
 

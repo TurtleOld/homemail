@@ -1,6 +1,7 @@
 import type { AutoSortRule, MessageListItem, MessageDetail, FilterGroup, FilterCondition } from './types';
 import type { MailProvider } from '@/providers/mail-provider';
 import { findArchiveFolder } from './archive-folder';
+import { OAuthReauthorizationRequiredError } from '@/lib/oauth-errors';
 
 function isValidFilterGroup(group: FilterGroup | undefined | null): group is FilterGroup {
   if (!group) return false;
@@ -51,6 +52,9 @@ export async function checkMessageMatchesRule(
           messageToCheck = fullMessage;
         }
       } catch (error) {
+        if (error instanceof OAuthReauthorizationRequiredError) {
+          throw error;
+        }
         console.error('[apply-auto-sort-rules] Error loading full message (attempt ' + (attempt + 1) + '):', error);
         if (error instanceof Error && error.message.includes('Too Many Requests')) {
           await new Promise((resolve) => setTimeout(resolve, 2000));
@@ -375,6 +379,9 @@ export async function applyRuleActions(
           break;
       }
     } catch (error) {
+      if (error instanceof OAuthReauthorizationRequiredError) {
+        throw error;
+      }
       console.error(`[apply-auto-sort-rules] Error applying action ${action.type}:`, error);
       if (error instanceof Error && error.message.includes('Too Many Requests')) {
         await new Promise((resolve) => setTimeout(resolve, 2000));

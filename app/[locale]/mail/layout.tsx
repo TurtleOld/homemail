@@ -25,6 +25,7 @@ import type {
   Label,
 } from '@/lib/types';
 import { draftAttachmentsFromMessage } from '@/lib/draft-attachments';
+import { redirectToLoginAfterReauthorization } from '@/lib/realtime-reauth';
 import { Button } from '@/components/ui/button';
 import {
   Trash2,
@@ -609,6 +610,12 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
 
       eventSource.addEventListener('ping', () => {});
 
+      eventSource.addEventListener('oauth.reauthorization_required', () => {
+        setRealtimeConnected(false);
+        eventSource?.close();
+        void redirectToLoginAfterReauthorization(locale);
+      });
+
       eventSource.onerror = () => {
         setRealtimeConnected(false);
         if (eventSource?.readyState === EventSource.CLOSED) {
@@ -629,7 +636,7 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
       if (eventSource) eventSource.close();
       setRealtimeConnected(false);
     };
-  }, [queryClient]);
+  }, [queryClient, locale]);
 
   const updateMessageInList = useCallback(
     (messageId: string, updater: (message: MessageListItem) => MessageListItem | null) => {

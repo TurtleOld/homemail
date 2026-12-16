@@ -5,6 +5,8 @@ import type { MessageListItem, Folder } from '../lib/types';
 import { flushProcessedMessages, loadProcessedMessages } from '../lib/auto-sort-processed-cache';
 import { loadRules } from '../lib/filter-rules-store';
 import { OAuthTokenStore } from '../lib/oauth-token-store';
+import { OAuthReauthorizationRequiredError } from '../lib/oauth-errors';
+import { isAutoSortAccountPaused, pauseAutoSortAccount } from '../lib/auto-sort-pause';
 
 declare global {
   var __autoSortInFlightAccounts: Map<string, Promise<void>> | undefined;
@@ -33,6 +35,11 @@ function inFlightAccounts(): Map<string, Promise<void>> {
  *   The running pass, or a newly started one that removes itself when done.
  */
 function processAccountOnce(accountId: string): Promise<void> {
+  if (isAutoSortAccountPaused(accountId)) {
+    logger.debug(`[auto-sort] Account ${accountId} is paused until OAuth reauthorization; skipping`);
+    return Promise.resolve();
+  }
+
   const inFlight = inFlightAccounts();
   const existing = inFlight.get(accountId);
   if (existing) {
@@ -128,6 +135,9 @@ async function processAccount(accountId: string, provider: any): Promise<void> {
                   break;
                 }
               } catch (ruleError) {
+                if (ruleError instanceof OAuthReauthorizationRequiredError) {
+                  throw ruleError;
+                }
                 logger.error(`[auto-sort] Error processing rule ${rule.name} for message ${message.id}:`, ruleError);
               }
             }
@@ -138,6 +148,11 @@ async function processAccount(accountId: string, provider: any): Promise<void> {
             processedSet.add(message.id);
             dirtyCount++;
           } catch (messageError) {
+            if (messageError instanceof OAuthReauthorizationRequiredError) {
+              // Let the folder handler pause and stop the sweep; the final
+              // flush below still saves the messages already processed here.
+              throw messageError;
+            }
             logger.error(`[auto-sort] Error processing message ${message.id}:`, messageError);
           }
 
@@ -147,6 +162,11 @@ async function processAccount(accountId: string, provider: any): Promise<void> {
 
         logger.info(`[auto-sort] Folder ${folder.name}: processed ${processedCount} messages, matched ${matchedCount}`);
       } catch (folderError) {
+        if (folderError instanceof OAuthReauthorizationRequiredError) {
+          pauseAutoSortAccount(accountId);
+          logger.warn(`[auto-sort] Pausing account ${accountId} until OAuth reauthorization`);
+          break;
+        }
         logger.error(`[auto-sort] Error processing folder ${folder.name}:`, folderError);
       }
 
@@ -173,6 +193,11 @@ async function processAccount(accountId: string, provider: any): Promise<void> {
       }
     }
   } catch (error) {
+    if (error instanceof OAuthReauthorizationRequiredError) {
+      pauseAutoSortAccount(accountId);
+      logger.warn(`[auto-sort] Pausing account ${accountId} until OAuth reauthorization`);
+      return;
+    }
     logger.error(`[auto-sort] Error processing account ${accountId}:`, error);
   }
 }

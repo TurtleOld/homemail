@@ -12,6 +12,10 @@ const resolve4 = promisify(dns.resolve4);
 const dnsCache = new Map<string, { ip: string; expiresAt: number }>();
 const DNS_CACHE_TTL_MS = 60_000;
 
+// An upstream that stops answering must not hold a worker, an SSE poller or a
+// draft lock for the lifetime of the process.
+const JMAP_REQUEST_TIMEOUT_MS = 30_000;
+
 interface JMAPSession {
   apiUrl: string;
   downloadUrl: string;
@@ -458,6 +462,7 @@ export class JMAPClient {
           Authorization: this.authHeader,
         },
         redirect: 'follow',
+        signal: AbortSignal.timeout(JMAP_REQUEST_TIMEOUT_MS),
       });
 
       if (directRes.ok) {
@@ -507,6 +512,7 @@ export class JMAPClient {
           Authorization: this.authHeader,
         },
         redirect: 'follow',
+        signal: AbortSignal.timeout(JMAP_REQUEST_TIMEOUT_MS),
       });
 
       if (!discoveryRes.ok) {
@@ -591,6 +597,7 @@ export class JMAPClient {
         Authorization: this.authHeader,
       },
       body: JSON.stringify(request),
+      signal: AbortSignal.timeout(JMAP_REQUEST_TIMEOUT_MS),
     });
 
     if (!response.ok) {
@@ -627,6 +634,7 @@ export class JMAPClient {
         Authorization: this.authHeader,
       },
       body: requestBody,
+      signal: AbortSignal.timeout(JMAP_REQUEST_TIMEOUT_MS),
     });
 
     if (!response.ok) {
@@ -1197,7 +1205,10 @@ export class JMAPClient {
   ): Promise<Response> {
     const url = await this.getBlobDownloadUrl(blobId, accountId, options?.name, options?.type);
     const resolvedUrl = await this.resolveUrlToIp(url);
-    return fetch(resolvedUrl, { headers: { Authorization: this.authHeader } });
+    return fetch(resolvedUrl, {
+      headers: { Authorization: this.authHeader },
+      signal: AbortSignal.timeout(JMAP_REQUEST_TIMEOUT_MS),
+    });
   }
 
   async uploadBlob(blob: Buffer, accountId?: string, contentType?: string): Promise<string> {
@@ -1232,6 +1243,7 @@ export class JMAPClient {
       method: 'POST',
       headers,
       body: new Uint8Array(blob),
+      signal: AbortSignal.timeout(JMAP_REQUEST_TIMEOUT_MS),
     });
 
     if (!response.ok) {

@@ -6,6 +6,7 @@
 
 import { describe, expect, it, vi } from 'vitest';
 import { applyRuleActions, checkMessageMatchesRule } from '@/lib/apply-auto-sort-rules';
+import { OAuthReauthorizationRequiredError } from '@/lib/oauth-errors';
 import type { AutoSortRule, MessageListItem } from '@/lib/types';
 
 /**
@@ -167,4 +168,29 @@ describe('applyRuleActions', () => {
       payload: { folderId: 'folder-invoices' },
     });
   });
+
+  it('propagates a rejected OAuth grant instead of treating the action as applied', async () => {
+    const error = new OAuthReauthorizationRequiredError();
+    const provider = {
+      bulkUpdateMessages: vi.fn().mockRejectedValue(error),
+      getFolders: vi.fn(),
+    };
+
+    await expect(
+      applyRuleActions('msg-1', actionRule([{ type: 'delete' }]), provider as never, 'acc')
+    ).rejects.toBe(error);
+  });
+
+  it('propagates a rejected OAuth grant while loading a message body for a rule', async () => {
+    const error = new OAuthReauthorizationRequiredError();
+    const provider = {
+      getMessage: vi.fn().mockRejectedValue(error),
+    };
+    const rule = matchingRule({ field: 'body', operator: 'contains', value: 'invoice' });
+
+    await expect(
+      checkMessageMatchesRule(message('Body'), rule, provider as never, 'acc', 'inbox')
+    ).rejects.toBe(error);
+  });
+
 });

@@ -142,4 +142,16 @@ describe('GET /api/auth/oauth/callback destination', () => {
 
     expect(response.headers.get('location')).toBe('https://mail.example.test/en/mail');
   });
+
+  it('gives the token exchange request an explicit timeout', async () => {
+    mocks.consumeOAuthState.mockResolvedValue({ codeVerifier: 'verifier-1' });
+    const timeoutSpy = vi.spyOn(AbortSignal, 'timeout');
+
+    await GET(callbackRequest());
+
+    const options = mocks.fetch.mock.calls[0]?.[1] as RequestInit;
+    expect(options.signal).toBeInstanceOf(AbortSignal);
+    expect(timeoutSpy).toHaveBeenCalledWith(10_000);
+  });
+
 });

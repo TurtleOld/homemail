@@ -2,6 +2,7 @@ import type { MessageListItem, MessageDetail } from './types';
 import { checkMessageMatchesRule, applyRuleActions } from './apply-auto-sort-rules';
 import { loadRules } from './filter-rules-store';
 import type { MailProvider } from '@/providers/mail-provider';
+import { OAuthReauthorizationRequiredError } from '@/lib/oauth-errors';
 
 const EXCLUDED_FOLDER_ROLES = new Set(['sent', 'trash', 'drafts']);
 
@@ -34,7 +35,10 @@ async function getFolderRole(
       expiresAt: now + 5 * 60 * 1000,
     });
     return rolesByFolderId.get(folderId);
-  } catch {
+  } catch (error) {
+    if (error instanceof OAuthReauthorizationRequiredError) {
+      throw error;
+    }
     return undefined;
   }
 }
@@ -73,6 +77,9 @@ export async function processNewMessage(
           break;
         }
       } catch (error) {
+        if (error instanceof OAuthReauthorizationRequiredError) {
+          throw error;
+        }
         console.error(`[process-new-message] Error processing rule ${rule.name} for message ${message.id}:`, error);
         if (error instanceof Error && error.message.includes('Too Many Requests')) {
           await new Promise((resolve) => setTimeout(resolve, 1000));
@@ -80,6 +87,9 @@ export async function processNewMessage(
       }
     }
   } catch (error) {
+    if (error instanceof OAuthReauthorizationRequiredError) {
+      throw error;
+    }
     console.error('[process-new-message] Error loading rules:', error);
   }
 }
