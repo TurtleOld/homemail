@@ -39,6 +39,8 @@ export type FilterJob = {
   };
   // Preview-only: count of messages that matched. Never a list of message IDs.
   matchedCount?: number;
+  // Epoch milliseconds before which a deferred pending job must not be claimed.
+  nextRetryAt?: number;
 };
 
 let legacyMigration: Promise<void> | null = null;
@@ -266,9 +268,12 @@ export async function getActiveJobs(): Promise<FilterJob[]> {
  *   The claimed job in `processing` state, or undefined when nothing is
  *   pending.
  */
-export async function claimNextPendingJob(): Promise<FilterJob | undefined> {
+export async function claimNextPendingJob(now: number = Date.now()): Promise<FilterJob | undefined> {
   return mutateJobs((jobs) => {
-    const index = jobs.findIndex((job) => job.status === 'pending');
+    const index = jobs.findIndex(
+      (job) =>
+        job.status === 'pending' && (job.nextRetryAt === undefined || job.nextRetryAt <= now)
+    );
     if (index === -1) {
       return undefined;
     }
@@ -276,8 +281,9 @@ export async function claimNextPendingJob(): Promise<FilterJob | undefined> {
     const claimed: FilterJob = {
       ...jobs[index],
       status: 'processing',
-      startedAt: new Date(),
+      startedAt: new Date(now),
     };
+    delete claimed.nextRetryAt;
     jobs[index] = claimed;
     return claimed;
   });

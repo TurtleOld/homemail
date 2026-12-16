@@ -6,13 +6,15 @@ import { NextRequest } from 'next/server';
 
 const mocks = vi.hoisted(() => ({
   getSession: vi.fn(),
-  syncRulesToSieve: vi.fn(),
   addJob: vi.fn(),
+  getMailProviderForAccount: vi.fn(),
 }));
 
 vi.mock('@/lib/session', () => ({ getSession: mocks.getSession }));
-vi.mock('@/lib/sync-rules-to-sieve', () => ({ syncRulesToSieve: mocks.syncRulesToSieve }));
 vi.mock('@/lib/filter-job-queue', () => ({ addJob: mocks.addJob }));
+vi.mock('@/lib/get-provider', () => ({
+  getMailProviderForAccount: mocks.getMailProviderForAccount,
+}));
 
 const ACCOUNT_ID = 'account-1';
 
@@ -54,7 +56,6 @@ describe('/api/mail/filters/rules storage', () => {
     vi.spyOn(process, 'cwd').mockReturnValue(root);
     vi.resetModules();
     mocks.getSession.mockResolvedValue({ accountId: ACCOUNT_ID });
-    mocks.syncRulesToSieve.mockResolvedValue(undefined);
     mocks.addJob.mockResolvedValue({ id: 'job-1' });
   });
 
@@ -129,6 +130,18 @@ describe('/api/mail/filters/rules storage', () => {
 
     expect(response.status).toBe(400);
     expect(mocks.addJob).not.toHaveBeenCalled();
+  });
+
+  it('saves, updates and deletes rules without touching Sieve scripts', async () => {
+    const route = await import('@/app/api/mail/filters/rules/route');
+    const saved = await (await route.POST(post(rule('First')))).json();
+
+    const update = await route.POST(post({ ...rule('First updated'), id: saved.id }));
+    const removal = await route.DELETE(remove(saved.id));
+
+    expect(update.status).toBe(200);
+    expect(removal.status).toBe(200);
+    expect(mocks.getMailProviderForAccount).not.toHaveBeenCalled();
   });
 
   it('queues one background job when saving a rule applied to existing messages', async () => {

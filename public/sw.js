@@ -56,22 +56,6 @@ self.addEventListener('fetch', (event) => {
   );
 });
 
-self.addEventListener('push', (event) => {
-  const data = event.data ? event.data.json() : {};
-  const title = data.title || 'Новое письмо';
-  const options = {
-    body: data.body || 'У вас новое письмо',
-    icon: '/icons/mail-icon.png',
-    badge: '/icons/mail-icon.png',
-    tag: data.tag || 'mail',
-    data: data.data || {},
-  };
-
-  event.waitUntil(
-    self.registration.showNotification(title, options)
-  );
-});
-
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
   event.waitUntil(

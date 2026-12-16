@@ -7,6 +7,7 @@ import { loadRules } from '../lib/filter-rules-store';
 import { OAuthTokenStore } from '../lib/oauth-token-store';
 import { OAuthReauthorizationRequiredError } from '../lib/oauth-errors';
 import { isAutoSortAccountPaused, pauseAutoSortAccount } from '../lib/auto-sort-pause';
+import { ensureLegacyAutoSortSieveCleanup } from '../lib/legacy-auto-sort-sieve';
 
 declare global {
   var __autoSortInFlightAccounts: Map<string, Promise<void>> | undefined;
@@ -61,6 +62,11 @@ async function processAccount(accountId: string, provider: any): Promise<void> {
     logger.info(`[auto-sort] Processing account ${accountId}`);
 
     const rules = (await loadRules(accountId)).filter((r) => r.enabled);
+    if (!(await ensureLegacyAutoSortSieveCleanup(accountId, provider))) {
+      logger.warn(`[auto-sort] Skipping account ${accountId}: legacy Sieve cleanup is not confirmed`);
+      return;
+    }
+
     if (rules.length === 0) {
       logger.info(`[auto-sort] No enabled rules for account ${accountId}`);
       return;
