@@ -8,6 +8,9 @@
 /** Largest content one attachment may carry, in decoded bytes. */
 export const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 
+/** Largest content one inline image may carry, in decoded bytes. */
+export const MAX_INLINE_IMAGE_BYTES = 8 * 1024 * 1024;
+
 /** Largest total content one message may carry, in decoded bytes. */
 export const MAX_ATTACHMENT_TOTAL_BYTES = 16 * 1024 * 1024;
 

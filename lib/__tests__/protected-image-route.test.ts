@@ -29,6 +29,7 @@ vi.mock('@/lib/logger', () => ({
 }));
 
 import { GET } from '@/app/api/mail/resources/image/[token]/route';
+import { MAX_INLINE_IMAGE_BYTES } from '@/lib/mail-request-limits';
 
 const png = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M/wHwAF/gL+X8xWAAAAAElFTkSuQmCC',
@@ -109,7 +110,7 @@ describe('protected image resource route', () => {
       id: 'blob-big',
       filename: 'huge.png',
       mime: 'image/png',
-      size: 8 * 1024 * 1024 + 1,
+      size: MAX_INLINE_IMAGE_BYTES + 1,
       openStream,
     });
 

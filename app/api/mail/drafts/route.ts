@@ -7,6 +7,8 @@ import { oauthReauthorizationResponse } from '@/lib/mail-route-errors';
 import { attachmentListSchema, toOutgoingAttachments } from '@/lib/attachment-input';
 import { assertAttachmentLimits, AttachmentReferenceError } from '@/lib/attachment-limits';
 import { AttachmentLimitError } from '@/lib/mail-request-limits';
+import { signImageResourceToken } from '@/lib/protected-message-content';
+import { PROTECTED_IMAGE_PATH } from '@/lib/sanitize';
 import { DraftConflictError } from '@/providers/stalwart-jmap/stalwart-provider';
 
 const draftSchema = z.object({
@@ -17,6 +19,8 @@ const draftSchema = z.object({
   subject: z.string().optional().default(''),
   html: z.string().optional().default(''),
   identityId: z.string().min(1).max(255).optional(),
+  inReplyTo: z.string().max(1000).optional(),
+  references: z.array(z.string().max(1000)).max(100).optional(),
   attachments: attachmentListSchema.optional(),
 });
 
@@ -49,7 +53,21 @@ export async function POST(request: NextRequest) {
     };
     const saved = await provider.saveDraft(session.accountId, draft);
 
-    return NextResponse.json({ success: true, id: saved.id, attachments: saved.attachments });
+    // Every save replaces the draft, so inline previews signed for the old draft
+    // id would hit a deleted message; hand the composer fresh preview URLs.
+    const attachments = saved.attachments?.map((attachment) => {
+      if (attachment.disposition !== 'inline' || !attachment.blobId) return attachment;
+      const token = signImageResourceToken({
+        kind: 'cid',
+        accountId: session.accountId,
+        messageId: saved.id,
+        attachmentId: attachment.blobId,
+        ...(attachment.contentId ? { contentId: attachment.contentId } : {}),
+      });
+      return { ...attachment, previewSrc: `${PROTECTED_IMAGE_PATH}${token}` };
+    });
+
+    return NextResponse.json({ success: true, id: saved.id, attachments });
   } catch (error) {
     const reauthorization = oauthReauthorizationResponse(error);
     if (reauthorization) {

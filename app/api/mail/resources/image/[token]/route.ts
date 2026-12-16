@@ -7,8 +7,7 @@ import { fetchProtectedImage, ProtectedImageError, validateImageBytes } from '@/
 import { verifyImageResourceToken } from '@/lib/protected-message-content';
 import { checkRateLimit } from '@/lib/rate-limit';
 import { getSession } from '@/lib/session';
-
-const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
+import { MAX_INLINE_IMAGE_BYTES } from '@/lib/mail-request-limits';
 const QUIET_PLACEHOLDER = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M/wHwAF/gL+X8xWAAAAAElFTkSuQmCC',
   'base64',
@@ -116,10 +115,10 @@ export async function GET(
       payload.messageId,
       payload.attachmentId,
     );
-    if (!attachment || attachment.size > MAX_IMAGE_BYTES) {
+    if (!attachment || attachment.size > MAX_INLINE_IMAGE_BYTES) {
       return placeholder('cid_unavailable', token);
     }
-    const data = await readStreamWithLimit(await attachment.openStream(), MAX_IMAGE_BYTES);
+    const data = await readStreamWithLimit(await attachment.openStream(), MAX_INLINE_IMAGE_BYTES);
     if (!data) return placeholder('cid_unavailable', token);
     const mime = validateImageBytes(data, attachment.mime);
     return imageResponse(data, mime, 'private, max-age=600');

@@ -188,6 +188,41 @@ describe('mail send route', () => {
     );
   });
 
+  it('forwards inline image metadata to the provider', async () => {
+    const response = await POST(
+      sendRequest({
+        to: ['recipient@example.test'],
+        subject: 'Inline',
+        html: '<p><img src="cid:inline@homemail"></p>',
+        attachments: [
+          {
+            filename: 'inline.png',
+            mime: 'image/png',
+            data: Buffer.from('png').toString('base64'),
+            disposition: 'inline',
+            contentId: 'inline@homemail',
+          },
+        ],
+      })
+    );
+
+    expect(response.status).toBe(200);
+    expect(mocks.sendMessage).toHaveBeenCalledWith(
+      'current-account',
+      expect.objectContaining({
+        attachments: [
+          {
+            filename: 'inline.png',
+            mime: 'image/png',
+            disposition: 'inline',
+            contentId: 'inline@homemail',
+            data: Buffer.from('png'),
+          },
+        ],
+      })
+    );
+  });
+
   it('decodes a newly attached file into bytes for the provider', async () => {
     const response = await POST(
       sendRequest({
@@ -395,6 +430,53 @@ describe('mail send route', () => {
     const queue = update({});
     expect(queue['current-account']![0]!.attachments).toEqual([
       { filename: 'report.pdf', mime: 'application/pdf', data: 'cGRmLWJ5dGVz' },
+    ]);
+  });
+
+  it('keeps inline image metadata on a scheduled message', async () => {
+    mocks.getAttachment.mockResolvedValue({
+      id: 'blob-inline',
+      filename: 'inline.png',
+      mime: 'image/png',
+      size: 4,
+      data: Buffer.from('png'),
+    });
+
+    const response = await POST(
+      sendRequest({
+        to: ['recipient@example.test'],
+        subject: 'Inline',
+        html: '<p><img src="cid:inline@homemail"></p>',
+        draftId: 'draft-1',
+        scheduledSend: {
+          enabled: true,
+          sendAt: new Date(Date.now() + 60_000).toISOString(),
+        },
+        attachments: [
+          {
+            filename: 'inline.png',
+            mime: 'image/png',
+            blobId: 'blob-inline',
+            disposition: 'inline',
+            contentId: 'inline@homemail',
+          },
+        ],
+      })
+    );
+
+    expect(response.status).toBe(200);
+    const update = mocks.updateScheduledMessages.mock.calls[0]![0] as (
+      queue: Record<string, unknown[]>
+    ) => Record<string, Array<{ attachments?: unknown }>>;
+    const queue = update({});
+    expect(queue['current-account']![0]!.attachments).toEqual([
+      {
+        filename: 'inline.png',
+        mime: 'image/png',
+        data: 'cG5n',
+        disposition: 'inline',
+        contentId: 'inline@homemail',
+      },
     ]);
   });
   it('forwards the selected sender identity to the provider', async () => {

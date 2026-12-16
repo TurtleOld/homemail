@@ -134,6 +134,38 @@ describe('processScheduledMessages', () => {
     );
   });
 
+  it('keeps inline image metadata when sending a scheduled message', async () => {
+    storeMessage({
+      ...scheduledMessage('inline', '<p><img src="cid:inline@homemail"></p>'),
+      attachments: [
+        {
+          filename: 'inline.png',
+          mime: 'image/png',
+          data: Buffer.from('png').toString('base64'),
+          disposition: 'inline',
+          contentId: 'inline@homemail',
+        },
+      ],
+    });
+
+    await processScheduledMessages();
+
+    expect(mocks.sendMessage).toHaveBeenCalledWith(
+      'acc-1',
+      expect.objectContaining({
+        attachments: [
+          {
+            filename: 'inline.png',
+            mime: 'image/png',
+            data: Buffer.from('png'),
+            disposition: 'inline',
+            contentId: 'inline@homemail',
+          },
+        ],
+      }),
+    );
+  });
+
   it('sends a scheduled message from the identity saved with it', async () => {
     storeMessage({
       ...scheduledMessage('alias', '<p>Alias body</p>'),

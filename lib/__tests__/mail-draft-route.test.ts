@@ -22,7 +22,12 @@ vi.mock('@/lib/get-provider', () => ({
 }));
 
 import { DELETE, POST } from '@/app/api/mail/drafts/route';
+import { verifyImageResourceToken } from '@/lib/protected-message-content';
 import { DraftConflictError } from '@/providers/stalwart-jmap/stalwart-provider';
+
+const signingEnvironment = {
+  SESSION_SECRET: 'test-secret-that-is-longer-than-thirty-two-characters',
+};
 
 function draftRequest(body: Record<string, unknown>) {
   return new NextRequest('https://app.example.test/api/mail/drafts', {
@@ -35,6 +40,7 @@ function draftRequest(body: Record<string, unknown>) {
 describe('mail draft route', () => {
   beforeEach(() => {
     vi.resetAllMocks();
+    process.env.SESSION_SECRET = signingEnvironment.SESSION_SECRET;
     mocks.getSession.mockResolvedValue({ accountId: 'current-account' });
     mocks.saveDraft.mockResolvedValue({ id: 'draft-1', attachments: [] });
     mocks.deleteDraft.mockResolvedValue(undefined);
@@ -101,6 +107,146 @@ describe('mail draft route', () => {
       expect.objectContaining({
         id: 'draft-1',
         attachments: [{ filename: 'report.pdf', mime: 'application/pdf', blobId: 'blob-report' }],
+      })
+    );
+  });
+
+  it('forwards inline image metadata and returns previews signed for the replacement draft', async () => {
+    mocks.saveDraft.mockResolvedValue({
+      id: 'draft-next',
+      attachments: [
+        {
+          filename: 'inline.png',
+          mime: 'image/png',
+          size: 4,
+          blobId: 'blob-inline',
+          disposition: 'inline',
+          contentId: 'inline@homemail',
+        },
+      ],
+    });
+
+    const response = await POST(
+      draftRequest({
+        to: ['recipient@example.test'],
+        subject: 'Inline',
+        html: '<p><img src="cid:inline@homemail"></p>',
+        attachments: [
+          {
+            filename: 'inline.png',
+            mime: 'image/png',
+            size: 4,
+            data: Buffer.from('png').toString('base64'),
+            disposition: 'inline',
+            contentId: 'inline@homemail',
+          },
+        ],
+      })
+    );
+
+    expect(response.status).toBe(200);
+    const saved = (await response.json()) as {
+      success: boolean;
+      id: string;
+      attachments: Array<Record<string, any>>;
+    };
+    expect(saved).toEqual({
+      success: true,
+      id: 'draft-next',
+      attachments: [
+        expect.objectContaining({
+          filename: 'inline.png',
+          mime: 'image/png',
+          size: 4,
+          blobId: 'blob-inline',
+          disposition: 'inline',
+          contentId: 'inline@homemail',
+          previewSrc: expect.stringMatching(/^\/api\/mail\/resources\/image\//),
+        }),
+      ],
+    });
+    const previewUrl = saved.attachments[0]!.previewSrc as string;
+    const token = previewUrl.slice('/api/mail/resources/image/'.length);
+    expect(verifyImageResourceToken(token, { environment: signingEnvironment })).toMatchObject({
+      kind: 'cid',
+      accountId: 'current-account',
+      messageId: 'draft-next',
+      attachmentId: 'blob-inline',
+      contentId: 'inline@homemail',
+    });
+    expect(mocks.saveDraft).toHaveBeenCalledWith(
+      'current-account',
+      expect.objectContaining({
+        html: '<p><img src="cid:inline@homemail"></p>',
+        attachments: [
+          {
+            filename: 'inline.png',
+            mime: 'image/png',
+            disposition: 'inline',
+            contentId: 'inline@homemail',
+            data: Buffer.from('png'),
+          },
+        ],
+      })
+    );
+  });
+
+  it('rejects an inline attachment without a content id or with a non-raster type', async () => {
+    const missingContentId = await POST(
+      draftRequest({
+        to: ['recipient@example.test'],
+        subject: 'Inline',
+        html: '<p>Body</p>',
+        attachments: [
+          {
+            filename: 'inline.png',
+            mime: 'image/png',
+            disposition: 'inline',
+            data: Buffer.from('png').toString('base64'),
+          },
+        ],
+      })
+    );
+    const svg = await POST(
+      draftRequest({
+        to: ['recipient@example.test'],
+        subject: 'Inline',
+        html: '<p>Body</p>',
+        attachments: [
+          {
+            filename: 'inline.svg',
+            mime: 'image/svg+xml',
+            disposition: 'inline',
+            contentId: 'inline@homemail',
+            data: Buffer.from('<svg/>').toString('base64'),
+          },
+        ],
+      })
+    );
+
+    expect(missingContentId.status).toBe(400);
+    expect(svg.status).toBe(400);
+    expect(mocks.saveDraft).not.toHaveBeenCalled();
+  });
+
+  it('keeps threading headers of a reply draft', async () => {
+    const response = await POST(
+      draftRequest({
+        id: 'draft-1',
+        to: ['recipient@example.test'],
+        subject: 'Re: Subject',
+        html: '<p>Reply</p>',
+        inReplyTo: 'original@example.test',
+        references: ['root@example.test', 'original@example.test'],
+      })
+    );
+
+    expect(response.status).toBe(200);
+    expect(mocks.saveDraft).toHaveBeenCalledWith(
+      'current-account',
+      expect.objectContaining({
+        inReplyTo: 'original@example.test',
+        references: ['root@example.test', 'original@example.test'],
       })
     );
   });
@@ -209,6 +355,36 @@ describe('mail draft route', () => {
         subject: 'Report',
         html: '<p>Body</p>',
         attachments: [{ filename: 'archive.zip', mime: 'application/zip', blobId: 'blob-report' }],
+      })
+    );
+
+    expect(response.status).toBe(400);
+    expect(mocks.saveDraft).not.toHaveBeenCalled();
+  });
+
+  it('rejects a restored inline image above the inline image size limit', async () => {
+    mocks.getAttachmentStream.mockResolvedValue({
+      id: 'blob-inline',
+      filename: 'inline.png',
+      mime: 'image/png',
+      size: 8 * 1024 * 1024 + 1,
+    });
+
+    const response = await POST(
+      draftRequest({
+        id: 'draft-1',
+        to: ['recipient@example.test'],
+        subject: 'Inline',
+        html: '<p><img src="cid:inline@homemail"></p>',
+        attachments: [
+          {
+            filename: 'inline.png',
+            mime: 'image/png',
+            blobId: 'blob-inline',
+            disposition: 'inline',
+            contentId: 'inline@homemail',
+          },
+        ],
       })
     );
 

@@ -16,27 +16,31 @@ export type IdentifiedAttachment = DraftAttachment & { id: string };
 /**
  * Rebuilds the composer's attachment list from a reopened draft message.
  *
- * Inline parts carry body images rather than user attachments, so they stay
- * out of the attachment list; everything else is addressed by its blob id
- * (RFC 8621) and never travels back to the client as content.
+ * Inline parts travel with their content id so the composer can render them
+ * and refer to them again; everything is addressed by its blob id (RFC 8621)
+ * and never travels back to the client as content.
  *
  * Args:
  *   attachments: Attachments of the stored draft message.
  *
  * Returns:
- *   The attachments to show in the composer, in message order.
+ *   The attachments to restore in the composer, in message order.
  */
 export function draftAttachmentsFromMessage(
   attachments: Attachment[] | undefined
 ): DraftAttachment[] {
-  return (attachments ?? [])
-    .filter((attachment) => attachment.disposition !== 'inline')
-    .map((attachment) => ({
-      filename: attachment.filename,
-      mime: attachment.mime,
-      size: attachment.size,
-      blobId: attachment.id,
-    }));
+  return (attachments ?? []).map((attachment) => ({
+    filename: attachment.filename,
+    mime: attachment.mime,
+    size: attachment.size,
+    blobId: attachment.id,
+    ...(attachment.disposition === 'inline'
+      ? {
+          disposition: 'inline' as const,
+          ...(attachment.contentId ? { contentId: attachment.contentId } : {}),
+        }
+      : {}),
+  }));
 }
 
 /**
@@ -55,9 +59,15 @@ export function draftAttachmentPayload(
   attachments: DraftAttachment[]
 ): DraftAttachment[] | undefined {
   if (attachments.length === 0) return undefined;
-  return attachments.map(({ filename, mime, size, blobId, data }) =>
-    blobId ? { filename, mime, size, blobId } : { filename, mime, size, data }
-  );
+  return attachments.map(({ filename, mime, size, blobId, data, disposition, contentId }) => {
+    const meta = {
+      ...(disposition ? { disposition } : {}),
+      ...(contentId ? { contentId } : {}),
+    };
+    return blobId
+      ? { filename, mime, size, blobId, ...meta }
+      : { filename, mime, size, data, ...meta };
+  });
 }
 
 /**
@@ -77,22 +87,90 @@ export function draftAttachmentPayload(
  * Returns:
  *   The composer attachments addressed by the saved references.
  */
+function normalizedContentId(value: string): string {
+  let trimmed = value.trim();
+  if (trimmed.startsWith('<')) trimmed = trimmed.slice(1);
+  if (trimmed.endsWith('>')) trimmed = trimmed.slice(0, -1);
+  return trimmed.toLowerCase();
+}
+
+function isInlineAttachment(attachment: DraftAttachment): boolean {
+  return attachment.disposition === 'inline';
+}
+
+/**
+ * Pairs sent attachment rows with the references a save reported.
+ *
+ * The saved body structure groups related inline parts and regular attachments
+ * apart, so each group is paired in its own order, inline parts by content id.
+ *
+ * Args:
+ *   sent: Attachment snapshot addressed by the save.
+ *   saved: Attachment references reported by the save.
+ *
+ * Returns:
+ *   Row id to saved reference; empty when the report does not match the sent set.
+ */
+export function pairSavedAttachments<T extends IdentifiedAttachment>(
+  sent: T[],
+  saved: DraftAttachment[]
+): Map<string, DraftAttachment> {
+  const references = new Map<string, DraftAttachment>();
+  if (saved.length !== sent.length) return references;
+
+  const sentInline = sent.filter((row) => isInlineAttachment(row));
+  const sentRegular = sent.filter((row) => !isInlineAttachment(row));
+  const savedInline = saved.filter((item) => isInlineAttachment(item));
+  const savedRegular = saved.filter((item) => !isInlineAttachment(item));
+  if (savedInline.length !== sentInline.length || savedRegular.length !== sentRegular.length) {
+    return references;
+  }
+
+  const pairGroup = (rows: T[], savedItems: DraftAttachment[], byContentId: boolean) => {
+    const used = new Set<string>();
+    for (const savedItem of savedItems) {
+      const row =
+        (byContentId && savedItem.contentId
+          ? rows.find(
+              (candidate) =>
+                !used.has(candidate.id) &&
+                candidate.contentId !== undefined &&
+                normalizedContentId(candidate.contentId) ===
+                  normalizedContentId(savedItem.contentId!)
+            )
+          : undefined) ?? rows.find((candidate) => !used.has(candidate.id));
+      if (!row) continue;
+      used.add(row.id);
+      references.set(row.id, savedItem);
+    }
+  };
+  pairGroup(sentInline, savedInline, true);
+  pairGroup(sentRegular, savedRegular, false);
+  return references;
+}
+
 export function applySavedAttachments<T extends IdentifiedAttachment>(
   attachments: T[],
   sent: T[],
   saved: DraftAttachment[]
 ): T[] {
-  if (saved.length !== sent.length) return attachments;
-
-  const references = new Map<string, string>();
-  sent.forEach((row, index) => {
-    const blobId = saved[index]?.blobId;
-    if (blobId) references.set(row.id, blobId);
-  });
+  const references = pairSavedAttachments(sent, saved);
+  if (references.size === 0) return attachments;
 
   return attachments.map((attachment) => {
-    const blobId = references.get(attachment.id);
-    return blobId ? { ...attachment, blobId, data: undefined } : attachment;
+    const savedItem = references.get(attachment.id);
+    if (!savedItem?.blobId) return attachment;
+    return {
+      ...attachment,
+      blobId: savedItem.blobId,
+      data: undefined,
+      ...(isInlineAttachment(attachment)
+        ? {
+            ...(savedItem.contentId ? { contentId: savedItem.contentId } : {}),
+            ...(savedItem.previewSrc ? { previewSrc: savedItem.previewSrc } : {}),
+          }
+        : {}),
+    };
   });
 }
 

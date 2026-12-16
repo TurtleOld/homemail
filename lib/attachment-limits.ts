@@ -4,6 +4,7 @@ import {
   AttachmentLimitError,
   MAX_ATTACHMENT_BYTES,
   MAX_ATTACHMENT_TOTAL_BYTES,
+  MAX_INLINE_IMAGE_BYTES,
 } from '@/lib/mail-request-limits';
 
 /**
@@ -58,9 +59,11 @@ export async function assertAttachmentLimits(
       );
     }
 
-    if (stored.size > MAX_ATTACHMENT_BYTES) {
+    const maxBytes =
+      attachment.disposition === 'inline' ? MAX_INLINE_IMAGE_BYTES : MAX_ATTACHMENT_BYTES;
+    if (stored.size > maxBytes) {
       throw new AttachmentLimitError(
-        `Attachment ${attachment.filename} is larger than ${MAX_ATTACHMENT_BYTES / (1024 * 1024)} MiB`
+        `Attachment ${attachment.filename} is larger than ${maxBytes / (1024 * 1024)} MiB`
       );
     }
 

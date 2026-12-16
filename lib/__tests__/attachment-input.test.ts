@@ -12,6 +12,7 @@ import {
   MAX_ATTACHMENT_BYTES,
   MAX_ATTACHMENT_COUNT,
   MAX_ATTACHMENT_TOTAL_BYTES,
+  MAX_INLINE_IMAGE_BYTES,
 } from '@/lib/mail-request-limits';
 
 function parse(data: string) {
@@ -54,6 +55,138 @@ describe('attachmentInputSchema', () => {
         { filename: 'report.pdf', mime: 'application/pdf', data: bytes.toString('base64') },
       ])
     ).toEqual([{ filename: 'report.pdf', mime: 'application/pdf', data: bytes }]);
+  });
+
+  it('accepts an inline image with its content id on both wire shapes', () => {
+    expect(
+      attachmentInputSchema.safeParse({
+        filename: 'inline.png',
+        mime: 'image/png',
+        disposition: 'inline',
+        contentId: 'inline@homemail',
+        data: 'cG5n',
+      }).success
+    ).toBe(true);
+    expect(
+      attachmentInputSchema.safeParse({
+        filename: 'inline.png',
+        mime: 'image/png',
+        disposition: 'inline',
+        contentId: 'inline@homemail',
+        blobId: 'blob-inline',
+      }).success
+    ).toBe(true);
+  });
+
+  it('rejects an unknown disposition', () => {
+    expect(
+      attachmentInputSchema.safeParse({
+        filename: 'inline.png',
+        mime: 'image/png',
+        disposition: 'something',
+        data: 'cG5n',
+      }).success
+    ).toBe(false);
+  });
+
+  it('requires an inline attachment to carry a content id and an image MIME', () => {
+    expect(
+      attachmentInputSchema.safeParse({
+        filename: 'inline.png',
+        mime: 'image/png',
+        disposition: 'inline',
+        data: 'cG5n',
+      }).success
+    ).toBe(false);
+    expect(
+      attachmentInputSchema.safeParse({
+        filename: 'inline.png',
+        mime: 'image/png',
+        disposition: 'inline',
+        contentId: '   ',
+        data: 'cG5n',
+      }).success
+    ).toBe(false);
+    expect(
+      attachmentInputSchema.safeParse({
+        filename: 'inline.svg',
+        mime: 'image/svg+xml',
+        disposition: 'inline',
+        contentId: 'inline@homemail',
+        data: 'cG5n',
+      }).success
+    ).toBe(false);
+    expect(
+      attachmentInputSchema.safeParse({
+        filename: 'inline.png',
+        mime: 'image/png',
+        disposition: 'inline',
+        contentId: 'inline@homemail',
+        blobId: 'blob-inline',
+      }).success
+    ).toBe(true);
+  });
+
+  it('rejects an inline image above the shared inline image size limit', () => {
+    const exactLimit = Buffer.alloc(MAX_INLINE_IMAGE_BYTES, 0x41).toString('base64');
+    const overLimit = Buffer.alloc(MAX_INLINE_IMAGE_BYTES + 1, 0x41).toString('base64');
+
+    expect(
+      attachmentInputSchema.safeParse({
+        filename: 'inline.png',
+        mime: 'image/png',
+        disposition: 'inline',
+        contentId: 'inline@homemail',
+        data: exactLimit,
+      }).success
+    ).toBe(true);
+    expect(
+      attachmentInputSchema.safeParse({
+        filename: 'inline.png',
+        mime: 'image/png',
+        disposition: 'inline',
+        contentId: 'inline@homemail',
+        data: overLimit,
+      }).success
+    ).toBe(false);
+  });
+
+  it('forwards disposition and content id to the provider', () => {
+    const bytes = Buffer.from('png-bytes');
+
+    expect(
+      toOutgoingAttachments([
+        {
+          filename: 'inline.png',
+          mime: 'image/png',
+          disposition: 'inline',
+          contentId: 'inline@homemail',
+          data: bytes.toString('base64'),
+        },
+        {
+          filename: 'restored.png',
+          mime: 'image/png',
+          disposition: 'inline',
+          contentId: 'restored@homemail',
+          blobId: 'blob-restored',
+        },
+      ])
+    ).toEqual([
+      {
+        filename: 'inline.png',
+        mime: 'image/png',
+        disposition: 'inline',
+        contentId: 'inline@homemail',
+        data: bytes,
+      },
+      {
+        filename: 'restored.png',
+        mime: 'image/png',
+        disposition: 'inline',
+        contentId: 'restored@homemail',
+        blobId: 'blob-restored',
+      },
+    ]);
   });
 });
 

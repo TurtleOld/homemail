@@ -1112,6 +1112,8 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
           html: activeDraft.html,
           identityId: activeDraft.identityId,
           attachments: activeDraft.attachments,
+          ...(activeDraft.inReplyTo ? { inReplyTo: activeDraft.inReplyTo } : {}),
+          ...(activeDraft.references?.length ? { references: activeDraft.references } : {}),
         }
       : undefined);
 

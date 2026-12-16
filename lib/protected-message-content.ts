@@ -21,6 +21,8 @@ export type ImageResourceTokenPayload =
       accountId: string;
       messageId: string;
       attachmentId: string;
+      /** Content-ID of the part, so the client can turn the preview back into a cid link. */
+      contentId?: string;
       expiresAt: number;
     };
 
@@ -82,7 +84,13 @@ export function verifyImageResourceToken(
     if (payload.kind === 'external' && typeof payload.url === 'string' && payload.url.length <= 4096) {
       return payload as ImageResourceTokenPayload;
     }
-    if (payload.kind === 'cid' && typeof payload.attachmentId === 'string' && payload.attachmentId.length <= 1024) {
+    if (
+      payload.kind === 'cid' &&
+      typeof payload.attachmentId === 'string' &&
+      payload.attachmentId.length <= 1024 &&
+      (payload.contentId === undefined ||
+        (typeof payload.contentId === 'string' && payload.contentId.length <= 512))
+    ) {
       return payload as ImageResourceTokenPayload;
     }
     return null;
@@ -132,6 +140,7 @@ export function protectMessageForDelivery(
         accountId,
         messageId: message.id,
         attachmentId: attachment.id,
+        ...(attachment.contentId ? { contentId: attachment.contentId } : {}),
       }, options);
       return `${RESOURCE_PATH}${token}`;
     }

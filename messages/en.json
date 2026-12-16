@@ -226,6 +226,8 @@
     "defaultBadge": "(default)",
     "attachments": "Attachments ({count}):",
     "removeAttachment": "Remove attachment {filename}",
+    "insertImage": "Insert image",
+    "inlineImageUnsupported": "\"{filename}\" cannot be inserted into the message",
     "dropzone": "Drop a file here or click to select",
     "maxFileSize": "Maximum file size: {size}MB",
     "scheduleSend": "Schedule send",

@@ -116,6 +116,44 @@ describe('StalwartJMAPProvider message details', () => {
     ]);
   });
 
+  it('maps an inline body part with its content id', async () => {
+    const provider = providerWithClient({
+      getSession: vi.fn().mockResolvedValue(SESSION),
+      getEmails: vi.fn().mockResolvedValue([
+        email({
+          bodyStructure: {
+            type: 'multipart/related',
+            subParts: [
+              { partId: 'body', type: 'text/html', blobId: 'body-blob' },
+              {
+                blobId: 'blob-logo',
+                type: 'image/png',
+                name: 'logo.png',
+                size: 12,
+                disposition: 'inline',
+                cid: 'logo@homemail',
+              },
+            ],
+          },
+          bodyValues: { body: { value: '<p><img src="cid:logo@homemail"></p>' } },
+          htmlBody: [{ partId: 'body', type: 'text/html' }],
+        }),
+      ]),
+    });
+
+    const message = await provider.getMessage('account-1', 'message-1');
+
+    expect(message?.attachments).toEqual([
+      expect.objectContaining({
+        id: 'blob-logo',
+        filename: 'logo.png',
+        mime: 'image/png',
+        contentId: 'logo@homemail',
+        disposition: 'inline',
+      }),
+    ]);
+  });
+
   it('joins multiple text and HTML body parts instead of overwriting them', async () => {
     const provider = providerWithClient({
       getSession: vi.fn().mockResolvedValue(SESSION),
