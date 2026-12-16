@@ -1,9 +1,9 @@
 import { defineConfig, devices } from '@playwright/test';
 
-// Defaults to the production build: `next dev` (Turbopack) keeps a persistent
-// compiler/watch cache alive per route and is significantly heavier on memory
-// than `next start`, which matters most on this machine's zero-swap setup.
-const useProductionBuild = process.env.PLAYWRIGHT_USE_BUILD !== '0';
+// Visual-regression fixtures intentionally return 404 in production, so the
+// default run uses the dev server. Set PLAYWRIGHT_USE_BUILD=1 to exercise a
+// production build explicitly.
+const useProductionBuild = process.env.PLAYWRIGHT_USE_BUILD === '1';
 
 export default defineConfig({
   testDir: './e2e',

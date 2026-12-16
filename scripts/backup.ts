@@ -20,7 +20,7 @@ const MIN_ENCRYPTION_KEY_LENGTH = 32;
  * Files that are rebuilt on every start or whose stale copy is harmful after a
  * restore: atomic-write leftovers, process locks and health probes.
  */
-const TRANSIENT_FILE_PATTERN = /(\.tmp\.|\.tmp$|\.lock$|^\.health-check$|^restore-temp\.tar\.gz$)/;
+const TRANSIENT_FILE_PATTERN = /(\.tmp\.|\.tmp$|\.lock$|^\.health-check|^restore-temp\.tar\.gz$)/;
 
 /**
  * Data files of removed features that a new archive must not carry.

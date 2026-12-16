@@ -1,5 +1,6 @@
 import { SecurityLogger } from './security-logger';
 import { logger } from './logger';
+import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
@@ -59,10 +60,19 @@ export interface HealthStatus {
   };
 }
 
+/**
+ * Check that the data directory exists and accepts a write.
+ *
+ * The probe file name is unique per call so concurrent health checks do not
+ * unlink each other's file and report storage as read-only.
+ *
+ * Returns:
+ *   Availability and writability of the data directory.
+ */
 async function checkStorageStatus(): Promise<StorageStatus> {
   try {
     await fs.access(DATA_DIR);
-    const testFile = path.join(DATA_DIR, '.health-check');
+    const testFile = path.join(DATA_DIR, `.health-check-${crypto.randomUUID()}`);
     try {
       await fs.writeFile(testFile, 'test', 'utf-8');
       await fs.unlink(testFile);
@@ -260,32 +270,41 @@ export async function getHealthStatus(includeMailProvider: boolean = true): Prom
   };
 }
 
-export async function checkAlerts(): Promise<string[]> {
+/**
+ * Build alert strings from a health snapshot.
+ *
+ * Args:
+ *   health: Already collected health status; collected here when omitted.
+ *
+ * Returns:
+ *   Human-readable alerts for the conditions above their thresholds.
+ */
+export async function checkAlerts(health?: HealthStatus): Promise<string[]> {
   const alerts: string[] = [];
-  const health = await getHealthStatus(true);
+  const current = health ?? (await getHealthStatus(true));
 
-  if (!health.checks.storage) {
+  if (!current.checks.storage) {
     alerts.push('Storage is not available or not writable');
   }
 
-  if (!health.checks.mailProvider) {
-    alerts.push(`Mail provider is not available: ${health.mailProvider?.error || 'Unknown error'}`);
+  if (!current.checks.mailProvider) {
+    alerts.push(`Mail provider is not available: ${current.mailProvider?.error || 'Unknown error'}`);
   }
 
-  if (health.security.last24Hours.failedLogins > 50) {
-    alerts.push(`High number of failed login attempts: ${health.security.last24Hours.failedLogins}`);
+  if (current.security.last24Hours.failedLogins > 50) {
+    alerts.push(`High number of failed login attempts: ${current.security.last24Hours.failedLogins}`);
   }
 
-  if (health.security.last24Hours.csrfViolations > 20) {
-    alerts.push(`High number of CSRF violations: ${health.security.last24Hours.csrfViolations}`);
+  if (current.security.last24Hours.csrfViolations > 20) {
+    alerts.push(`High number of CSRF violations: ${current.security.last24Hours.csrfViolations}`);
   }
 
-  if (health.security.last24Hours.suspiciousActivity > 10) {
-    alerts.push(`Suspicious activity detected: ${health.security.last24Hours.suspiciousActivity} events`);
+  if (current.security.last24Hours.suspiciousActivity > 10) {
+    alerts.push(`Suspicious activity detected: ${current.security.last24Hours.suspiciousActivity} events`);
   }
 
-  if (health.system.memory.percentage > 90) {
-    alerts.push(`High memory usage: ${health.system.memory.percentage.toFixed(2)}%`);
+  if (current.system.memory.percentage > 90) {
+    alerts.push(`High memory usage: ${current.system.memory.percentage.toFixed(2)}%`);
   }
 
   return alerts;

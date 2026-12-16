@@ -70,4 +70,40 @@ describe('auto-sort sweep account discovery', () => {
     expect(mocks.getMailProviderForAccount).toHaveBeenCalledWith('authorized@example.test');
     expect(mocks.readStorage).not.toHaveBeenCalledWith('accounts', expect.anything());
   });
+
+  it('processes only the requested account without reading other tokens', async () => {
+    mocks.loadTokens.mockResolvedValue(
+      new Map([['other@example.test', { accessToken: 'token', tokenType: 'Bearer' }]])
+    );
+    mocks.getMailProviderForAccount.mockReturnValue({
+      getFolders: vi.fn().mockResolvedValue([]),
+    });
+
+    await processAutoSortRules('current@example.test');
+
+    expect(mocks.loadTokens).not.toHaveBeenCalled();
+    expect(mocks.getMailProviderForAccount).toHaveBeenCalledTimes(1);
+    expect(mocks.getMailProviderForAccount).toHaveBeenCalledWith('current@example.test');
+  });
+
+  it('does not start a second pass for an account already being scanned', async () => {
+    mocks.getMailProviderForAccount.mockReturnValue({
+      getFolders: vi.fn().mockResolvedValue([]),
+    });
+    let releaseRules: (() => void) | undefined;
+    mocks.loadRules.mockReturnValue(
+      new Promise((resolve) => {
+        releaseRules = () => resolve([]);
+      })
+    );
+
+    const first = processAutoSortRules('current@example.test');
+    const second = processAutoSortRules('current@example.test');
+
+    expect(mocks.getMailProviderForAccount).toHaveBeenCalledTimes(1);
+    expect(mocks.loadRules).toHaveBeenCalledTimes(1);
+
+    releaseRules?.();
+    await Promise.all([first, second]);
+  });
 });
