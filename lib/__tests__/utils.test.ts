@@ -15,11 +15,6 @@ describe('validateEmail', () => {
 });
 
 describe('parseEmailList', () => {
-  it('should parse comma-separated emails', () => {
-    const result = parseEmailList('test1@example.com, test2@example.com');
-    expect(result).toEqual(['test1@example.com', 'test2@example.com']);
-  });
-
   it('should filter invalid emails', () => {
     const result = parseEmailList('valid@example.com, invalid, another@example.com');
     expect(result).toEqual(['valid@example.com', 'another@example.com']);

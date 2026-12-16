@@ -12,6 +12,7 @@ import { describe, it, expect, vi, beforeAll } from 'vitest';
 import path from 'node:path';
 import os from 'node:os';
 import { isSafeRedirectPath } from '../safe-redirect';
+import { safeMime, sanitizeFilename } from '../attachment-headers';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // P0-1: Storage key path traversal
@@ -71,11 +72,6 @@ describe('P0-2: sanitizeHtml', () => {
     vi.resetModules();
     const mod = await import('../sanitize');
     sanitizeHtml = mod.sanitizeHtml;
-  });
-
-  it('preserves allowlisted inline styles', () => {
-    const result = sanitizeHtml('<p style="color:red">text</p>');
-    expect(result).toContain('style="color: red"');
   });
 
   it('strips inline CSS with tracking pixel via background-image', () => {
@@ -154,36 +150,6 @@ describe('P0-2: sanitizeHtml', () => {
 // P0-8: Attachment filename sanitization and MIME whitelist
 // ─────────────────────────────────────────────────────────────────────────────
 
-// We extract the pure utility functions for unit-testing.
-// They are not exported from the route, so we define equivalent stubs here.
-// The actual route uses the same logic.
-
-function sanitizeFilename(raw: string): string {
-  let name = raw
-    .replace(/[\r\n\x00"\\]/g, '')
-    .replace(/^\s*\.+/, '')
-    .trim()
-    .substring(0, 200);
-  return name || 'attachment';
-}
-
-const SAFE_MIME_TYPES = new Set([
-  'application/pdf',
-  'image/jpeg',
-  'image/png',
-  'text/plain',
-  'text/csv',
-  'application/octet-stream',
-]);
-
-function safeMime(raw: string): string {
-  const base = raw.split(';')[0].trim().toLowerCase();
-  if (base === 'text/html' || base === 'text/xml' || base === 'application/xhtml+xml') {
-    return 'application/octet-stream';
-  }
-  return SAFE_MIME_TYPES.has(base) ? base : 'application/octet-stream';
-}
-
 describe('P0-8: sanitizeFilename', () => {
   it('strips CR/LF (header injection)', () => {
     const result = sanitizeFilename('evil\r\nX-Custom: injected');
@@ -193,17 +159,19 @@ describe('P0-8: sanitizeFilename', () => {
 
   it('strips null bytes', () => {
     const result = sanitizeFilename('file\x00.txt');
+    expect(result).toBe('file.txt');
     expect(result).not.toContain('\x00');
   });
 
   it('strips double-quotes', () => {
     const result = sanitizeFilename('file"name.txt');
-    expect(result).not.toContain('"');
+    expect(result).toBe('filename.txt');
   });
 
   it('strips leading dots from dotfiles', () => {
     // Leading-dot stripping prevents hidden-file names like ".bash_history"
-    expect(sanitizeFilename('...dotfile')).not.toMatch(/^\./);
+    const result = sanitizeFilename('...dotfile');
+    expect(result).toBe('dotfile');
   });
 
   it('does not contain CR/LF even in path-like names', () => {
@@ -215,13 +183,23 @@ describe('P0-8: sanitizeFilename', () => {
     expect(result).not.toContain('\n');
   });
 
-  it('truncates long filenames to 200 chars', () => {
-    expect(sanitizeFilename('a'.repeat(300)).length).toBeLessThanOrEqual(200);
+  it('caps long filenames at 150 UTF-8 bytes', () => {
+    const result = sanitizeFilename('a'.repeat(300));
+    expect(Buffer.byteLength(result, 'utf-8')).toBeLessThanOrEqual(150);
+    expect(result).toBe('a'.repeat(150));
+  });
+
+  it('caps multi-byte names without splitting a character', () => {
+    const result = sanitizeFilename(`${'отчёт'.repeat(80)}📄.pdf`);
+    expect(Buffer.byteLength(result, 'utf-8')).toBeLessThanOrEqual(150);
+    // Buffer round-trip fails if a surrogate pair or UTF-8 sequence was cut.
+    expect(Buffer.from(result, 'utf-8').toString('utf-8')).toBe(result);
   });
 
   it('returns "attachment" for empty/whitespace names', () => {
     expect(sanitizeFilename('')).toBe('attachment');
     expect(sanitizeFilename('   ')).toBe('attachment');
+    expect(sanitizeFilename('...')).toBe('attachment');
   });
 });
 

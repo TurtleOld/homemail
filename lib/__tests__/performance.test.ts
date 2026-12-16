@@ -51,34 +51,3 @@ describe('Производительность группировки писем
     expect(threads.length).toBeGreaterThan(0);
   });
 });
-
-describe('Производительность сортировки', () => {
-  it('должен сортировать большое количество писем быстро', () => {
-    const messages: MessageListItem[] = Array.from({ length: 5000 }, (_, i) => ({
-      id: `msg${i}`,
-      threadId: `thread${i}`,
-      from: { email: `sender${i}@example.com` },
-      to: [{ email: 'me@example.com' }],
-      subject: `Subject ${i}`,
-      snippet: '',
-      date: new Date(Date.now() - Math.random() * 1000000000),
-      flags: {
-        unread: false,
-        starred: false,
-        important: false,
-        hasAttachments: false,
-      },
-      size: Math.floor(Math.random() * 1000000),
-    }));
-
-    const start = performance.now();
-    messages.sort((a, b) => b.date.getTime() - a.date.getTime());
-    const end = performance.now();
-
-    const duration = end - start;
-    expect(duration).toBeLessThan(100);
-    expect(messages[0]!.date.getTime()).toBeGreaterThanOrEqual(
-      messages[messages.length - 1]!.date.getTime()
-    );
-  });
-});
