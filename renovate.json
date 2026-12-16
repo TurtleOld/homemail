@@ -14,25 +14,25 @@
   },
   "lockFileMaintenance": {
     "enabled": true,
-    "automerge": true,
+    "automerge": false,
     "schedule": ["before 10am on monday"]
   },
   "packageRules": [
     {
-      "description": "Automerge safe minor and patch updates of dependencies that are not on 0.x",
+      "description": "Minor and patch updates stay manual until the full CI gate is in place",
       "matchUpdateTypes": ["minor", "patch"],
       "matchCurrentVersion": "!/^0/",
-      "automerge": true
+      "automerge": false
     },
     {
-      "description": "Type definitions are safe to automerge",
+      "description": "Type definitions stay manual until the full CI gate is in place",
       "matchPackageNames": ["/^@types\\//"],
-      "automerge": true
+      "automerge": false
     },
     {
-      "description": "devDependencies are safe to automerge",
+      "description": "devDependencies stay manual until the full CI gate is in place",
       "matchDepTypes": ["devDependencies"],
-      "automerge": true
+      "automerge": false
     },
     {
       "description": "Major updates always need manual review",

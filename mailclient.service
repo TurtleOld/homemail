@@ -8,12 +8,13 @@ User=www-data
 WorkingDirectory=/opt/mailclient
 Environment=NODE_ENV=production
 Environment=PORT=3000
+Environment=DATA_DIR=/opt/mailclient/data
 EnvironmentFile=/opt/mailclient/.env.production
-ExecStart=/usr/bin/npm start
+ExecStart=/usr/bin/node /opt/mailclient/server.js
 Restart=always
 RestartSec=10
-StandardOutput=syslog
-StandardError=syslog
+StandardOutput=journal
+StandardError=journal
 SyslogIdentifier=mailclient
 
 # Security settings
@@ -21,7 +22,7 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/opt/mailclient
+ReadWritePaths=/opt/mailclient/data
 
 [Install]
 WantedBy=multi-user.target

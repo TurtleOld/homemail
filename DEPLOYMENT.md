@@ -11,6 +11,7 @@
 > (см. раздел [«Обновление»](#обновление)).
 
 ```bash
+mkdir -p data && sudo chown -R 1001:1001 data
 docker compose -f docker-compose.production.yml up -d
 ```
 
@@ -23,7 +24,9 @@ docker compose -f docker-compose.production.yml up -d
 ### Настройка
 
 1. Скопируйте `.env.production.example` в `.env.production` и заполните переменные.
-2. Запустите контейнеры: `docker compose -f docker-compose.production.yml up -d`
+2. Подготовьте каталог данных и запустите контейнеры:
+   `mkdir -p data && sudo chown -R 1001:1001 data`, затем
+   `docker compose -f docker-compose.production.yml up -d`
 3. Завершите первичную настройку Stalwart - уже после запуска контейнера. При первом
    старте Stalwart не находит `config.json` и работает в режиме начальной настройки:
    поднимается только мастер на `127.0.0.1:9080` с временным администратором `admin`,
@@ -320,23 +323,27 @@ $COMPOSE up -d
 `npm run backup` и `npm run restore` требуют `BACKUP_ENCRYPTION_KEY` (или
 `SESSION_SECRET`) длиной не менее 32 символов и без него завершаются ошибкой.
 
-В Docker-развёртывании `backup` и `restore` запускаются внутри контейнера от
-`nextjs`. Контейнер стартует от `root` (entrypoint меняет владельца тома данных и
-сбрасывает права), а `docker compose exec` его не запускает, поэтому без `-u nextjs`
-команды создают файлы `root:root`, которые рабочий процесс `nextjs` прочитать не
-сможет:
+В Docker-развёртывании контейнер запускается под `nextjs` и не меняет права тома
+данных на старте, поэтому каталог `./data` на хосте должен принадлежать `uid 1001`
+(`nextjs:nodejs`). Назначьте владельца один раз перед первым запуском:
 
 ```bash
-docker compose -f docker-compose.production.yml exec -u nextjs webmail npm run backup
-docker compose -f docker-compose.production.yml exec -u nextjs webmail npm run restore -- <файл>
+mkdir -p data && sudo chown -R 1001:1001 data
+```
+
+`backup` и `restore` выполняются внутри контейнера от того же пользователя:
+
+```bash
+docker compose -f docker-compose.production.yml exec webmail npm run backup
+docker compose -f docker-compose.production.yml exec webmail npm run restore -- <файл>
 ```
 
 Бэкап, скопированный с другого хоста, должен принадлежать `uid 1001` (`nextjs:nodejs`)
 и иметь права `0600` - иначе `restore` под `nextjs` его не прочитает:
 
 ```bash
-docker compose -f docker-compose.production.yml exec webmail chown 1001:1001 /app/data/backups/<файл>
-docker compose -f docker-compose.production.yml exec webmail chmod 600 /app/data/backups/<файл>
+sudo chown 1001:1001 data/backups/<файл>
+sudo chmod 600 data/backups/<файл>
 ```
 
 Бэкапы, созданные сборкой с ключом-заглушкой `default-key-change-in-production`,
@@ -379,8 +386,6 @@ docker compose -f docker-compose.production.yml exec webmail chmod 600 /app/data
 ## Локальная разработка
 
 ```bash
-cp config/stalwart/config.toml.example config/stalwart/config.toml
-
 # Вход в HomeMail возможен только через OAuth 2.1 + PKCE, поэтому локальному
 # Stalwart тоже нужен OAuth-клиент с redirect URI на localhost.
 cat >> .env <<'EOF'
@@ -392,6 +397,7 @@ TRUST_PROXY=true
 EOF
 printf 'SESSION_SECRET=%s\n' "$(openssl rand -base64 32)" >> .env
 
+mkdir -p data && sudo chown -R 1001:1001 data
 docker compose up -d --build
 ```
 
@@ -402,11 +408,12 @@ OAuth-клиент `mailclient` заведите в WebUI локального S
 `OAUTH_REDIRECT_URI`, и `NEXT_PUBLIC_APP_URL` указывают на него, а не на порт `3000`
 внутри контейнера.
 
-Локальный `docker-compose.yml` остаётся на Stalwart 0.15 и читает TOML из
-`config/stalwart/config.toml`; шаблон - `config/stalwart/config.toml.example`.
-Прод на 0.16 этот файл не читает и использует `config/stalwart/config.json.example`:
-это разные файлы для разных версий, не путайте их. Администратора локального
-Stalwart заведите сами - в шаблоне секции с паролем нет намеренно.
+Локальный `docker-compose.yml`, как и прод, использует Stalwart 0.16 с томами
+`stalwart-etc` и `stalwart-data`; шаблон конфигурации хранилища -
+`config/stalwart/config.json.example`. При первом старте Stalwart запускается в
+режиме начальной настройки на `http://127.0.0.1:9080/admin`; временный пароль
+администратора печатается в логах контейнера. Администратора локального Stalwart
+заведите сами - готовой секции с паролем нет намеренно.
 
 ## Ограничения хранения
 

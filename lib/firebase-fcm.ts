@@ -1,12 +1,30 @@
-import { cert, getApps, initializeApp } from 'firebase-admin/app';
-import { getMessaging } from 'firebase-admin/messaging';
+import { createHash, createSign } from 'node:crypto';
 
 type FirebaseServiceAccount = {
-  project_id?: string;
-  client_email?: string;
-  private_key?: string;
+  project_id: string;
+  client_email: string;
+  private_key: string;
 };
 
+type TokenResponse = {
+  access_token?: string;
+  expires_in?: number;
+};
+
+const FCM_SCOPE = 'https://www.googleapis.com/auth/firebase.messaging';
+const TOKEN_URL = 'https://oauth2.googleapis.com/token';
+const FCM_API_BASE = 'https://fcm.googleapis.com/v1/projects';
+const REQUEST_TIMEOUT_MS = 10_000;
+const TOKEN_LIFETIME_SECONDS = 3600;
+const TOKEN_REFRESH_MARGIN_MS = 60_000;
+
+type CachedToken = {
+  key: string;
+  token: string;
+  expiresAt: number;
+};
+
+let cachedToken: CachedToken | null = null;
 let warnedMissingConfig = false;
 
 function readServiceAccount(): FirebaseServiceAccount | null {
@@ -19,36 +37,101 @@ function readServiceAccount(): FirebaseServiceAccount | null {
     return null;
   }
 
+  let parsed: Partial<FirebaseServiceAccount>;
   try {
-    return JSON.parse(raw) as FirebaseServiceAccount;
+    parsed = JSON.parse(raw) as Partial<FirebaseServiceAccount>;
   } catch (error) {
     throw new Error(
       `[fcm] Invalid FIREBASE_SERVICE_ACCOUNT_JSON: ${error instanceof Error ? error.message : String(error)}`
     );
   }
-}
 
-function getFirebaseApp() {
-  const existing = getApps().find((app) => app.name === 'mailclient-fcm');
-  if (existing) {
-    return existing;
-  }
-
-  const serviceAccount = readServiceAccount();
-  if (!serviceAccount?.project_id || !serviceAccount.client_email || !serviceAccount.private_key) {
+  if (!parsed.project_id || !parsed.client_email || !parsed.private_key) {
     return null;
   }
 
-  return initializeApp(
-    {
-      credential: cert({
-        projectId: serviceAccount.project_id,
-        clientEmail: serviceAccount.client_email,
-        privateKey: serviceAccount.private_key.replace(/\\n/g, '\n'),
-      }),
-    },
-    'mailclient-fcm'
+  return {
+    project_id: parsed.project_id,
+    client_email: parsed.client_email,
+    private_key: parsed.private_key.replace(/\\n/g, '\n'),
+  };
+}
+
+function encodeBase64Url(value: string | Buffer): string {
+  return Buffer.from(value).toString('base64url');
+}
+
+function createAssertion(serviceAccount: FirebaseServiceAccount): string {
+  const now = Math.floor(Date.now() / 1000);
+  const header = encodeBase64Url(JSON.stringify({ alg: 'RS256', typ: 'JWT' }));
+  const payload = encodeBase64Url(
+    JSON.stringify({
+      iss: serviceAccount.client_email,
+      scope: FCM_SCOPE,
+      aud: TOKEN_URL,
+      iat: now,
+      exp: now + TOKEN_LIFETIME_SECONDS,
+    })
   );
+  const unsigned = `${header}.${payload}`;
+  const signature = createSign('RSA-SHA256')
+    .update(unsigned)
+    .sign(serviceAccount.private_key);
+
+  return `${unsigned}.${encodeBase64Url(signature)}`;
+}
+
+function credentialsKey(serviceAccount: FirebaseServiceAccount): string {
+  return createHash('sha256')
+    .update(`${serviceAccount.client_email}\0${serviceAccount.project_id}\0${serviceAccount.private_key}`)
+    .digest('hex');
+}
+
+/**
+ * Exchanges the service-account assertion for an FCM access token.
+ *
+ * The token is reused until shortly before expiry so a burst of wake-up pings
+ * does not issue one OAuth request per message.
+ */
+async function getAccessToken(serviceAccount: FirebaseServiceAccount): Promise<string> {
+  const key = credentialsKey(serviceAccount);
+  if (
+    cachedToken &&
+    cachedToken.key === key &&
+    cachedToken.expiresAt - TOKEN_REFRESH_MARGIN_MS > Date.now()
+  ) {
+    return cachedToken.token;
+  }
+
+  const response = await fetch(TOKEN_URL, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/x-www-form-urlencoded',
+    },
+    body: new URLSearchParams({
+      grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+      assertion: createAssertion(serviceAccount),
+    }),
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+  });
+
+  if (!response.ok) {
+    const body = typeof response.text === 'function' ? await response.text().catch(() => '') : '';
+    throw new Error(`[fcm] OAuth token request failed: ${response.status}${body ? ` ${body}` : ''}`);
+  }
+
+  const data = (await response.json()) as TokenResponse;
+  if (!data.access_token) {
+    throw new Error('[fcm] OAuth token response is missing access_token');
+  }
+
+  const expiresIn = typeof data.expires_in === 'number' ? data.expires_in : TOKEN_LIFETIME_SECONDS;
+  cachedToken = {
+    key,
+    token: data.access_token,
+    expiresAt: Date.now() + expiresIn * 1000,
+  };
+  return data.access_token;
 }
 
 /**
@@ -64,21 +147,40 @@ export async function sendWakeUpPing({ topic }: { topic: string }): Promise<void
     return;
   }
 
-  const app = getFirebaseApp();
-  if (!app) {
+  const serviceAccount = readServiceAccount();
+  if (!serviceAccount) {
     return;
   }
 
-  await getMessaging(app).send({
-    topic: normalizedTopic,
-    android: {
-      priority: 'high',
-      // Keep the wake-up ping alive while the device is in doze/offline;
-      // the actual payload stays available in ntfy for 12 hours.
-      ttl: 60 * 60 * 1000,
-    },
-    data: {
-      topic: normalizedTopic,
-    },
-  });
+  const accessToken = await getAccessToken(serviceAccount);
+  const response = await fetch(
+    `${FCM_API_BASE}/${encodeURIComponent(serviceAccount.project_id)}/messages:send`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        message: {
+          topic: normalizedTopic,
+          android: {
+            priority: 'high',
+            // Keep the wake-up ping alive while the device is in doze/offline;
+            // the actual payload stays available in ntfy for 12 hours.
+            ttl: '3600s',
+          },
+          data: {
+            topic: normalizedTopic,
+          },
+        },
+      }),
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    }
+  );
+
+  if (!response.ok) {
+    const body = typeof response.text === 'function' ? await response.text().catch(() => '') : '';
+    throw new Error(`[fcm] Send failed: ${response.status}${body ? ` ${body}` : ''}`);
+  }
 }

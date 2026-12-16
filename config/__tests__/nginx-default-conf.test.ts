@@ -92,6 +92,7 @@ describe('nginx reverse proxy config', () => {
       '/api/auth/oauth/authorize',
       '= /api/auth/oauth/callback',
       '/api/mail/realtime',
+      '= /api/mail/messages/bulk/export',
       '= /sw.js',
       '/_next/static/',
       '/',
@@ -103,5 +104,33 @@ describe('nginx reverse proxy config', () => {
       expect(headerValues(block.body, 'X-Forwarded-For')).toEqual(['$remote_addr']);
     }
     expect(config).not.toContain('$proxy_add_x_forwarded_for');
+  });
+
+  it('hides the security headers Next.js already sets before adding its own', async () => {
+    const config = await readProxyConfig();
+    const proxying = locationBlocks(config).filter((block) => block.body.includes('proxy_pass'));
+
+    for (const block of proxying) {
+      for (const name of ['X-Frame-Options', 'X-Content-Type-Options', 'Referrer-Policy']) {
+        expect(block.body).toContain(`proxy_hide_header ${name};`);
+      }
+    }
+  });
+
+  it('keeps SSE and streaming ZIP export timeouts longer than the app caps', async () => {
+    const config = await readProxyConfig();
+    const blocks = locationBlocks(config);
+    const realtime = blocks.find((block) => block.name === '/api/mail/realtime');
+    const exportBlock = blocks.find((block) => block.name === '= /api/mail/messages/bulk/export');
+
+    const readTimeoutSeconds = (body: string): number => {
+      const match = body.match(/proxy_read_timeout\s+(\d+)s;/);
+      expect(match).not.toBeNull();
+      return Number(match![1]);
+    };
+
+    expect(readTimeoutSeconds(realtime!.body)).toBeGreaterThan(30 * 60);
+    expect(exportBlock!.body).toContain('proxy_buffering off;');
+    expect(readTimeoutSeconds(exportBlock!.body)).toBeGreaterThan(60);
   });
 });

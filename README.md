@@ -39,8 +39,8 @@ pm2 start npm --name "mailclient" -- start
 
 Systemd-юнит — `mailclient.service`; для развертывания скриптом используйте
 `./deploy.sh production`. Шаблон Nginx для установки на хост (PM2/systemd) —
-`nginx.conf.example`; в Docker конфигурация Nginx уже задана в
-`config/nginx/default.conf`.
+`config/nginx/default.conf` (замените `upstream webmail:3000` на `127.0.0.1:3000`,
+добавьте `server_name` и TLS).
 
 ### Локальная разработка
 

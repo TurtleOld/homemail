@@ -1,1 +1,8 @@
-module.exports = require('eslint-config-next/core-web-vitals');
+const nextConfig = require('eslint-config-next/core-web-vitals');
+
+module.exports = [
+  ...nextConfig,
+  {
+    ignores: ['dist/**'],
+  },
+];

@@ -8,7 +8,7 @@
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { NextRequest } from 'next/server';
-import JSZip from 'jszip';
+import { strFromU8, unzipSync } from 'fflate';
 
 const mocks = vi.hoisted(() => ({
   getSession: vi.fn(),
@@ -164,15 +164,15 @@ describe('bulk export route', () => {
     expect(response.status).toBe(200);
     expect(response.headers.get('content-type')).toBe('application/zip');
 
-    const zip = await JSZip.loadAsync(await readArchive(response));
-    const entries = Object.keys(zip.files).sort();
+    const zip = unzipSync(new Uint8Array(await readArchive(response)));
+    const entries = Object.keys(zip).sort();
 
     // The same subject must not make the second message overwrite the first.
     expect(entries).toEqual(['Quarterly_report_message-1.eml', 'Quarterly_report_message-2.eml']);
-    expect(await zip.file(entries[0]!)!.async('string')).toBe(
+    expect(strFromU8(zip[entries[0]!]!)).toBe(
       `Subject: Quarterly report\r\nContent-Disposition: attachment; filename="report.pdf"\r\n\r\nmessage-1-attachment-bytes`
     );
-    expect(await zip.file(entries[1]!)!.async('string')).toBe(
+    expect(strFromU8(zip[entries[1]!]!)).toBe(
       `Subject: Quarterly report\r\nContent-Disposition: attachment; filename="report.pdf"\r\n\r\nmessage-2-attachment-bytes`
     );
     expect(mocks.getMessage).not.toHaveBeenCalled();
@@ -200,8 +200,8 @@ describe('bulk export route', () => {
       chunks.push(next.value!);
     }
 
-    const zip = await JSZip.loadAsync(Buffer.concat(chunks.map((chunk) => Buffer.from(chunk))));
-    expect(await zip.file('Report_message-1.eml')!.async('string')).toBe('mail-a-rest');
+    const zip = unzipSync(new Uint8Array(Buffer.concat(chunks.map((chunk) => Buffer.from(chunk)))));
+    expect(strFromU8(zip['Report_message-1.eml']!)).toBe('mail-a-rest');
   });
 
   it('keeps two messages apart even when sanitizing makes their ids look alike', async () => {
@@ -211,12 +211,12 @@ describe('bulk export route', () => {
 
     const response = await POST(exportRequest({ messageIds: ['_abc', 'abc'] }));
 
-    const zip = await JSZip.loadAsync(await readArchive(response));
-    const entries = Object.keys(zip.files).sort();
+    const zip = unzipSync(new Uint8Array(await readArchive(response)));
+    const entries = Object.keys(zip).sort();
 
     expect(entries).toEqual(['Report_abc.eml', 'Report_abc_2.eml']);
-    expect(await zip.file('Report_abc.eml')!.async('string')).toBe('body of _abc');
-    expect(await zip.file('Report_abc_2.eml')!.async('string')).toBe('body of abc');
+    expect(strFromU8(zip['Report_abc.eml']!)).toBe('body of _abc');
+    expect(strFromU8(zip['Report_abc_2.eml']!)).toBe('body of abc');
   });
 
   it('keeps names apart on a case-insensitive file system', async () => {
@@ -226,9 +226,9 @@ describe('bulk export route', () => {
 
     const response = await POST(exportRequest({ messageIds: ['M1', 'm1'] }));
 
-    const zip = await JSZip.loadAsync(await readArchive(response));
+    const zip = unzipSync(new Uint8Array(await readArchive(response)));
 
-    expect(Object.keys(zip.files)).toHaveLength(2);
+    expect(Object.keys(zip)).toHaveLength(2);
   });
 
   it('keeps a long subject from producing a name no file system accepts', async () => {
@@ -236,8 +236,8 @@ describe('bulk export route', () => {
 
     const response = await POST(exportRequest({ messageIds: ['message-1'] }));
 
-    const zip = await JSZip.loadAsync(await readArchive(response));
-    const [name] = Object.keys(zip.files);
+    const zip = unzipSync(new Uint8Array(await readArchive(response)));
+    const [name] = Object.keys(zip);
 
     expect(Buffer.byteLength(name!, 'utf-8')).toBeLessThanOrEqual(255);
   });
@@ -252,11 +252,11 @@ describe('bulk export route', () => {
     expect(response.status).toBe(200);
     expect(response.headers.get('x-exported-count')).toBe('1');
 
-    const zip = await JSZip.loadAsync(await readArchive(response));
-    const entries = Object.keys(zip.files);
+    const zip = unzipSync(new Uint8Array(await readArchive(response)));
+    const entries = Object.keys(zip);
 
     expect(entries).toHaveLength(1);
-    expect(await zip.file(entries[0]!)!.async('string')).toBe('surviving-message-bytes');
+    expect(strFromU8(zip[entries[0]!]!)).toBe('surviving-message-bytes');
   });
 
   it('fails the export instead of shipping an archive with a silent gap', async () => {

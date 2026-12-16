@@ -2017,7 +2017,7 @@ function FoldersTab() {
 
   const parentOptions = useMemo(
     () => folders.filter((folder) => folder.id !== editingFolder?.id && !descendantIds.has(folder.id)),
-    [descendantIds, editingFolder?.id]
+    [descendantIds, editingFolder?.id, folders]
   );
 
   const organizedFolders = useMemo(() => {

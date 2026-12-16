@@ -57,7 +57,9 @@ export function useMailSearchUrl({
   const [searchQuery, setSearchQueryState] = useState(initialSearch);
   const debouncedSearch = useDebounce(searchQuery, 400);
   const debouncedSearchRef = useRef(debouncedSearch);
-  debouncedSearchRef.current = debouncedSearch;
+  useEffect(() => {
+    debouncedSearchRef.current = debouncedSearch;
+  }, [debouncedSearch]);
   const currentUrlSearch = useMemo(
     () => parseMailListUrlState(new URLSearchParams(searchParamsValue)).search,
     [searchParamsValue]
@@ -96,6 +98,8 @@ export function useMailSearchUrl({
     // External navigation owns the query now; the old debounced value must not
     // be written back over it before the input settles on the new query.
     suppressedSearchRef.current = debouncedSearchRef.current;
+    // URL navigation is an external event; the input has to follow it.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
     setSearchQueryState((current) => (current === currentUrlSearch ? current : currentUrlSearch));
   }, [currentUrlSearch, searchParamsValue]);
 

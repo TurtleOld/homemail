@@ -32,18 +32,26 @@
    > существующей установки — через `./deploy.sh production` и `docker-compose.migrate.yml`
    > (см. [Обновление](#обновление)).
 
+3. **Подготовка каталога данных:**
+
+   ```bash
+   mkdir -p data && sudo chown -R 1001:1001 data
+   ```
+
+4. **Сборка и запуск:**
+
    ```bash
    docker compose -f docker-compose.production.yml up -d
    ```
 
-3. **Проверка статуса:**
+5. **Проверка статуса:**
 
    ```bash
    docker compose -f docker-compose.production.yml ps
    docker compose -f docker-compose.production.yml logs -f
    ```
 
-4. **Остановка:**
+6. **Остановка:**
    ```bash
    docker compose -f docker-compose.production.yml down
    ```
@@ -55,15 +63,18 @@ git pull
 ./deploy.sh production
 ```
 
-`deploy.sh` выполняет `pull`, `down` и `up -d`, передаёт `docker-compose.migrate.yml` в
-каждый вызов compose, если файл лежит рядом, и отказывается останавливать Stalwart, в
-томе которого нет отметки `.migrated-v016`. Для скрипта на хосте нужен Node.js.
+`deploy.sh` скачивает только образ веб-клиента, обновляет только сервис `webmail`
+(`up -d --no-deps webmail`) без `down` (работающий Stalwart не останавливается),
+перезапускает nginx и передаёт
+`docker-compose.migrate.yml` в каждый вызов compose, если файл лежит рядом. Скрипт
+также отказывается запускать Stalwart, в томе которого нет отметки `.migrated-v016`.
+Для Docker-обновления Node.js на хосте не нужен.
 
-Без Node.js на хосте обновляйте compose вручную, но только после того, как «Переход с
-Stalwart 0.15 на 0.16» в `DEPLOYMENT.md` выполнен до конца: первый старт 0.16 поверх
-базы 0.15 безвозвратно удаляет аккаунты, домены и настройки. Команды ниже отметку
-`.migrated-v016` не проверяют, а потерянный `docker-compose.migrate.yml` вернёт compose
-к старому тому с данными 0.15.
+Обновлять compose вручную можно только после того, как «Переход с Stalwart 0.15 на
+0.16» в `DEPLOYMENT.md` выполнен до конца: первый старт 0.16 поверх базы 0.15
+безвозвратно удаляет аккаунты, домены и настройки. Команды ниже отметку `.migrated-v016`
+не проверяют, а потерянный `docker-compose.migrate.yml` вернёт compose к старому тому с
+данными 0.15.
 
 ```bash
 git pull
@@ -71,8 +82,9 @@ git pull
 COMPOSE="docker compose -f docker-compose.production.yml"
 [ -f docker-compose.migrate.yml ] && COMPOSE="$COMPOSE -f docker-compose.migrate.yml"
 
-$COMPOSE pull
-$COMPOSE up -d
+$COMPOSE pull webmail
+$COMPOSE up -d --no-deps webmail
+$COMPOSE restart nginx
 ```
 
 ### 2. PM2 (Node.js Process Manager)
@@ -146,6 +158,8 @@ pm2 delete mailclient    # Удаление
    cd /opt/mailclient
    sudo -u www-data npm ci --production=false
    sudo -u www-data npm run build
+   sudo -u www-data cp -r .next/standalone/. /opt/mailclient/
+   sudo -u www-data mkdir -p /opt/mailclient/data
    ```
 
 5. **Запустите сервис:**
@@ -169,7 +183,7 @@ sudo journalctl -u mailclient -f   # Логи
 
 В production-стеке Nginx уже входит в `docker-compose.production.yml`: конфигурация
 лежит в `config/nginx/default.conf` и публикуется на `127.0.0.1:1080`. Копировать
-`nginx.conf.example` в этом режиме не нужно.
+её в этом режиме не нужно.
 
 Снаружи поставьте HTTPS-прокси на хосте и направьте его на `127.0.0.1:1080` для
 `/` и `/api/*`, а `/jmap`, `/.well-known/*` и `/admin` — на Stalwart
@@ -179,7 +193,7 @@ sudo journalctl -u mailclient -f   # Логи
 
 ### PM2 / systemd
 
-Для установки приложения прямо на хост используйте шаблон `nginx.conf.example`:
+Для установки приложения прямо на хост используйте шаблон `config/nginx/default.conf`:
 
 1. **Установите Nginx:**
 
@@ -191,9 +205,9 @@ sudo journalctl -u mailclient -f   # Логи
 2. **Скопируйте конфигурацию:**
 
    ```bash
-   sudo cp nginx.conf.example /etc/nginx/sites-available/mailclient
+   sudo cp config/nginx/default.conf /etc/nginx/sites-available/mailclient
    sudo nano /etc/nginx/sites-available/mailclient
-   # Отредактируйте server_name и пути к SSL сертификатам
+   # Замените upstream webmail:3000 на 127.0.0.1:3000 и добавьте TLS/server_name
    ```
 
 3. **Активируйте сайт:**
@@ -422,9 +436,9 @@ git pull
 COMPOSE="docker compose -f docker-compose.production.yml"
 [ -f docker-compose.migrate.yml ] && COMPOSE="$COMPOSE -f docker-compose.migrate.yml"
 
-$COMPOSE pull
-$COMPOSE down
-$COMPOSE up -d
+$COMPOSE pull webmail
+$COMPOSE up -d --no-deps webmail
+$COMPOSE restart nginx
 ```
 
 ### PM2:
@@ -443,6 +457,8 @@ cd /opt/mailclient
 sudo -u www-data git pull
 sudo -u www-data npm ci --production=false
 sudo -u www-data npm run build
+sudo -u www-data cp -r .next/standalone/. /opt/mailclient/
+sudo -u www-data mkdir -p /opt/mailclient/data
 sudo systemctl restart mailclient
 ```
 

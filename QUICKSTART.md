@@ -33,10 +33,13 @@ cp .env.production.example .env.production
 # 2. Отредактируйте .env.production
 nano .env.production
 
-# 3. Запустите production-стек для новой установки (Stalwart 0.16 + веб-клиент + Nginx)
+# 3. Подготовьте каталог данных для UID 1001 (пользователь nextjs)
+mkdir -p data && sudo chown -R 1001:1001 data
+
+# 4. Запустите production-стек для новой установки (Stalwart 0.16 + веб-клиент + Nginx)
 docker compose -f docker-compose.production.yml up -d
 
-# 4. Проверьте статус
+# 5. Проверьте статус
 docker compose -f docker-compose.production.yml ps
 docker compose -f docker-compose.production.yml logs -f
 ```
@@ -46,7 +49,7 @@ docker compose -f docker-compose.production.yml logs -f
 `config/nginx/default.conf` (опубликован на `127.0.0.1:1080`); снаружи его
 публикует внешний HTTPS-прокси.
 
-`docker-compose.yml` (без `-f`) — это локальная dev-сборка на Stalwart 0.15 с
+`docker-compose.yml` (без `-f`) — это локальная dev-сборка на Stalwart 0.16 с
 `.env`; для production она не подходит.
 
 ## Production с PM2
@@ -76,17 +79,20 @@ pm2 startup
 ```bash
 # 1. Скопируйте проект
 sudo cp -r /path/to/mailclient /opt/mailclient
+sudo chown -R www-data:www-data /opt/mailclient
 
 # 2. Установите зависимости
 cd /opt/mailclient
-sudo npm ci --production=false
+sudo -u www-data npm ci --production=false
 
 # 3. Создайте .env.production
-sudo cp .env.production.example .env.production
+sudo -u www-data cp .env.production.example .env.production
 sudo nano .env.production
 
-# 4. Соберите приложение
-sudo npm run build
+# 4. Соберите приложение и скопируйте standalone-сборку
+sudo -u www-data npm run build
+sudo -u www-data cp -r .next/standalone/. /opt/mailclient/
+sudo -u www-data mkdir -p /opt/mailclient/data
 
 # 5. Установите systemd service
 sudo cp mailclient.service /etc/systemd/system/
@@ -111,9 +117,9 @@ Nginx не требуется. Снаружи настройте HTTPS-прок�
 
 ```bash
 # 1. Скопируйте конфигурацию
-sudo cp nginx.conf.example /etc/nginx/sites-available/mailclient
+sudo cp config/nginx/default.conf /etc/nginx/sites-available/mailclient
 
-# 2. Отредактируйте (замените your-domain.com)
+# 2. Отредактируйте (upstream webmail:3000 на 127.0.0.1:3000, server_name и TLS)
 sudo nano /etc/nginx/sites-available/mailclient
 
 # 3. Активируйте сайт

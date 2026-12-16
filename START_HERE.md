@@ -33,9 +33,8 @@ docker compose -f docker-compose.production.yml up -d
 
 Скрипт автоматически:
 - Проверит конфигурацию
-- Установит зависимости
-- Соберёт приложение
 - Предложит запуск через Docker или PM2
+- Для Docker скачает/соберёт образ, для PM2 установит зависимости и соберёт приложение
 
 ### Вариант 3: PM2 (Node.js)
 
@@ -68,7 +67,9 @@ pm2 start npm --name "mailclient" -- start
 
 3. **Nginx**:
    - В Docker используется `config/nginx/default.conf` (уже в составе стека)
-   - При установке на хост (PM2/systemd) используйте `nginx.conf.example`
+   - При установке на хост (PM2/systemd) используйте `config/nginx/default.conf`
+     как шаблон (замените `upstream webmail:3000` на `127.0.0.1:3000`, добавьте
+     `server_name` и TLS)
    - Настройте SSL через Let's Encrypt
 
 4. **Firewall**:
