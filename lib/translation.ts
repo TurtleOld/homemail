@@ -1,6 +1,115 @@
 /** Maximum characters accepted by the translation API in one request. */
 export const MAX_TRANSLATE_TEXT_LENGTH = 5000;
 
+export const DEFAULT_TRANSLATE_LANGUAGES = [
+  'ru',
+  'en',
+  'es',
+  'fr',
+  'de',
+  'it',
+  'pt',
+  'ja',
+  'ko',
+  'zh',
+  'ar',
+] as const;
+
+export type TranslateProvider = 'disabled' | 'google' | 'libretranslate';
+
+export interface TranslateStatus {
+  enabled: boolean;
+  provider: TranslateProvider;
+  external: boolean;
+}
+
+export interface TranslateStatusResponse extends TranslateStatus {
+  languages: string[];
+}
+
+/**
+ * Resolves the configured translation provider, failing closed to disabled.
+ *
+ * Args:
+ *   env: Environment variables to read.
+ *
+ * Returns:
+ *   A known provider name, or `'disabled'` when the setting is unset or
+ *   unrecognized so an email body never leaves the server by accident.
+ */
+export function getTranslateProvider(env: Record<string, string | undefined> = process.env): TranslateProvider {
+  const value = env.TRANSLATE_PROVIDER?.trim().toLowerCase();
+  if (value === 'google' || value === 'libretranslate' || value === 'disabled') {
+    return value;
+  }
+  return 'disabled';
+}
+
+/**
+ * Reads and validates the LibreTranslate base URL.
+ *
+ * `LIBRETRANSLATE_URL` is the provider-specific setting; Docker Compose
+ * deployments set the generic `TRANSLATE_API_URL` instead.
+ *
+ * Args:
+ *   env: Environment variables to read.
+ *
+ * Returns:
+ *   The HTTP(S) base URL without a trailing slash, or null when missing or
+ *   invalid.
+ */
+export function getLibreTranslateUrl(env: Record<string, string | undefined> = process.env): string | null {
+  const raw = env.LIBRETRANSLATE_URL?.trim() || env.TRANSLATE_API_URL?.trim();
+  if (!raw) return null;
+  try {
+    const url = new URL(raw);
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+    if (url.search || url.hash) return null;
+    if (raw.includes('?') || raw.includes('#')) return null;
+  } catch {
+    return null;
+  }
+  return raw.replace(/\/+$/, '');
+}
+
+/**
+ * Reads the optional LibreTranslate API key.
+ *
+ * Args:
+ *   env: Environment variables to read.
+ *
+ * Returns:
+ *   The trimmed key, or undefined when an instance needs no authentication.
+ */
+export function getLibreTranslateApiKey(
+  env: Record<string, string | undefined> = process.env
+): string | undefined {
+  return env.LIBRETRANSLATE_API_KEY?.trim() || undefined;
+}
+
+/**
+ * Describes whether translation is usable and whether it leaves the server.
+ *
+ * Args:
+ *   env: Environment variables to read.
+ *
+ * Returns:
+ *   Feature status for the API and UI; a provider without its required
+ *   configuration is reported as disabled.
+ */
+export function getTranslateStatus(env: Record<string, string | undefined> = process.env): TranslateStatus {
+  const provider = getTranslateProvider(env);
+  const enabled =
+    provider === 'google' ||
+    (provider === 'libretranslate' && getLibreTranslateUrl(env) !== null);
+
+  if (!enabled) {
+    return { enabled: false, provider: 'disabled', external: false };
+  }
+
+  return { enabled: true, provider, external: provider === 'google' };
+}
+
 /**
  * Converts message HTML into readable plain text for translation.
  *

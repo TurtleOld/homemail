@@ -4,19 +4,17 @@ import { z } from 'zod';
 import { logger } from '@/lib/logger';
 import { checkRateLimit } from '@/lib/rate-limit';
 import { getClientIp } from '@/lib/client-ip';
-import { MAX_TRANSLATE_TEXT_LENGTH } from '@/lib/translation';
-
-// ── Feature flag ──────────────────────────────────────────────────────────────
-//
-// TRANSLATE_PROVIDER controls which backend is used:
-//   "google"        – Google Translate unofficial endpoint (default)
-//   "disabled"      – feature disabled; returns 503
-//   "libretranslate" – placeholder for self-hosted LibreTranslate
-//
-// When "google" is active, note that email text is sent to Google's servers.
-// Users should be informed of this in the UI.
-const TRANSLATE_PROVIDER = (process.env.TRANSLATE_PROVIDER ?? 'google').toLowerCase();
-
+import {
+  DEFAULT_TRANSLATE_LANGUAGES,
+  getLibreTranslateApiKey,
+  getLibreTranslateUrl,
+  getTranslateProvider,
+  getTranslateStatus,
+  MAX_TRANSLATE_TEXT_LENGTH,
+  type TranslateProvider,
+  type TranslateStatusResponse,
+} from '@/lib/translation';
+import { getLibreTranslateLanguages } from '@/lib/translate-languages';
 
 const TRANSLATE_REQUEST_TIMEOUT_MS = 10_000;
 
@@ -24,11 +22,51 @@ const translateSchema = z.object({
   text: z.string().min(1).max(MAX_TRANSLATE_TEXT_LENGTH),
   targetLang: z.string().length(2),
   sourceLang: z.string().length(2).optional(),
+  provider: z.enum(['disabled', 'google', 'libretranslate']),
 });
 
+/**
+ * Reports whether translation is configured and whether message text leaves
+ * the server.
+ *
+ * Returns:
+ *   The current translation feature status for the UI.
+ */
+export async function GET() {
+  const status = getTranslateStatus();
+  const languages =
+    status.enabled && status.provider === 'libretranslate'
+      ? await getLibreTranslateLanguages()
+      : [...DEFAULT_TRANSLATE_LANGUAGES];
+
+  const response: TranslateStatusResponse = { ...status, languages };
+  const nextResponse = NextResponse.json(response);
+  if (status.enabled && status.provider === 'libretranslate' && languages.length === 0) {
+    nextResponse.headers.set('Cache-Control', 'no-store');
+  }
+  return nextResponse;
+}
+
+/**
+ * Translates message text with the configured provider.
+ *
+ * Args:
+ *   request: Authenticated request carrying text, target language and an
+ *     optional source language.
+ *
+ * Returns:
+ *   The translated text, or an error response when translation is disabled,
+ *   unauthorized, rate limited, invalid or failing upstream.
+ */
 export async function POST(request: NextRequest) {
-  if (TRANSLATE_PROVIDER === 'disabled') {
-    return NextResponse.json({ error: 'Translation feature is disabled' }, { status: 503 });
+  const status = getTranslateStatus();
+  if (!status.enabled) {
+    const provider = getTranslateProvider();
+    const error =
+      provider === 'disabled'
+        ? 'Translation feature is disabled'
+        : 'Translation provider is not configured';
+    return NextResponse.json({ error }, { status: 503 });
   }
 
   try {
@@ -55,15 +93,24 @@ export async function POST(request: NextRequest) {
     const body = await request.json();
     const data = translateSchema.parse(body);
 
+    if (data.provider !== status.provider) {
+      return NextResponse.json({ error: 'Translation provider changed' }, { status: 409 });
+    }
+
     // Do NOT log the text content — it may contain email body PII.
     logger.info('[Translate] Request', {
-      provider: TRANSLATE_PROVIDER,
+      provider: status.provider,
       targetLang: data.targetLang,
       sourceLang: data.sourceLang ?? 'auto',
       textLength: data.text.length,
     });
 
-    const translatedText = await translateText(data.text, data.targetLang, data.sourceLang);
+    const translatedText = await translateText(
+      status.provider,
+      data.text,
+      data.targetLang,
+      data.sourceLang
+    );
 
     return NextResponse.json({ translatedText });
   } catch (error) {
@@ -75,17 +122,36 @@ export async function POST(request: NextRequest) {
   }
 }
 
-async function translateText(text: string, targetLang: string, sourceLang?: string): Promise<string> {
-  if (TRANSLATE_PROVIDER === 'google') {
+/**
+ * Routes text to the configured translation provider.
+ *
+ * Args:
+ *   provider: Active translation provider.
+ *   text: Text to translate.
+ *   targetLang: Target language code.
+ *   sourceLang: Optional source language code.
+ *
+ * Returns:
+ *   The translated text.
+ */
+async function translateText(
+  provider: TranslateProvider,
+  text: string,
+  targetLang: string,
+  sourceLang?: string
+): Promise<string> {
+  if (provider === 'google') {
     return translateGoogle(text, targetLang, sourceLang);
   }
-  // Future: add libretranslate branch here.
-  throw new Error(`Unknown translation provider: ${TRANSLATE_PROVIDER}`);
+  if (provider === 'libretranslate') {
+    return translateLibreTranslate(text, targetLang, sourceLang);
+  }
+  throw new Error(`Unsupported translation provider: ${provider}`);
 }
 
 /**
  * Google Translate unofficial endpoint.
- * ⚠️  Text is transmitted to Google's servers.
+ * Text is transmitted to Google's servers.
  */
 async function translateGoogle(text: string, targetLang: string, sourceLang?: string): Promise<string> {
   const url = new URL('https://translate.googleapis.com/translate_a/single');
@@ -111,4 +177,55 @@ async function translateGoogle(text: string, targetLang: string, sourceLang?: st
   }
 
   return text;
+}
+
+/**
+ * Self-hosted LibreTranslate endpoint.
+ *
+ * Args:
+ *   text: Text to translate.
+ *   targetLang: Target language code.
+ *   sourceLang: Source language code; auto-detected when omitted.
+ *
+ * Returns:
+ *   The translated text reported by LibreTranslate.
+ */
+async function translateLibreTranslate(
+  text: string,
+  targetLang: string,
+  sourceLang?: string
+): Promise<string> {
+  const baseUrl = getLibreTranslateUrl();
+  if (!baseUrl) {
+    throw new Error('LibreTranslate URL is not configured');
+  }
+
+  const body: Record<string, string> = {
+    q: text,
+    source: sourceLang ?? 'auto',
+    target: targetLang,
+    format: 'text',
+  };
+  const apiKey = getLibreTranslateApiKey();
+  if (apiKey) {
+    body.api_key = apiKey;
+  }
+
+  const response = await fetch(`${baseUrl}/translate`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(TRANSLATE_REQUEST_TIMEOUT_MS),
+  });
+
+  if (!response.ok) {
+    throw new Error(`Translation API returned ${response.status}`);
+  }
+
+  const result = await response.json();
+  if (!result || typeof result.translatedText !== 'string') {
+    throw new Error('Translation API returned an unexpected response');
+  }
+
+  return result.translatedText;
 }

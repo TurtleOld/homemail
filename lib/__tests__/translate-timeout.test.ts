@@ -29,19 +29,27 @@ function post(body: unknown) {
 }
 
 describe('/api/translate outbound request', () => {
+  const originalProvider = process.env.TRANSLATE_PROVIDER;
+
   beforeEach(() => {
+    process.env.TRANSLATE_PROVIDER = 'google';
     mocks.getSession.mockResolvedValue({ accountId: 'account-1' });
     mocks.checkRateLimit.mockReturnValue({ allowed: true, remaining: 29, resetAt: 0 });
   });
 
   afterEach(() => {
+    if (originalProvider === undefined) {
+      delete process.env.TRANSLATE_PROVIDER;
+    } else {
+      process.env.TRANSLATE_PROVIDER = originalProvider;
+    }
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
 
   it('refuses a request over the translate limit', async () => {
     mocks.checkRateLimit.mockReturnValue({ allowed: false, remaining: 0, resetAt: 1234 });
-    const request = post({ text: 'привет', targetLang: 'en' });
+    const request = post({ text: 'привет', targetLang: 'en', provider: 'google' });
 
     const response = await POST(request);
 
@@ -58,7 +66,7 @@ describe('/api/translate outbound request', () => {
     });
     vi.stubGlobal('fetch', fetchMock);
 
-    const response = await POST(post({ text: 'привет', targetLang: 'en' }));
+    const response = await POST(post({ text: 'привет', targetLang: 'en', provider: 'google' }));
 
     expect(response.status).toBe(200);
     await expect(response.json()).resolves.toEqual({ translatedText: 'hello' });

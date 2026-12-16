@@ -1026,6 +1026,10 @@
     "success": "Message translated",
     "error": "Translation error",
     "failed": "Could not translate message",
+    "unavailable": "Translation is not configured",
+    "temporarilyUnavailable": "Translation is temporarily unavailable",
+    "retry": "Retry",
+    "externalWarning": "The message text will be sent to the external Google Translate service.",
     "languages": {
       "ru": "Русский",
       "en": "English",

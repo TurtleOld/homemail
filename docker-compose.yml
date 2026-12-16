@@ -13,7 +13,10 @@ services:
       - STALWART_SMTP_PORT=465
       - STALWART_SMTP_SECURE=true
     env_file:
+      - ./config/translate.env
       - .env
+    depends_on:
+      - libretranslate
     volumes:
       - ./data:/app/data
     networks:
@@ -46,6 +49,33 @@ services:
       timeout: 10s
       retries: 3
       start_period: 60s
+
+  libretranslate:
+    image: libretranslate/libretranslate:v1.11.0@sha256:0fc2e45e252c94adb64046e8f21a6635f860bdeceeff1a15283434a7b7f98c30
+    container_name: homemail-libretranslate-dev
+    restart: unless-stopped
+    environment:
+      - LT_LOAD_ONLY=ru,en
+    networks:
+      - homemail-network
+    healthcheck:
+      test: ['CMD-SHELL', "python3 -c 'import urllib.request; urllib.request.urlopen(\"http://127.0.0.1:5000/languages\", timeout=5)' || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 120s
+    logging:
+      driver: json-file
+      options:
+        max-size: '10m'
+        max-file: '3'
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          cpus: '1.0'
+          memory: 2G
 
   nginx:
     image: nginx:stable-alpine
