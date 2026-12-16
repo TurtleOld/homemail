@@ -132,14 +132,15 @@ export function MessageViewer({
     mutationFn: ({ messageId, labelIds }: { messageId: string; labelIds: string[] }) =>
       updateMessageLabels(messageId, labelIds),
     onSuccess: (_, variables) => {
-      queryClient.invalidateQueries({ queryKey: ['messages', variables.messageId] });
+      queryClient.invalidateQueries({ queryKey: ['message', variables.messageId] });
       queryClient.invalidateQueries({ queryKey: ['messages'] });
-      if (message) {
-        queryClient.setQueryData(['messages', message.id], (old: MessageDetail | undefined) => {
+      queryClient.setQueryData(
+        ['message', variables.messageId],
+        (old: MessageDetail | undefined) => {
           if (!old) return old;
           return { ...old, labels: variables.labelIds };
-        });
-      }
+        }
+      );
       toast.success(t('labelsUpdated'));
     },
     onError: (error: Error) => {
@@ -192,9 +193,24 @@ export function MessageViewer({
     return '';
   }, [body]);
 
-  const isDark = useMemo(() => {
+  const [isDark, setIsDark] = useState(() => {
     if (typeof document === 'undefined') return false;
     return document.documentElement.classList.contains('dark');
+  });
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const root = document.documentElement;
+    const update = () => setIsDark(root.classList.contains('dark'));
+    update();
+    const observer =
+      typeof MutationObserver !== 'undefined' ? new MutationObserver(update) : null;
+    observer?.observe(root, { attributes: true, attributeFilter: ['class'] });
+    window.addEventListener('homemail-theme-change', update);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener('homemail-theme-change', update);
+    };
   }, []);
 
   const isTableLayout = useMemo(() => {
@@ -292,16 +308,18 @@ export function MessageViewer({
   const handleMarkRead = useCallback(async () => {
     if (!message) return;
     try {
-      await fetch(`/api/mail/messages/${message.id}/flags`, {
+      const response = await fetch(`/api/mail/messages/${message.id}/flags`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ unread: false }),
       });
+      if (!response.ok) throw new Error(t('markReadError'));
       onMarkRead?.(true);
     } catch (error) {
       console.error('Failed to update read status:', error);
+      toast.error(t('markReadError'));
     }
-  }, [message, onMarkRead]);
+  }, [message, onMarkRead, t]);
 
   const handleMarkUnread = useCallback(async () => {
     if (!message) return;
@@ -412,14 +430,16 @@ export function MessageViewer({
   const handleStar = async () => {
     const newStarred = !message.flags.starred;
     try {
-      await fetch(`/api/mail/messages/${message.id}/flags`, {
+      const response = await fetch(`/api/mail/messages/${message.id}/flags`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ starred: newStarred }),
       });
+      if (!response.ok) throw new Error(t('flagUpdateError'));
       onStar?.(newStarred);
     } catch (error) {
       console.error('Failed to update star:', error);
+      toast.error(t('flagUpdateError'));
     }
   };
 
@@ -427,14 +447,16 @@ export function MessageViewer({
     if (!message || !message.flags) return;
     const newImportant = !message.flags.important;
     try {
-      await fetch(`/api/mail/messages/${message.id}/flags`, {
+      const response = await fetch(`/api/mail/messages/${message.id}/flags`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ important: newImportant }),
       });
+      if (!response.ok) throw new Error(t('flagUpdateError'));
       onToggleImportant?.(newImportant);
     } catch (error) {
       console.error('Failed to update important:', error);
+      toast.error(t('flagUpdateError'));
     }
   };
 

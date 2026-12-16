@@ -1,6 +1,7 @@
 'use client';
 
 import { useState, useEffect } from 'react';
+import { useTranslations } from 'next-intl';
 import { Button } from '@/components/ui/button';
 import { X, Download } from 'lucide-react';
 
@@ -10,6 +11,7 @@ interface BeforeInstallPromptEvent extends Event {
 }
 
 export function PWAInstallPrompt() {
+  const t = useTranslations('pwaInstallPrompt');
   const [deferredPrompt, setDeferredPrompt] = useState<BeforeInstallPromptEvent | null>(null);
   const [showPrompt, setShowPrompt] = useState(false);
 
@@ -48,20 +50,21 @@ export function PWAInstallPrompt() {
     <div className="fixed bottom-4 left-4 right-4 md:left-auto md:right-4 md:max-w-md z-50">
       <div className="bg-card border rounded-lg shadow-lg p-4 flex items-center gap-4">
         <div className="flex-1">
-          <p className="text-sm font-medium">Установить приложение?</p>
+          <p className="text-sm font-medium">{t('title')}</p>
           <p className="text-xs text-muted-foreground mt-1">
-            Установите Mail Client для быстрого доступа и работы офлайн
+            {t('description')}
           </p>
         </div>
         <div className="flex items-center gap-2">
           <Button size="sm" onClick={handleInstall}>
             <Download className="h-4 w-4 mr-2" />
-            Установить
+            {t('install')}
           </Button>
           <Button
             variant="ghost"
             size="sm"
             onClick={() => setShowPrompt(false)}
+            aria-label={t('dismiss')}
           >
             <X className="h-4 w-4" />
           </Button>

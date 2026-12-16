@@ -8,6 +8,7 @@ import { TooltipProvider } from '@/components/ui/tooltip';
 import { PWAInstallPrompt } from '@/components/pwa-install-prompt';
 import { RouteAwareShell } from '@/components/product-shell/route-aware-shell';
 import { installCsrfFetch } from '@/lib/csrf-client';
+import { applyAccessibilityPreferences } from '@/lib/accessibility';
 
 installCsrfFetch();
 
@@ -136,6 +137,7 @@ export function Providers({
           if (settings.customTheme?.colors) {
             applyThemeColors(settings.customTheme.colors);
           }
+          applyAccessibilityPreferences(settings.accessibility);
         } else {
           applyThemePreference('system');
         }

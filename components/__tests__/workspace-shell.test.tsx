@@ -32,6 +32,7 @@ vi.mock('next-intl', () => ({
       // System folders (role !== 'custom') always render this localized
       // label instead of the server-provided name — see lib/folder-name.ts.
       inbox: 'Inbox',
+      slashHint: 'Press slash to search',
     })[key] || key,
 }));
 
@@ -85,7 +86,7 @@ describe('Workspace shell', () => {
     const searchRegion = screen.getByRole('search');
     expect(searchRegion).toContainElement(input);
     expect(searchRegion).toContainElement(
-      screen.getByLabelText('Нажмите слэш, чтобы перейти к поиску')
+      screen.getByLabelText('Press slash to search')
     );
     expect(input).toHaveAttribute('data-mail-search');
 

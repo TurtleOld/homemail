@@ -79,7 +79,10 @@
     "exportError": "Ошибка экспорта писем",
     "exportSuccess": "Экспортировано {count} писем",
     "exportErrorGeneric": "Ошибка экспорта",
-    "importanceError": "Ошибка обновления важности"
+    "importanceError": "Ошибка обновления важности",
+    "metaTitle": "Почтовый клиент",
+    "metaDescription": "Современный веб-клиент для работы с почтой",
+    "appName": "Почта"
   },
   "messageList": {
     "regionLabel": "Список писем",
@@ -172,7 +175,9 @@
       "deliveredAt": "Доставлено",
       "readAt": "Прочитано",
       "recipients": "Получатели"
-    }
+    },
+    "markReadError": "Не удалось отметить письмо прочитанным",
+    "flagUpdateError": "Не удалось обновить письмо"
   },
   "messageSource": {
     "returnToMessage": "Вернуться к письму",
@@ -254,7 +259,12 @@
     "fileTooLarge": "Файл \"{filename}\" слишком большой. Максимальный размер: {size}MB",
     "tooManyAttachments": "Максимальное число вложений в письме: {count}",
     "attachmentsTooLarge": "Вложения в сумме больше {size}MB",
-    "fileReadError": "Ошибка чтения файла \"{filename}\""
+    "fileReadError": "Ошибка чтения файла \"{filename}\"",
+    "templateLabel": "Шаблон:",
+    "noTemplate": "Без шаблона",
+    "insertTemplate": "Вставить шаблон",
+    "templateVariables": "Переменные шаблона",
+    "templateVariablePlaceholder": "Значение для {name}"
   },
   "sidebar": {
     "openMenu": "Раскрыть меню",
@@ -306,7 +316,29 @@
     "fieldsLabel": "Поля:",
     "examplesLabel": "Примеры:",
     "saveDialog": "Сохранить поисковый запрос",
-    "searchNamePlaceholder": "Название поиска"
+    "searchNamePlaceholder": "Название поиска",
+    "slashHint": "Нажмите слэш, чтобы перейти к поиску",
+    "defaultSearchName": "Поиск {date}",
+    "save": "Сохранить",
+    "cancel": "Отмена",
+    "saveError": "Не удалось сохранить поиск",
+    "help": {
+      "unread": "непрочитанные",
+      "read": "прочитанные",
+      "hasAttachment": "с вложениями",
+      "starred": "помеченные",
+      "important": "важные",
+      "fromField": "от кого",
+      "subjectField": "тема",
+      "subjectExampleValue": "текст",
+      "afterDate": "после даты",
+      "beforeDate": "до даты",
+      "filenameField": "поиск по имени файла вложения",
+      "attachmentField": "поиск по содержимому вложений",
+      "attachmentExampleValue": "текст",
+      "exampleInvoice": "письма с файлами, содержащими \"invoice\"",
+      "exampleExcludeFolder": "исключить папку"
+    }
   },
   "login": {
     "welcomeBack": "Добро пожаловать",
@@ -437,16 +469,44 @@
       "loadErrorDescription": "Почтовый сервер или хранилище HomeMail не вернули корректные данные.",
       "retry": "Повторить",
       "syntax": {
-        "addressFields": "Поля для поиска по адресам", "sender": "отправитель", "recipient": "получатель", "cc": "копия", "bcc": "скрытая копия",
-        "contentFields": "Поля для поиска по содержимому", "subject": "тема письма", "body": "тело письма",
-        "attachments": "Вложения", "hasAttachments": "есть вложения", "hasImages": "есть изображения", "hasDocuments": "есть документы",
-        "messageStatus": "Статус письма", "unread": "непрочитанное", "read": "прочитанное", "starred": "помеченное звездой", "important": "важное",
-        "date": "Дата", "afterDate": "после даты", "beforeDate": "до (7 дней назад)", "today": "сегодня", "yesterday": "вчера",
-        "size": "Размер", "larger1mb": "больше 1 МБ", "larger500kb": "больше 500 КБ",
-        "operators": "Операторы", "wildcard": "подстановочный знак (любые символы)", "logicalOr": "логическое ИЛИ", "negation": "отрицание (исключить)", "exactMatch": "точное совпадение",
-        "examples": "Примеры", "exampleAmazon": "Все письма от адресов, содержащих amazon", "exampleDomain": "Все письма от домена amazon.com",
-        "exampleOr": "Письма от Amazon ИЛИ от eBay", "exampleAttachment": "Письма с вложениями больше 1 МБ", "exampleUnread": "Непрочитанные письма за последние 7 дней",
-        "exampleExclude": "Письма с invoice в теме, но не от spam", "exampleExact": "Письма от домена company.com с точной фразой в теме",
+        "addressFields": "Поля для поиска по адресам",
+        "sender": "отправитель",
+        "recipient": "получатель",
+        "cc": "копия",
+        "bcc": "скрытая копия",
+        "contentFields": "Поля для поиска по содержимому",
+        "subject": "тема письма",
+        "body": "тело письма",
+        "attachments": "Вложения",
+        "hasAttachments": "есть вложения",
+        "hasImages": "есть изображения",
+        "hasDocuments": "есть документы",
+        "messageStatus": "Статус письма",
+        "unread": "непрочитанное",
+        "read": "прочитанное",
+        "starred": "помеченное звездой",
+        "important": "важное",
+        "date": "Дата",
+        "afterDate": "после даты",
+        "beforeDate": "до (7 дней назад)",
+        "today": "сегодня",
+        "yesterday": "вчера",
+        "size": "Размер",
+        "larger1mb": "больше 1 МБ",
+        "larger500kb": "больше 500 КБ",
+        "operators": "Операторы",
+        "wildcard": "подстановочный знак (любые символы)",
+        "logicalOr": "логическое ИЛИ",
+        "negation": "отрицание (исключить)",
+        "exactMatch": "точное совпадение",
+        "examples": "Примеры",
+        "exampleAmazon": "Все письма от адресов, содержащих amazon",
+        "exampleDomain": "Все письма от домена amazon.com",
+        "exampleOr": "Письма от Amazon ИЛИ от eBay",
+        "exampleAttachment": "Письма с вложениями больше 1 МБ",
+        "exampleUnread": "Непрочитанные письма за последние 7 дней",
+        "exampleExclude": "Письма с invoice в теме, но не от spam",
+        "exampleExact": "Письма от домена company.com с точной фразой в теме",
         "tip": "Совет: используйте кавычки для точного поиска фраз с пробелами. Комбинируйте условия для создания мощных правил фильтрации."
       }
     },
@@ -567,7 +627,12 @@
       "updateSuccess": "Папка обновлена",
       "updateError": "Ошибка обновления папки",
       "deleteSuccess": "Папка удалена",
-      "deleteError": "Ошибка удаления папки"
+      "deleteError": "Ошибка удаления папки",
+      "edit": "Редактировать папку",
+      "delete": "Удалить папку",
+      "editTitle": "Редактировать папку",
+      "parentLabel": "Родительская папка",
+      "noParent": "Нет (верхний уровень)"
     },
     "labels": {
       "heading": "Метки",
@@ -834,7 +899,12 @@
     "hotkeys": {
       "heading": "Пользовательские сочетания клавиш",
       "description": "Назначьте одно или несколько сочетаний клавиш основным действиям с почтой.",
-      "actions": { "compose": "Новое письмо", "reply": "Ответить", "forward": "Переслать", "delete": "Удалить" },
+      "actions": {
+        "compose": "Новое письмо",
+        "reply": "Ответить",
+        "forward": "Переслать",
+        "delete": "Удалить"
+      },
       "save": "Сохранить",
       "cancel": "Отмена",
       "saveSuccess": "Сочетания клавиш сохранены",
@@ -844,7 +914,9 @@
       "singleKeys": "Одиночные клавиши",
       "combinations": "Комбинации",
       "alternatives": "Несколько вариантов через запятую",
-      "modifiers": "Модификаторы"
+      "modifiers": "Модификаторы",
+      "edit": "Изменить сочетание",
+      "delete": "Удалить сочетание"
     },
     "contacts": {
       "emailRequiredLabel": "Адрес электронной почты *",
@@ -917,5 +989,42 @@
     "drafts": "Черновики",
     "trash": "Корзина",
     "spam": "Спам"
+  },
+  "attachmentPreview": {
+    "loading": "Загрузка...",
+    "downloadFile": "Скачать файл",
+    "unsupported": "Предпросмотр недоступен для этого типа файла",
+    "loadError": "Ошибка загрузки вложения"
+  },
+  "pwaInstallPrompt": {
+    "title": "Установить приложение?",
+    "description": "Установите Mail Client для быстрого доступа и работы офлайн",
+    "install": "Установить",
+    "dismiss": "Закрыть предложение установки"
+  },
+  "messageTranslator": {
+    "heading": "Перевод письма",
+    "translating": "Перевод...",
+    "translate": "Перевести",
+    "showTranslation": "Показать перевод",
+    "showOriginal": "Показать оригинал",
+    "original": "Оригинал",
+    "translation": "Перевод",
+    "success": "Письмо переведено",
+    "error": "Ошибка перевода",
+    "failed": "Не удалось перевести",
+    "languages": {
+      "ru": "Русский",
+      "en": "English",
+      "es": "Español",
+      "fr": "Français",
+      "de": "Deutsch",
+      "it": "Italiano",
+      "pt": "Português",
+      "ja": "日本語",
+      "ko": "한국어",
+      "zh": "中文",
+      "ar": "العربية"
+    }
   }
 }

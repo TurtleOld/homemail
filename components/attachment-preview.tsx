@@ -1,6 +1,7 @@
 'use client';
 
 import { useState, useEffect } from 'react';
+import { useTranslations } from 'next-intl';
 import { Button } from '@/components/ui/button';
 import { X, Download, FileText, Image, File } from 'lucide-react';
 import {
@@ -27,56 +28,59 @@ export function AttachmentPreview({
   open,
   onClose,
 }: AttachmentPreviewProps) {
+  const t = useTranslations('attachmentPreview');
   const [content, setContent] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [errorKey, setErrorKey] = useState<'loadError' | 'unsupported' | null>(null);
 
   useEffect(() => {
     if (!open) {
       setContent(null);
-      setError(null);
+      setErrorKey(null);
       setLoading(true);
       return;
     }
 
+    let cancelled = false;
+    let objectUrl: string | null = null;
+
     const loadAttachment = async () => {
       try {
         setLoading(true);
-        setError(null);
-        
+        setErrorKey(null);
+
         const url = `/api/mail/attachments/${attachmentId}/download?messageId=${messageId}`;
         const response = await fetch(url);
-        
+
         if (!response.ok) {
-          throw new Error('Failed to load attachment');
+          throw new Error('load-failed');
         }
 
-        if (mime.startsWith('image/')) {
+        if (mime.startsWith('image/') || mime === 'application/pdf') {
           const blob = await response.blob();
-          const objectUrl = URL.createObjectURL(blob);
-          setContent(objectUrl);
-        } else if (mime === 'application/pdf') {
-          const blob = await response.blob();
-          const objectUrl = URL.createObjectURL(blob);
+          if (cancelled) return;
+          objectUrl = URL.createObjectURL(blob);
           setContent(objectUrl);
         } else if (mime.startsWith('text/')) {
           const text = await response.text();
-          setContent(text);
+          if (!cancelled) setContent(text);
         } else {
-          setError('Предпросмотр недоступен для этого типа файла');
+          setErrorKey('unsupported');
         }
-      } catch (err) {
-        setError(err instanceof Error ? err.message : 'Ошибка загрузки вложения');
+      } catch {
+        if (!cancelled) setErrorKey('loadError');
       } finally {
-        setLoading(false);
+        if (!cancelled) setLoading(false);
       }
     };
 
-    loadAttachment();
+    void loadAttachment();
 
     return () => {
-      if (content && typeof content === 'string' && content.startsWith('blob:')) {
-        URL.revokeObjectURL(content);
+      cancelled = true;
+      if (objectUrl) {
+        URL.revokeObjectURL(objectUrl);
+        objectUrl = null;
       }
     };
   }, [open, attachmentId, messageId, mime]);
@@ -92,21 +96,21 @@ export function AttachmentPreview({
         <div className="flex items-center justify-center h-96">
           <div className="text-center">
             <div className="mb-4 h-8 w-8 animate-spin rounded-full border-4 border-primary border-t-transparent mx-auto"></div>
-            <p className="text-sm text-muted-foreground">Загрузка...</p>
+            <p className="text-sm text-muted-foreground">{t('loading')}</p>
           </div>
         </div>
       );
     }
 
-    if (error) {
+    if (errorKey) {
       return (
         <div className="flex items-center justify-center h-96">
           <div className="text-center">
             <File className="h-12 w-12 text-muted-foreground mx-auto mb-4" />
-            <p className="text-sm text-muted-foreground">{error}</p>
+            <p className="text-sm text-muted-foreground">{t(errorKey)}</p>
             <Button onClick={handleDownload} className="mt-4">
               <Download className="h-4 w-4 mr-2" />
-              Скачать файл
+              {t('downloadFile')}
             </Button>
           </div>
         </div>
@@ -169,7 +173,7 @@ export function AttachmentPreview({
               )}
               {filename}
             </DialogTitle>
-            <Button variant="ghost" size="icon" onClick={handleDownload}>
+            <Button variant="ghost" size="icon" onClick={handleDownload} aria-label={t('downloadFile')}>
               <Download className="h-4 w-4" />
             </Button>
           </div>

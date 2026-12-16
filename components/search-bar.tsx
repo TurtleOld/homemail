@@ -1,6 +1,7 @@
 'use client';
 
 import { useState, useRef, useEffect } from 'react';
+import { useTranslations } from 'next-intl';
 import { Input } from '@/components/ui/input';
 import { Button } from '@/components/ui/button';
 import { Search, X, HelpCircle, Bookmark, BookmarkCheck } from 'lucide-react';
@@ -29,7 +30,7 @@ async function saveSearchQuery(name: string, query: string): Promise<SavedFilter
     body: JSON.stringify({ name, query }),
   });
   if (!res.ok) {
-    throw new Error('Failed to save search');
+    throw new Error('save-search-failed');
   }
   return res.json();
 }
@@ -46,9 +47,10 @@ export function SearchBar({
   value,
   onChange,
   onFilterChange,
-  placeholder = 'Поиск...',
+  placeholder,
   className,
 }: SearchBarProps) {
+  const t = useTranslations('searchBar');
   const [showHelp, setShowHelp] = useState(false);
   const [showSaveDialog, setShowSaveDialog] = useState(false);
   const [saveName, setSaveName] = useState('');
@@ -63,7 +65,10 @@ export function SearchBar({
 
   const saveMutation = useMutation({
     mutationFn: () =>
-      saveSearchQuery(saveName || `Поиск ${new Date().toLocaleDateString()}`, value),
+      saveSearchQuery(
+        saveName || t('defaultSearchName', { date: new Date().toLocaleDateString() }),
+        value
+      ),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['saved-filters'] });
       setShowSaveDialog(false);
@@ -108,7 +113,7 @@ export function SearchBar({
           type="text"
           value={value}
           onChange={(e) => handleChange(e.target.value)}
-          placeholder={placeholder}
+          placeholder={placeholder ?? t('placeholder')}
           className="h-10 rounded-lg border-border bg-background pl-10 pr-24 text-foreground shadow-none placeholder:text-muted-foreground focus-visible:ring-primary/30 focus-visible:ring-offset-0 max-md:text-sm"
           data-mail-search
           onKeyDown={(e) => {
@@ -125,7 +130,8 @@ export function SearchBar({
                 size="sm"
                 onClick={() => setShowSaveDialog(true)}
                 className="absolute right-20 h-7 w-7 rounded-lg p-0 text-muted-foreground hover:mail-hover-surface hover:text-foreground"
-                title="Сохранить поиск"
+                title={t('saveSearch')}
+                aria-label={t('saveSearch')}
               >
                 <Bookmark className="h-4 w-4 max-md:h-3 max-md:w-3" />
               </Button>
@@ -135,6 +141,7 @@ export function SearchBar({
               size="sm"
               onClick={handleClear}
               className="absolute right-10 h-7 w-7 rounded-lg p-0 text-muted-foreground hover:mail-hover-surface hover:text-foreground"
+              aria-label={t('cancel')}
             >
               <X className="h-4 w-4 max-md:h-3 max-md:w-3" />
             </Button>
@@ -143,7 +150,7 @@ export function SearchBar({
         {!value && (
           <kbd
             className="pointer-events-none absolute right-10 hidden min-w-6 rounded border border-border bg-muted/50 px-1.5 py-0.5 text-center font-mono text-[11px] text-muted-foreground sm:inline-block"
-            aria-label="Нажмите слэш, чтобы перейти к поиску"
+            aria-label={t('slashHint')}
           >
             /
           </kbd>
@@ -154,7 +161,8 @@ export function SearchBar({
               variant="ghost"
               size="sm"
               className="absolute right-2 h-7 w-7 rounded-lg p-0 text-muted-foreground hover:mail-hover-surface hover:text-foreground"
-              title="Сохраненные поиски и справка"
+              title={t('helpAndSaved')}
+              aria-label={t('helpAndSaved')}
             >
               <HelpCircle className="h-4 w-4 max-md:h-3 max-md:w-3" />
             </Button>
@@ -166,7 +174,7 @@ export function SearchBar({
             {savedFilters.length > 0 && (
               <>
                 <div className="px-3 py-2 text-xs font-medium text-muted-foreground">
-                  Сохраненные поиски
+                  {t('savedSearches')}
                 </div>
                 {savedFilters.map((filter) => (
                   <DropdownMenuItem
@@ -189,60 +197,62 @@ export function SearchBar({
               className="rounded-lg px-3 py-2 text-foreground focus:bg-[hsl(var(--surface-selected))]"
             >
               <HelpCircle className="h-4 w-4 mr-2" />
-              Справка по поиску
+              {t('helpMenuItem')}
             </DropdownMenuItem>
           </DropdownMenuContent>
         </DropdownMenu>
       </div>
       {showHelp && (
         <div className="absolute left-0 right-0 top-full z-50 mt-2 rounded-xl border border-border bg-popover p-4 shadow-lg max-md:p-2 max-md:text-xs">
-          <h3 className="font-semibold mb-2 max-md:text-sm">Справка по поиску</h3>
+          <h3 className="font-semibold mb-2 max-md:text-sm">{t('helpTitle')}</h3>
           <div className="space-y-3 text-sm text-muted-foreground max-md:text-xs">
             <div>
-              <strong>Быстрые фильтры:</strong>
+              <strong>{t('quickFiltersLabel')}</strong>
               <ul className="list-disc list-inside ml-2 mt-1 space-y-1">
                 <li>
-                  <code>is:unread</code> - непрочитанные
+                  <code>is:unread</code> - {t('help.unread')}
                 </li>
                 <li>
-                  <code>is:read</code> - прочитанные
+                  <code>is:read</code> - {t('help.read')}
                 </li>
                 <li>
-                  <code>has:attachment</code> - с вложениями
+                  <code>has:attachment</code> - {t('help.hasAttachment')}
                 </li>
                 <li>
-                  <code>is:starred</code> - помеченные
+                  <code>is:starred</code> - {t('help.starred')}
                 </li>
                 <li>
-                  <code>is:important</code> - важные
+                  <code>is:important</code> - {t('help.important')}
                 </li>
               </ul>
             </div>
             <div>
-              <strong>Поля:</strong>
+              <strong>{t('fieldsLabel')}</strong>
               <ul className="list-disc list-inside ml-2 mt-1 space-y-1">
                 <li>
-                  <code>from:email@example.com</code> - от кого
+                  <code>from:email@example.com</code> - {t('help.fromField')}
                 </li>
                 <li>
-                  <code>subject:&quot;текст&quot;</code> - тема
+                  <code>subject:&quot;{t('help.subjectExampleValue')}&quot;</code> -{' '}
+                  {t('help.subjectField')}
                 </li>
                 <li>
-                  <code>after:2026-01-01</code> - после даты
+                  <code>after:2026-01-01</code> - {t('help.afterDate')}
                 </li>
                 <li>
-                  <code>before:2026-12-31</code> - до даты
+                  <code>before:2026-12-31</code> - {t('help.beforeDate')}
                 </li>
                 <li>
-                  <code>filename:&quot;document.pdf&quot;</code> - поиск по имени файла вложения
+                  <code>filename:&quot;document.pdf&quot;</code> - {t('help.filenameField')}
                 </li>
                 <li>
-                  <code>attachment:&quot;текст&quot;</code> - поиск по содержимому вложений
+                  <code>attachment:&quot;{t('help.attachmentExampleValue')}&quot;</code> -{' '}
+                  {t('help.attachmentField')}
                 </li>
               </ul>
             </div>
             <div>
-              <strong>Примеры:</strong>
+              <strong>{t('examplesLabel')}</strong>
               <ul className="list-disc list-inside ml-2 mt-1 space-y-1">
                 <li>
                   <code>from:amazon subject:&quot;order&quot;</code>
@@ -251,11 +261,10 @@ export function SearchBar({
                   <code>has:attachment after:2026-01-01</code>
                 </li>
                 <li>
-                  <code>filename:&quot;invoice&quot;</code> - письма с файлами, содержащими
-                  &quot;invoice&quot;
+                  <code>filename:&quot;invoice&quot;</code> - {t('help.exampleInvoice')}
                 </li>
                 <li>
-                  <code>-folder:spam</code> - исключить папку
+                  <code>-folder:spam</code> - {t('help.exampleExcludeFolder')}
                 </li>
               </ul>
             </div>
@@ -264,11 +273,11 @@ export function SearchBar({
       )}
       {showSaveDialog && (
         <div className="absolute left-0 right-0 top-full z-50 mt-2 rounded-xl border border-border bg-popover p-4 shadow-lg">
-          <h3 className="font-semibold mb-2">Сохранить поисковый запрос</h3>
+          <h3 className="font-semibold mb-2">{t('saveDialog')}</h3>
           <Input
             value={saveName}
             onChange={(e) => setSaveName(e.target.value)}
-            placeholder="Название поиска"
+            placeholder={t('searchNamePlaceholder')}
             className="mb-2 rounded-lg border-border bg-background"
             onKeyDown={(e) => {
               if (e.key === 'Enter' && saveName.trim()) {
@@ -286,7 +295,7 @@ export function SearchBar({
               disabled={!saveName.trim() || saveMutation.isPending}
               className="rounded-xl"
             >
-              Сохранить
+              {t('save')}
             </Button>
             <Button
               variant="outline"
@@ -297,7 +306,7 @@ export function SearchBar({
                 setSaveName('');
               }}
             >
-              Отмена
+              {t('cancel')}
             </Button>
           </div>
         </div>
