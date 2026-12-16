@@ -7,27 +7,16 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { toast } from 'sonner';
 import { Keyboard, Trash2, Edit2 } from 'lucide-react';
+import {
+  fetchHotkeys,
+  isKnownHotkeyAction,
+  type CustomHotkey,
+} from '@/lib/hotkeys';
 
-export interface CustomHotkey {
-  id: string;
-  action: string;
-  keys: string;
-  enabled: boolean;
-}
-
-const DEFAULT_HOTKEYS = [
-  { id: 'compose', keys: 'ctrl+k,cmd+k', enabled: true },
-  { id: 'reply', keys: 'r', enabled: true },
-  { id: 'forward', keys: 'f', enabled: true },
-  { id: 'delete', keys: 'delete,backspace', enabled: true },
-] as const;
+export type { CustomHotkey } from '@/lib/hotkeys';
 
 async function getHotkeys(): Promise<CustomHotkey[]> {
-  const res = await fetch('/api/settings/hotkeys');
-  if (!res.ok) {
-    return [];
-  }
-  return res.json();
+  return fetchHotkeys();
 }
 
 async function saveHotkeys(hotkeys: CustomHotkey[]): Promise<void> {
@@ -53,11 +42,9 @@ export function CustomHotkeysSettings() {
     queryFn: getHotkeys,
   });
 
-  const localizedDefaults: CustomHotkey[] = DEFAULT_HOTKEYS.map((hotkey) => ({
-    ...hotkey,
-    action: t(`actions.${hotkey.id}`),
-  }));
-  const hotkeys = hotkeysOverride ?? (savedHotkeys && savedHotkeys.length > 0 ? savedHotkeys : localizedDefaults);
+  const hotkeys = hotkeysOverride ?? savedHotkeys ?? [];
+  const actionLabel = (hotkey: CustomHotkey) =>
+    isKnownHotkeyAction(hotkey.id) ? t(`actions.${hotkey.id}`) : hotkey.action || hotkey.id;
 
   const saveMutation = useMutation({
     mutationFn: saveHotkeys,
@@ -121,7 +108,7 @@ export function CustomHotkeysSettings() {
                 onChange={() => handleToggle(hotkey.id)}
                 className="h-4 w-4"
               />
-              <span className="font-medium">{hotkey.action}</span>
+              <span className="font-medium">{actionLabel(hotkey)}</span>
               {editingId === hotkey.id ? (
                 <div className="flex items-center gap-2 flex-1">
                   <Input
@@ -151,10 +138,22 @@ export function CustomHotkeysSettings() {
             </div>
             {editingId !== hotkey.id && (
               <div className="flex items-center gap-2">
-                <Button variant="ghost" size="sm" onClick={() => handleEdit(hotkey.id)}>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => handleEdit(hotkey.id)}
+                  aria-label={t('edit')}
+                  title={t('edit')}
+                >
                   <Edit2 className="h-4 w-4" />
                 </Button>
-                <Button variant="ghost" size="sm" onClick={() => handleDelete(hotkey.id)}>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => handleDelete(hotkey.id)}
+                  aria-label={t('delete')}
+                  title={t('delete')}
+                >
                   <Trash2 className="h-4 w-4" />
                 </Button>
               </div>

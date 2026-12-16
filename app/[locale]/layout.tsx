@@ -8,6 +8,7 @@ import { notFound } from 'next/navigation';
 import { routing } from '@/i18n/routing';
 import { getTranslations } from 'next-intl/server';
 import { Providers } from '../providers';
+import { PWAInstallPrompt } from '@/components/pwa-install-prompt';
 import { DEFAULT_ACCENT_HEX } from '@/lib/theme-colors';
 import '../globals.css';
 
@@ -26,8 +27,8 @@ export async function generateMetadata({
   const t = await getTranslations({ locale, namespace: 'layout' });
 
   return {
-    title: 'Mail Client',
-    description: 'Modern web mail client',
+    title: t('metaTitle'),
+    description: t('metaDescription'),
     icons: {
       icon: '/favicon.ico',
       shortcut: '/favicon.ico',
@@ -67,7 +68,7 @@ export default async function LocaleLayout({
         <meta name="theme-color" content={DEFAULT_ACCENT_HEX} />
         <meta name="apple-mobile-web-app-capable" content="yes" />
         <meta name="apple-mobile-web-app-status-bar-style" content="default" />
-        <meta name="apple-mobile-web-app-title" content="Mail" />
+        <meta name="apple-mobile-web-app-title" content={t('appName')} />
         <link rel="apple-touch-icon" href="/icons/mail-icon.png" />
       </head>
       <body className="font-sans">
@@ -80,6 +81,7 @@ export default async function LocaleLayout({
         <NextIntlClientProvider messages={messages}>
           <Providers>
             {children}
+            <PWAInstallPrompt />
           </Providers>
         </NextIntlClientProvider>
         <script

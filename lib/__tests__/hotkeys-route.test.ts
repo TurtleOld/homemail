@@ -122,3 +122,33 @@ describe('/api/settings/hotkeys validation', () => {
     expect(mocks.writeStorage).not.toHaveBeenCalled();
   });
 });
+
+describe('/api/settings/hotkeys configured header', () => {
+  beforeEach(() => {
+    vi.resetAllMocks();
+    mocks.getSession.mockResolvedValue({ accountId: 'account-1' });
+    mocks.writeStorage.mockResolvedValue(undefined);
+  });
+
+  it('marks a missing slot as not configured', async () => {
+    mocks.readStorage.mockImplementation((_key: string, defaultValue: unknown) =>
+      Promise.resolve(defaultValue)
+    );
+
+    const response = await GET();
+
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toEqual([]);
+    expect(response.headers.get('x-hotkeys-configured')).toBe('false');
+  });
+
+  it('marks a saved empty list as configured so defaults do not come back', async () => {
+    mocks.readStorage.mockResolvedValue([]);
+
+    const response = await GET();
+
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toEqual([]);
+    expect(response.headers.get('x-hotkeys-configured')).toBe('true');
+  });
+});

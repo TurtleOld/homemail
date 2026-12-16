@@ -65,6 +65,12 @@ import { useDebounce } from '@/lib/hooks';
 import { FilterQueryParser } from '@/lib/filter-parser';
 import { useSwipeable } from 'react-swipeable';
 import { useHotkeys } from 'react-hotkeys-hook';
+import {
+  activeHotkeyKeys,
+  DEFAULT_HOTKEYS,
+  fetchHotkeys,
+  type CustomHotkey,
+} from '@/lib/hotkeys';
 import { getMailViewport } from '@/lib/mail-responsive';
 import { getLocalizedFolderName } from '@/lib/folder-name';
 import { MAX_BULK_EXPORT_IDS, MAX_BULK_MESSAGE_IDS } from '@/lib/mail-request-limits';
@@ -238,6 +244,12 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
       if (!res.ok) throw new Error('Failed to load labels');
       return res.json();
     },
+  });
+
+  const { data: hotkeys } = useQuery<CustomHotkey[]>({
+    queryKey: ['hotkeys'],
+    queryFn: fetchHotkeys,
+    staleTime: 60 * 1000,
   });
 
   useEffect(() => {
@@ -584,10 +596,6 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
                     window.focus();
                     notification.close();
                   };
-                  if (currentSettings?.notifications?.sound) {
-                    const audio = new Audio('/sounds/notification.mp3');
-                    audio.play().catch(() => {});
-                  }
                 }
               }
             }
@@ -622,15 +630,30 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
           if (reconnectAttempts < maxReconnectAttempts) {
             const delay = baseReconnectDelay * Math.pow(2, reconnectAttempts);
             reconnectAttempts++;
-            reconnectTimeout = setTimeout(() => connect(), delay);
+            if (reconnectTimeout) clearTimeout(reconnectTimeout);
+            reconnectTimeout = setTimeout(() => {
+              reconnectTimeout = null;
+              connect();
+            }, delay);
           }
         }
       };
     };
 
+    const handleOnline = () => {
+      if (reconnectTimeout) {
+        clearTimeout(reconnectTimeout);
+        reconnectTimeout = null;
+      }
+      reconnectAttempts = 0;
+      connect();
+    };
+
     connect();
+    window.addEventListener('online', handleOnline);
 
     return () => {
+      window.removeEventListener('online', handleOnline);
       if (reconnectTimeout) clearTimeout(reconnectTimeout);
       if (invalidateTimeout) clearTimeout(invalidateTimeout);
       if (eventSource) eventSource.close();
@@ -1161,8 +1184,14 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
     custom: <FileText className="h-4 w-4" />,
   };
 
+  const activeHotkeys = hotkeys ?? [];
+  const composeKeys = activeHotkeyKeys(activeHotkeys, 'compose');
+  const deleteKeys = activeHotkeyKeys(activeHotkeys, 'delete');
+  const replyKeys = activeHotkeyKeys(activeHotkeys, 'reply');
+  const forwardKeys = activeHotkeyKeys(activeHotkeys, 'forward');
+
   useHotkeys(
-    'ctrl+k, cmd+k',
+    composeKeys ?? DEFAULT_HOTKEYS[0]!.keys,
     (e) => {
       e.preventDefault();
       if (!composeOpen) {
@@ -1174,7 +1203,7 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
         setComposeOpen(true);
       }
     },
-    { enabled: !isMobile }
+    { enabled: !!composeKeys && !isMobile }
   );
 
   useHotkeys(
@@ -1197,43 +1226,42 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
   );
 
   useHotkeys(
-    'delete, backspace',
+    deleteKeys ?? DEFAULT_HOTKEYS[3]!.keys,
     (e) => {
       if (selectedIds.size > 0 && !composeOpen) {
         e.preventDefault();
         handleBulkAction('delete');
       }
     },
-    { enabled: !isMobile && selectedIds.size > 0 }
+    { enabled: !!deleteKeys && !isMobile && selectedIds.size > 0 }
   );
 
   useHotkeys(
-    'r',
+    replyKeys ?? DEFAULT_HOTKEYS[1]!.keys,
     (e) => {
       if (selectedMessage && !composeOpen) {
         e.preventDefault();
         handleReply();
       }
     },
-    { enabled: !isMobile && !!selectedMessage }
+    { enabled: !!replyKeys && !isMobile && !!selectedMessage }
   );
 
   useHotkeys(
-    'f',
+    forwardKeys ?? DEFAULT_HOTKEYS[2]!.keys,
     (e) => {
       if (selectedMessage && !composeOpen) {
         e.preventDefault();
         handleForward();
       }
     },
-    { enabled: !isMobile && !!selectedMessage }
+    { enabled: !!forwardKeys && !isMobile && !!selectedMessage }
   );
 
   const swipeHandlers = useSwipeable({
     onSwipedRight: () => {
       if (isMobile && selectedMessageId) {
-        setSelectedMessageId(null);
-        setSelectedIds(new Set());
+        navigateToList();
       }
     },
     trackMouse: false,
@@ -1248,7 +1276,7 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
     selectedMessages.length > 0 && selectedMessages.every((message) => message.flags.important);
   const currentFolder = folders.find((folder) => folder.id === selectedFolderId);
   const isInboxFolder = currentFolder?.role === 'inbox';
-  const isSpamFolder = currentFolder?.role === 'spam' || selectedFolderId === 'c';
+  const isSpamFolder = currentFolder?.role === 'spam';
   const inboxFolder = folders.find((folder) => folder.role === 'inbox');
   const isNavigationOverlay = isMobile || isTablet;
   const handleReaderStar = (starred: boolean) => {
@@ -1272,11 +1300,12 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
       flags: { ...message.flags, starred },
     }));
     try {
-      await fetch(`/api/mail/messages/${messageId}/flags`, {
+      const res = await fetch(`/api/mail/messages/${messageId}/flags`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ starred }),
       });
+      if (!res.ok) throw new Error('Failed to update star');
     } catch (error) {
       updateMessageInList(messageId, (message) => ({
         ...message,
@@ -1513,17 +1542,17 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
       aria-label={t('appLabel')}
     >
       {isMobile && (
-        <div className="mail-panel-muted flex items-center gap-2 border-b border-white/80 p-3 md:hidden">
+        <div className="mail-panel-muted flex items-center gap-2 border-b border-border p-3 md:hidden">
           <Button
             variant="ghost"
             size="icon"
             onClick={() => setSidebarOpen(!sidebarOpen)}
-            className="min-h-[44px] min-w-[44px] rounded-2xl bg-white/70 text-slate-700 shadow-sm touch-manipulation hover:mail-hover-surface"
+            className="min-h-[44px] min-w-[44px] rounded-2xl bg-background/70 text-foreground shadow-sm touch-manipulation hover:mail-hover-surface"
             aria-label={t('openMenu')}
           >
             <Menu className="h-6 w-6" />
           </Button>
-          <div className="flex-1 text-slate-900">
+          <div className="flex-1 text-foreground">
             <img src="/icons/mail-icon.png" alt="Mail" className="h-5 w-5 inline mr-2" />
             <span className="text-lg font-bold">Mail</span>
           </div>
@@ -1538,7 +1567,7 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
               setComposerMode('floating');
               setComposeOpen(true);
             }}
-            className="min-h-[44px] min-w-[44px] rounded-2xl bg-white/70 text-slate-700 shadow-sm touch-manipulation hover:mail-hover-surface"
+            className="min-h-[44px] min-w-[44px] rounded-2xl bg-background/70 text-foreground shadow-sm touch-manipulation hover:mail-hover-surface"
             aria-label={t('composeMail')}
           >
             <FileText className="h-6 w-6" />
@@ -1731,6 +1760,7 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
                     conversationView={conversationView}
                     density={settings?.ui?.density || 'comfortable'}
                     groupBy={settings?.ui?.groupBy || 'none'}
+                    folderId={selectedFolderId ?? undefined}
                     toolbarActions={bulkActionsToolbar}
                     onToggleStar={handleToggleStar}
                     onClearSelection={() => {
@@ -1814,14 +1844,14 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
                 {...(isMobile && selectedMessageId ? swipeHandlers : {})}
               >
                 {isMobile && (
-                  <div className="mail-panel-muted flex items-center gap-2 border-b border-white/80 p-3 flex-shrink-0">
+                  <div className="mail-panel-muted flex items-center gap-2 border-b border-border p-3 flex-shrink-0">
                     <Button
                       variant="ghost"
                       size="icon"
                       onClick={() => {
                         navigateToList();
                       }}
-                      className="min-h-[44px] min-w-[44px] rounded-2xl bg-white/70 text-slate-700 shadow-sm touch-manipulation hover:mail-hover-surface"
+                      className="min-h-[44px] min-w-[44px] rounded-2xl bg-background/70 text-foreground shadow-sm touch-manipulation hover:mail-hover-surface"
                       aria-label={t('backToList')}
                     >
                       <ArrowLeft className="h-6 w-6" />
@@ -1892,7 +1922,7 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
           {minimizedDrafts.map((draft) => (
             <div
               key={draft.tabId}
-              className="flex cursor-pointer items-center gap-2 rounded-t-2xl border border-white/80 bg-background/95 px-3 py-2 shadow-lg transition-colors hover:mail-hover-surface"
+              className="flex cursor-pointer items-center gap-2 rounded-t-2xl border border-border bg-background/95 px-3 py-2 shadow-lg transition-colors hover:mail-hover-surface"
               onClick={() => handleRestoreDraft(draft.tabId)}
             >
               <FileText className="h-4 w-4 text-muted-foreground" />

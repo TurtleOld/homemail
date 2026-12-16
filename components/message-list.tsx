@@ -1,7 +1,7 @@
 'use client';
 
 import { useState, useEffect, useCallback, useRef, memo, useMemo } from 'react';
-import { Virtuoso } from 'react-virtuoso';
+import { Virtuoso, type VirtuosoHandle } from 'react-virtuoso';
 import type { MessageListItem, Label } from '@/lib/types';
 import { formatDate, formatExactDateTime } from '@/lib/utils';
 import { useLocaleSettings } from '@/lib/hooks';
@@ -45,6 +45,7 @@ interface MessageListProps {
   density?: 'compact' | 'comfortable' | 'spacious';
   groupBy?: 'none' | 'date' | 'sender';
   toolbarActions?: React.ReactNode;
+  folderId?: string;
 }
 
 async function getLabels(): Promise<Label[]> {
@@ -290,8 +291,10 @@ export function MessageList({
   density = 'comfortable',
   groupBy = 'none',
   toolbarActions,
+  folderId,
 }: MessageListProps) {
   const conversationScrollRef = useRef<HTMLDivElement>(null);
+  const virtuosoRef = useRef<VirtuosoHandle>(null);
   const t = useTranslations('messageList');
   const [focusedIndex, setFocusedIndex] = useState<number | null>(null);
   const [expandedThreads, setExpandedThreads] = useState<Set<string>>(new Set());
@@ -320,14 +323,34 @@ export function MessageList({
   }, [focusedIndex]);
 
   useEffect(() => {
+    setFocusedIndex(null);
+  }, [folderId]);
+
+  useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
+
       if (e.key === 'Escape' && selectedIds.size > 0 && onClearSelection) {
         e.preventDefault();
         onClearSelection();
         return;
       }
 
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) {
+      if (
+        e.target instanceof HTMLInputElement ||
+        e.target instanceof HTMLTextAreaElement ||
+        e.target instanceof HTMLSelectElement
+      ) {
+        return;
+      }
+
+      if (
+        e.target instanceof HTMLElement &&
+        (e.target.isContentEditable ||
+          e.target.closest(
+            'button, a, summary, details, select, [role="button"], [role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"], [role="option"], [role="link"], [role="tab"], [role="checkbox"], [role="radio"], [role="switch"], [contenteditable]:not([contenteditable="false"])'
+          ) !== null)
+      ) {
         return;
       }
 
@@ -335,18 +358,12 @@ export function MessageList({
         e.preventDefault();
         setFocusedIndex((prev) => {
           const next = prev === null ? 0 : Math.min(prev + 1, messagesRef.current.length - 1);
-          if (next < messagesRef.current.length) {
-            onMessageClickRef.current(messagesRef.current[next]);
-          }
           return next;
         });
       } else if (e.key === 'k' && !e.shiftKey && !e.ctrlKey && !e.metaKey) {
         e.preventDefault();
         setFocusedIndex((prev) => {
           const next = prev === null ? messagesRef.current.length - 1 : Math.max(prev - 1, 0);
-          if (next >= 0) {
-            onMessageClickRef.current(messagesRef.current[next]);
-          }
           return next;
         });
       } else if (e.key === 'Enter' || e.key === 'o') {
@@ -367,52 +384,68 @@ export function MessageList({
     }
 
     if (groupBy === 'date') {
-      const groups: Array<{
-        date: string;
-        messages: Array<{ message: MessageListItem; index: number }>;
-      }> = [];
-      const dateMap = new Map<string, Array<{ message: MessageListItem; index: number }>>();
+      const today = new Date();
+      today.setHours(0, 0, 0, 0);
+      const yesterday = new Date(today);
+      yesterday.setDate(yesterday.getDate() - 1);
+      const thisWeek = new Date(today);
+      thisWeek.setDate(thisWeek.getDate() - 7);
+      const specialOrder = [tList('groupToday'), tList('groupYesterday'), tList('groupThisWeek')];
+
+      const dateGroups = new Map<
+        string,
+        {
+          specialIndex: number | null;
+          monthStart: number;
+          messages: Array<{ message: MessageListItem; index: number }>;
+        }
+      >();
 
       messages.forEach((msg, idx) => {
         const date = new Date(msg.date);
-        const today = new Date();
-        today.setHours(0, 0, 0, 0);
-        const yesterday = new Date(today);
-        yesterday.setDate(yesterday.getDate() - 1);
-        const thisWeek = new Date(today);
-        thisWeek.setDate(thisWeek.getDate() - 7);
-
         let groupKey: string;
+        let specialIndex: number | null = null;
+        let monthStart = 0;
         if (date >= today) {
           groupKey = tList('groupToday');
+          specialIndex = 0;
         } else if (date >= yesterday) {
           groupKey = tList('groupYesterday');
+          specialIndex = 1;
         } else if (date >= thisWeek) {
           groupKey = tList('groupThisWeek');
+          specialIndex = 2;
         } else {
           const month = date.toLocaleDateString(undefined, { month: 'long', year: 'numeric' });
           groupKey = month.charAt(0).toUpperCase() + month.slice(1);
+          monthStart = new Date(date.getFullYear(), date.getMonth(), 1).getTime();
         }
 
-        if (!dateMap.has(groupKey)) {
-          dateMap.set(groupKey, []);
+        if (!dateGroups.has(groupKey)) {
+          dateGroups.set(groupKey, { specialIndex, monthStart, messages: [] });
         }
-        dateMap.get(groupKey)!.push({ message: msg, index: idx });
+        dateGroups.get(groupKey)!.messages.push({ message: msg, index: idx });
       });
 
-      return Array.from(dateMap.entries())
-        .sort((a, b) => {
-          const order = [tList('groupToday'), tList('groupYesterday'), tList('groupThisWeek')];
-          const aIdx = order.indexOf(a[0]);
-          const bIdx = order.indexOf(b[0]);
-          if (aIdx !== -1 && bIdx !== -1) return aIdx - bIdx;
-          if (aIdx !== -1) return -1;
-          if (bIdx !== -1) return 1;
-          return a[0].localeCompare(b[0], 'ru');
+      const firstTime = messages.length > 1 ? new Date(messages[0]!.date).getTime() : 0;
+      const lastTime =
+        messages.length > 1 ? new Date(messages[messages.length - 1]!.date).getTime() : 0;
+      const monthsDescending = firstTime >= lastTime;
+
+      return Array.from(dateGroups.entries())
+        .sort(([aKey, a], [bKey, b]) => {
+          if (a.specialIndex !== null || b.specialIndex !== null) {
+            const aOrder = a.specialIndex ?? specialOrder.indexOf(aKey);
+            const bOrder = b.specialIndex ?? specialOrder.indexOf(bKey);
+            if (aOrder !== -1 && bOrder !== -1) return aOrder - bOrder;
+            if (aOrder !== -1) return -1;
+            if (bOrder !== -1) return 1;
+          }
+          return monthsDescending ? b.monthStart - a.monthStart : a.monthStart - b.monthStart;
         })
-        .flatMap(([groupKey, msgs]) => [
+        .flatMap(([groupKey, group]) => [
           { message: null, index: -1, groupHeader: groupKey },
-          ...msgs.map((m) => ({ ...m, groupHeader: null })),
+          ...group.messages.map((m) => ({ ...m, groupHeader: null })),
         ]);
     }
 
@@ -437,6 +470,16 @@ export function MessageList({
 
     return messages.map((msg, idx) => ({ message: msg, index: idx, groupHeader: null }));
   }, [messages, groupBy, tList]);
+
+  useEffect(() => {
+    if (focusedIndex === null) return;
+    const itemIndex = groupedMessages.findIndex(
+      (item) => !item.groupHeader && item.index === focusedIndex
+    );
+    if (itemIndex >= 0) {
+      virtuosoRef.current?.scrollIntoView({ index: itemIndex, behavior: 'smooth' });
+    }
+  }, [focusedIndex, groupedMessages]);
 
   const renderMessage = useCallback(
     (index: number) => {
@@ -653,6 +696,7 @@ export function MessageList({
           <div>{groupedMessages.map((_, index) => renderMessage(index))}</div>
         ) : (
           <Virtuoso
+            ref={virtuosoRef}
             data={groupedMessages}
             totalCount={groupedMessages.length}
             initialTopMostItemIndex={Math.min(
@@ -690,6 +734,7 @@ export function MessageList({
                   isSelectionMode={selectedIds.size > 0}
                   onSelect={onSelect}
                   onMessageClick={onMessageClick}
+                  messageHref={getMessageHref?.(message)}
                   onMessageDoubleClick={onMessageDoubleClick}
                   onToggleStar={onToggleStar}
                   onDragStart={onDragStart}

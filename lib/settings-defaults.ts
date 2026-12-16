@@ -44,6 +44,12 @@ export function getDefaultSettings() {
       sound: false,
       onlyImportant: false,
     },
+    accessibility: {
+      fontSize: 16,
+      highContrast: false,
+      reducedMotion: false,
+      screenReaderMode: false,
+    },
   };
 }
 
@@ -63,5 +69,6 @@ export function withMigrationDefaults(settings: Record<string, any> = {}) {
     locale: { ...defaults.locale, ...settings.locale },
     ui: { ...defaults.ui, ...settings.ui },
     notifications: { ...defaults.notifications, ...settings.notifications },
+    accessibility: { ...defaults.accessibility, ...settings.accessibility },
   };
 }

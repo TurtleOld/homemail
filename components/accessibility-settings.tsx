@@ -8,6 +8,7 @@ import { Input } from '@/components/ui/input';
 import { toast } from 'sonner';
 import { Eye, Type, Keyboard } from 'lucide-react';
 import { useQuery } from '@tanstack/react-query';
+import { applyAccessibilityPreferences } from '@/lib/accessibility';
 
 async function getSettings(): Promise<any> {
   const res = await fetch('/api/settings');
@@ -50,28 +51,12 @@ export function AccessibilitySettings() {
     draft.screenReaderMode ?? settings?.accessibility?.screenReaderMode ?? false;
 
   useEffect(() => {
-    const root = document.documentElement;
-    root.style.setProperty('--font-size-base', `${fontSize}px`);
-
-    if (highContrast) {
-      root.classList.add('high-contrast');
-    } else {
-      root.classList.remove('high-contrast');
-    }
-
-    if (reducedMotion) {
-      root.classList.add('reduced-motion');
-    } else {
-      root.classList.remove('reduced-motion');
-    }
-
-    if (screenReaderMode) {
-      root.setAttribute('aria-live', 'polite');
-      root.setAttribute('role', 'application');
-    } else {
-      root.removeAttribute('aria-live');
-      root.removeAttribute('role');
-    }
+    applyAccessibilityPreferences({
+      fontSize,
+      highContrast,
+      reducedMotion,
+      screenReaderMode,
+    });
   }, [fontSize, highContrast, reducedMotion, screenReaderMode]);
 
   const saveMutation = useMutation({

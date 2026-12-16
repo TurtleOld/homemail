@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { NextIntlClientProvider } from 'next-intl';
+import messages from '@/messages/ru.json';
 import type { ReactNode } from 'react';
 import { MessageTranslator } from '@/components/message-translator';
 
@@ -17,7 +19,9 @@ function renderTranslator(props: { originalText: string; originalHtml?: string }
   });
 
   const wrapper = ({ children }: { children: ReactNode }) => (
-    <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    <NextIntlClientProvider locale="ru" messages={messages}>
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    </NextIntlClientProvider>
   );
 
   return render(<MessageTranslator {...props} />, { wrapper });

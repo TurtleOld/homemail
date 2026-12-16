@@ -97,6 +97,14 @@ const settingsSchema = z.object({
       sound: z.boolean().optional(),
     })
     .optional(),
+  accessibility: z
+    .object({
+      fontSize: z.number().int().min(12).max(24).optional(),
+      highContrast: z.boolean().optional(),
+      reducedMotion: z.boolean().optional(),
+      screenReaderMode: z.boolean().optional(),
+    })
+    .optional(),
 });
 
 type SettingsPatch = z.infer<typeof settingsSchema>;
@@ -138,6 +146,9 @@ function mergeSettings(current: Record<string, any>, patch: SettingsPatch): Reco
     notifications: patch.notifications
       ? { ...current.notifications, ...patch.notifications }
       : current.notifications,
+    accessibility: patch.accessibility
+      ? { ...current.accessibility, ...patch.accessibility }
+      : current.accessibility,
   };
 }
 

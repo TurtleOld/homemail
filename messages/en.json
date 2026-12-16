@@ -79,7 +79,10 @@
     "exportError": "Export failed",
     "exportSuccess": "Exported {count} messages",
     "exportErrorGeneric": "Export error",
-    "importanceError": "Failed to update importance"
+    "importanceError": "Failed to update importance",
+    "metaTitle": "Mail Client",
+    "metaDescription": "Modern web mail client",
+    "appName": "Mail"
   },
   "messageList": {
     "regionLabel": "Message list",
@@ -172,7 +175,9 @@
       "deliveredAt": "Delivered",
       "readAt": "Read",
       "recipients": "Recipients"
-    }
+    },
+    "markReadError": "Could not mark message as read",
+    "flagUpdateError": "Could not update message"
   },
   "messageSource": {
     "returnToMessage": "Return to message",
@@ -254,7 +259,12 @@
     "fileTooLarge": "File \"{filename}\" is too large. Maximum size: {size}MB",
     "tooManyAttachments": "Maximum number of attachments per message: {count}",
     "attachmentsTooLarge": "Attachments total more than {size}MB",
-    "fileReadError": "Error reading file \"{filename}\""
+    "fileReadError": "Error reading file \"{filename}\"",
+    "templateLabel": "Template:",
+    "noTemplate": "No template",
+    "insertTemplate": "Insert template",
+    "templateVariables": "Template variables",
+    "templateVariablePlaceholder": "Value for {name}"
   },
   "sidebar": {
     "openMenu": "Expand menu",
@@ -306,7 +316,29 @@
     "fieldsLabel": "Fields:",
     "examplesLabel": "Examples:",
     "saveDialog": "Save search query",
-    "searchNamePlaceholder": "Search name"
+    "searchNamePlaceholder": "Search name",
+    "slashHint": "Press slash to search",
+    "defaultSearchName": "Search {date}",
+    "save": "Save",
+    "cancel": "Cancel",
+    "saveError": "Failed to save search",
+    "help": {
+      "unread": "unread",
+      "read": "read",
+      "hasAttachment": "with attachments",
+      "starred": "starred",
+      "important": "important",
+      "fromField": "from",
+      "subjectField": "subject",
+      "subjectExampleValue": "text",
+      "afterDate": "after date",
+      "beforeDate": "before date",
+      "filenameField": "search by attachment filename",
+      "attachmentField": "search attachment contents",
+      "attachmentExampleValue": "text",
+      "exampleInvoice": "messages with files containing \"invoice\"",
+      "exampleExcludeFolder": "exclude a folder"
+    }
   },
   "login": {
     "welcomeBack": "Welcome back",
@@ -437,16 +469,44 @@
       "loadErrorDescription": "The mail server or HomeMail storage did not return valid data.",
       "retry": "Try again",
       "syntax": {
-        "addressFields": "Address search fields", "sender": "sender", "recipient": "recipient", "cc": "carbon copy", "bcc": "blind carbon copy",
-        "contentFields": "Content search fields", "subject": "message subject", "body": "message body",
-        "attachments": "Attachments", "hasAttachments": "has attachments", "hasImages": "has images", "hasDocuments": "has documents",
-        "messageStatus": "Message status", "unread": "unread", "read": "read", "starred": "starred", "important": "important",
-        "date": "Date", "afterDate": "after the date", "beforeDate": "before (7 days ago)", "today": "today", "yesterday": "yesterday",
-        "size": "Size", "larger1mb": "larger than 1 MB", "larger500kb": "larger than 500 KB",
-        "operators": "Operators", "wildcard": "wildcard (any characters)", "logicalOr": "logical OR", "negation": "negation (exclude)", "exactMatch": "exact match",
-        "examples": "Examples", "exampleAmazon": "All messages from addresses containing amazon", "exampleDomain": "All messages from the amazon.com domain",
-        "exampleOr": "Messages from Amazon OR eBay", "exampleAttachment": "Messages with attachments larger than 1 MB", "exampleUnread": "Unread messages from the last 7 days",
-        "exampleExclude": "Messages with invoice in the subject, excluding spam", "exampleExact": "Messages from company.com with an exact phrase in the subject",
+        "addressFields": "Address search fields",
+        "sender": "sender",
+        "recipient": "recipient",
+        "cc": "carbon copy",
+        "bcc": "blind carbon copy",
+        "contentFields": "Content search fields",
+        "subject": "message subject",
+        "body": "message body",
+        "attachments": "Attachments",
+        "hasAttachments": "has attachments",
+        "hasImages": "has images",
+        "hasDocuments": "has documents",
+        "messageStatus": "Message status",
+        "unread": "unread",
+        "read": "read",
+        "starred": "starred",
+        "important": "important",
+        "date": "Date",
+        "afterDate": "after the date",
+        "beforeDate": "before (7 days ago)",
+        "today": "today",
+        "yesterday": "yesterday",
+        "size": "Size",
+        "larger1mb": "larger than 1 MB",
+        "larger500kb": "larger than 500 KB",
+        "operators": "Operators",
+        "wildcard": "wildcard (any characters)",
+        "logicalOr": "logical OR",
+        "negation": "negation (exclude)",
+        "exactMatch": "exact match",
+        "examples": "Examples",
+        "exampleAmazon": "All messages from addresses containing amazon",
+        "exampleDomain": "All messages from the amazon.com domain",
+        "exampleOr": "Messages from Amazon OR eBay",
+        "exampleAttachment": "Messages with attachments larger than 1 MB",
+        "exampleUnread": "Unread messages from the last 7 days",
+        "exampleExclude": "Messages with invoice in the subject, excluding spam",
+        "exampleExact": "Messages from company.com with an exact phrase in the subject",
         "tip": "Tip: Use quotes to search for exact phrases containing spaces. Combine conditions to build powerful filtering rules."
       }
     },
@@ -567,7 +627,12 @@
       "updateSuccess": "Folder updated",
       "updateError": "Failed to update folder",
       "deleteSuccess": "Folder deleted",
-      "deleteError": "Failed to delete folder"
+      "deleteError": "Failed to delete folder",
+      "edit": "Edit folder",
+      "delete": "Delete folder",
+      "editTitle": "Edit folder",
+      "parentLabel": "Parent folder",
+      "noParent": "None (top level)"
     },
     "labels": {
       "heading": "Labels",
@@ -834,7 +899,12 @@
     "hotkeys": {
       "heading": "Custom keyboard shortcuts",
       "description": "Assign one or more key combinations to common mail actions.",
-      "actions": { "compose": "New message", "reply": "Reply", "forward": "Forward", "delete": "Delete" },
+      "actions": {
+        "compose": "New message",
+        "reply": "Reply",
+        "forward": "Forward",
+        "delete": "Delete"
+      },
       "save": "Save",
       "cancel": "Cancel",
       "saveSuccess": "Keyboard shortcuts saved",
@@ -844,7 +914,9 @@
       "singleKeys": "Single keys",
       "combinations": "Combinations",
       "alternatives": "Multiple alternatives, separated by commas",
-      "modifiers": "Modifiers"
+      "modifiers": "Modifiers",
+      "edit": "Edit shortcut",
+      "delete": "Delete shortcut"
     },
     "contacts": {
       "emailRequiredLabel": "Email address *",
@@ -917,5 +989,42 @@
     "drafts": "Drafts",
     "trash": "Trash",
     "spam": "Spam"
+  },
+  "attachmentPreview": {
+    "loading": "Loading...",
+    "downloadFile": "Download file",
+    "unsupported": "Preview is not available for this file type",
+    "loadError": "Could not load attachment"
+  },
+  "pwaInstallPrompt": {
+    "title": "Install the app?",
+    "description": "Install Mail Client for quick access and offline use",
+    "install": "Install",
+    "dismiss": "Dismiss install prompt"
+  },
+  "messageTranslator": {
+    "heading": "Message translation",
+    "translating": "Translating...",
+    "translate": "Translate",
+    "showTranslation": "Show translation",
+    "showOriginal": "Show original",
+    "original": "Original",
+    "translation": "Translation",
+    "success": "Message translated",
+    "error": "Translation error",
+    "failed": "Could not translate message",
+    "languages": {
+      "ru": "Русский",
+      "en": "English",
+      "es": "Español",
+      "fr": "Français",
+      "de": "Deutsch",
+      "it": "Italiano",
+      "pt": "Português",
+      "ja": "日本語",
+      "ko": "한국어",
+      "zh": "中文",
+      "ar": "العربية"
+    }
   }
 }

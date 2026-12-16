@@ -549,6 +549,11 @@ function ThemeTab({ initialSettings }: { readonly initialSettings: UserSettings 
     return initialSettings.theme || 'light';
   });
   const [customColors, setCustomColors] = useState(() => initialSettings.customTheme?.colors || {});
+  const [hexInputs, setHexInputs] = useState(() => ({
+    primary: initialSettings.customTheme?.colors?.primary || getActiveAccentHex(),
+    secondary: initialSettings.customTheme?.colors?.secondary || '#64748b',
+    accent: initialSettings.customTheme?.colors?.accent || '#8b5cf6',
+  }));
   const [showCustom, setShowCustom] = useState(false);
 
   const applyTheme = (themeId: UserSettings['theme'], colors?: { primary?: string; secondary?: string; accent?: string }) => {
@@ -622,7 +627,17 @@ function ThemeTab({ initialSettings }: { readonly initialSettings: UserSettings 
   const handleCustomColorChange = (colorType: 'primary' | 'secondary' | 'accent', value: string) => {
     const newColors = { ...customColors, [colorType]: value };
     setCustomColors(newColors);
+    setHexInputs((current) => ({ ...current, [colorType]: value }));
     applyTheme(theme, newColors);
+  };
+
+  const handleHexInputChange = (colorType: 'primary' | 'secondary' | 'accent', value: string) => {
+    setHexInputs((current) => ({ ...current, [colorType]: value }));
+    if (/^#[0-9A-Fa-f]{6}$/.test(value)) {
+      const newColors = { ...customColors, [colorType]: value };
+      setCustomColors(newColors);
+      applyTheme(theme, newColors);
+    }
   };
 
   const handleSaveCustom = () => {
@@ -718,69 +733,57 @@ function ThemeTab({ initialSettings }: { readonly initialSettings: UserSettings 
             {showCustom && (
               <div className="mt-4 space-y-4 p-4 rounded-lg border bg-card">
                 <div>
-                  <label className="text-sm font-medium mb-2 block">{t('primaryColor')}</label>
+                  <label htmlFor="custom-color-primary" className="text-sm font-medium mb-2 block">{t('primaryColor')}</label>
                   <div className="flex items-center gap-2">
                     <input
                       type="color"
-                      value={customColors.primary || getActiveAccentHex()}
+                      value={/^#[0-9A-Fa-f]{6}$/.test(hexInputs.primary) ? hexInputs.primary : (customColors.primary || getActiveAccentHex())}
                       onChange={(e) => handleCustomColorChange('primary', e.target.value)}
                       className="h-10 w-20 rounded border cursor-pointer"
                     />
                     <Input
+                      id="custom-color-primary"
                       type="text"
-                      value={customColors.primary || getActiveAccentHex()}
-                      onChange={(e) => {
-                        const value = e.target.value;
-                        if (/^#[0-9A-Fa-f]{6}$/.test(value)) {
-                          handleCustomColorChange('primary', value);
-                        }
-                      }}
+                      value={hexInputs.primary}
+                      onChange={(e) => handleHexInputChange('primary', e.target.value)}
                       placeholder={DEFAULT_ACCENT_HEX}
                       className="flex-1"
                     />
                   </div>
                 </div>
                 <div>
-                  <label className="text-sm font-medium mb-2 block">{t('secondaryColor')}</label>
+                  <label htmlFor="custom-color-secondary" className="text-sm font-medium mb-2 block">{t('secondaryColor')}</label>
                   <div className="flex items-center gap-2">
                     <input
                       type="color"
-                      value={customColors.secondary || '#64748b'}
+                      value={/^#[0-9A-Fa-f]{6}$/.test(hexInputs.secondary) ? hexInputs.secondary : (customColors.secondary || '#64748b')}
                       onChange={(e) => handleCustomColorChange('secondary', e.target.value)}
                       className="h-10 w-20 rounded border cursor-pointer"
                     />
                     <Input
+                      id="custom-color-secondary"
                       type="text"
-                      value={customColors.secondary || '#64748b'}
-                      onChange={(e) => {
-                        const value = e.target.value;
-                        if (/^#[0-9A-Fa-f]{6}$/.test(value)) {
-                          handleCustomColorChange('secondary', value);
-                        }
-                      }}
+                      value={hexInputs.secondary}
+                      onChange={(e) => handleHexInputChange('secondary', e.target.value)}
                       placeholder="#64748b"
                       className="flex-1"
                     />
                   </div>
                 </div>
                 <div>
-                  <label className="text-sm font-medium mb-2 block">{t('accentColor')}</label>
+                  <label htmlFor="custom-color-accent" className="text-sm font-medium mb-2 block">{t('accentColor')}</label>
                   <div className="flex items-center gap-2">
                     <input
                       type="color"
-                      value={customColors.accent || '#8b5cf6'}
+                      value={/^#[0-9A-Fa-f]{6}$/.test(hexInputs.accent) ? hexInputs.accent : (customColors.accent || '#8b5cf6')}
                       onChange={(e) => handleCustomColorChange('accent', e.target.value)}
                       className="h-10 w-20 rounded border cursor-pointer"
                     />
                     <Input
+                      id="custom-color-accent"
                       type="text"
-                      value={customColors.accent || '#8b5cf6'}
-                      onChange={(e) => {
-                        const value = e.target.value;
-                        if (/^#[0-9A-Fa-f]{6}$/.test(value)) {
-                          handleCustomColorChange('accent', value);
-                        }
-                      }}
+                      value={hexInputs.accent}
+                      onChange={(e) => handleHexInputChange('accent', e.target.value)}
                       placeholder="#8b5cf6"
                       className="flex-1"
                     />
@@ -1995,6 +1998,7 @@ function SieveTab() {
 function FoldersTab() {
   const queryClient = useQueryClient();
   const t = useTranslations('settings.folders');
+  const common = useTranslations('common');
   const tFolderRoles = useTranslations('folderRoles');
   const [newFolderName, setNewFolderName] = useState('');
   const [newFolderParentId, setNewFolderParentId] = useState<string>('');
@@ -2005,6 +2009,29 @@ function FoldersTab() {
     queryKey: ['folders'],
     queryFn: getFolders,
   });
+
+  const descendantIds = useMemo(() => {
+    const collect = (rootId: string) => {
+      const ids = new Set<string>();
+      const queue = [rootId];
+      while (queue.length > 0) {
+        const current = queue.shift()!;
+        for (const folder of folders) {
+          if (folder.parentId === current && !ids.has(folder.id)) {
+            ids.add(folder.id);
+            queue.push(folder.id);
+          }
+        }
+      }
+      return ids;
+    };
+    return editingFolder ? collect(editingFolder.id) : new Set<string>();
+  }, [editingFolder, folders]);
+
+  const parentOptions = useMemo(
+    () => folders.filter((folder) => folder.id !== editingFolder?.id && !descendantIds.has(folder.id)),
+    [descendantIds, editingFolder?.id]
+  );
 
   const organizedFolders = useMemo(() => {
     const folderMap = new Map<string, Folder & { children: Folder[] }>();
@@ -2041,7 +2068,7 @@ function FoldersTab() {
   });
 
   const updateFolderMutation = useMutation({
-    mutationFn: async ({ id, name, parentId }: { id: string; name: string; parentId?: string }) => {
+    mutationFn: async ({ id, name, parentId }: { id: string; name: string; parentId?: string | null }) => {
       const res = await fetch(`/api/mail/folders/${id}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
@@ -2105,7 +2132,7 @@ function FoldersTab() {
     updateFolderMutation.mutate({
       id: editingFolder.id,
       name: editFolderName.trim(),
-      parentId: editFolderParentId || undefined,
+      parentId: editFolderParentId || null,
     });
   };
 
@@ -2131,6 +2158,8 @@ function FoldersTab() {
               variant="ghost"
               size="sm"
               onClick={() => handleEdit(folder)}
+              aria-label={t('edit')}
+              title={t('edit')}
             >
               <Edit2 className="h-4 w-4" />
             </Button>
@@ -2140,6 +2169,8 @@ function FoldersTab() {
                 size="sm"
                 onClick={() => handleDelete(folder.id, folder.name, folder.role)}
                 disabled={deleteMutation.isPending}
+                aria-label={t('delete')}
+                title={t('delete')}
               >
                 <Trash2 className="h-4 w-4" />
               </Button>
@@ -2172,20 +2203,42 @@ function FoldersTab() {
       <div>
         <h2 className="text-xl font-semibold mb-4">{t('heading')}</h2>
         <div className="space-y-4">
-          <div className="flex gap-2">
-            <Input
-              value={newFolderName}
-              onChange={(e) => setNewFolderName(e.target.value)}
-              placeholder={t('namePlaceholder')}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') {
-                  handleCreate();
-                }
-              }}
-            />
-            <Button onClick={handleCreate} disabled={createMutation.isPending}>
-              {createMutation.isPending ? t('creating') : t('create')}
-            </Button>
+          <div className="space-y-2">
+            <div className="flex gap-2">
+              <Input
+                value={newFolderName}
+                onChange={(e) => setNewFolderName(e.target.value)}
+                placeholder={t('namePlaceholder')}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    handleCreate();
+                  }
+                }}
+              />
+              <Button onClick={handleCreate} disabled={createMutation.isPending}>
+                {createMutation.isPending ? t('creating') : t('create')}
+              </Button>
+            </div>
+            {folders.length > 0 && (
+              <div className="space-y-1">
+                <label htmlFor="new-folder-parent" className="text-sm text-muted-foreground">
+                  {t('parentLabel')}
+                </label>
+                <select
+                  id="new-folder-parent"
+                  value={newFolderParentId}
+                  onChange={(e) => setNewFolderParentId(e.target.value)}
+                  className="w-full rounded-md border border-input bg-background px-3 py-2 text-sm"
+                >
+                  <option value="">{t('noParent')}</option>
+                  {folders.map((folder) => (
+                    <option key={folder.id} value={folder.id}>
+                      {getLocalizedFolderName(folder, tFolderRoles)}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
           </div>
 
           {isLoading && <p className="text-sm text-muted-foreground">{t('loading')}</p>}
@@ -2199,6 +2252,75 @@ function FoldersTab() {
           )}
         </div>
       </div>
+
+      <Dialog
+        open={!!editingFolder}
+        onOpenChange={(open) => {
+          if (!open) {
+            setEditingFolder(null);
+            setEditFolderName('');
+            setEditFolderParentId('');
+          }
+        }}
+      >
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>{t('editTitle')}</DialogTitle>
+          </DialogHeader>
+          <div className="space-y-4">
+            <div className="space-y-1">
+              <label htmlFor="edit-folder-name" className="text-sm font-medium">
+                {t('namePlaceholder')}
+              </label>
+              <Input
+                id="edit-folder-name"
+                value={editFolderName}
+                onChange={(e) => setEditFolderName(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    handleSaveEdit();
+                  }
+                }}
+              />
+            </div>
+            {parentOptions.length > 0 && (
+              <div className="space-y-1">
+                <label htmlFor="edit-folder-parent" className="text-sm font-medium">
+                  {t('parentLabel')}
+                </label>
+                <select
+                  id="edit-folder-parent"
+                  value={editFolderParentId}
+                  onChange={(e) => setEditFolderParentId(e.target.value)}
+                  className="w-full rounded-md border border-input bg-background px-3 py-2 text-sm"
+                >
+                  <option value="">{t('noParent')}</option>
+                  {parentOptions.map((folder) => (
+                    <option key={folder.id} value={folder.id}>
+                      {getLocalizedFolderName(folder, tFolderRoles)}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+          </div>
+          <div className="mt-4 flex justify-end gap-2">
+            <Button
+              variant="outline"
+              onClick={() => {
+                setEditingFolder(null);
+                setEditFolderName('');
+                setEditFolderParentId('');
+              }}
+            >
+              {common('cancel')}
+            </Button>
+            <Button onClick={handleSaveEdit} disabled={updateFolderMutation.isPending}>
+              {updateFolderMutation.isPending ? common('saving') : common('save')}
+            </Button>
+          </div>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }
@@ -2267,7 +2389,7 @@ export default function SettingsPage() {
     <div className="mail-app-shell flex min-h-dvh flex-col">
       <header className="mail-panel-muted border-b border-border px-4 py-3">
         <div className="mx-auto flex max-w-[1440px] items-center gap-3">
-          <Button variant="ghost" size="icon" className="max-lg:hidden" onClick={() => router.push(`/${locale}/mail`)} aria-label={shell('backToMail')}>
+          <Button variant="ghost" size="icon" onClick={() => router.push(`/${locale}/mail`)} aria-label={shell('backToMail')}>
             <ArrowLeft className="h-4 w-4" />
           </Button>
           {routeSection && (

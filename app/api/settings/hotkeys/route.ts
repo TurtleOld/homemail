@@ -25,11 +25,18 @@ export async function GET() {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
 
-    const stored = await readStorage<unknown>(`hotkeys:${session.accountId}`, []);
+    const key = `hotkeys:${session.accountId}`;
+    const stored = await readStorage<unknown>(key, []);
+    let configured = Array.isArray(stored);
+    if (configured && (stored as unknown[]).length === 0) {
+      // An empty list is both the missing-slot default and a list the user
+      // cleared, so probe the slot once more to tell those two states apart.
+      const raw = await readStorage<unknown>(key, undefined);
+      configured = raw !== undefined;
+    }
     // Rows saved before the payload was validated must not reach the editor: it
     // resubmits whatever it loaded, and one invalid row would fail the whole save.
-    // A payload saved as something other than a list has no rows at all, and the
-    // editor then shows its own defaults.
+    // A payload saved as something other than a list has no rows at all.
     const hotkeys = Array.isArray(stored)
       ? stored.flatMap((entry) => {
           const parsed = hotkeySchema.safeParse(entry);
@@ -37,7 +44,9 @@ export async function GET() {
         })
       : [];
 
-    return NextResponse.json(hotkeys);
+    return NextResponse.json(hotkeys, {
+      headers: { 'X-Hotkeys-Configured': String(configured) },
+    });
   } catch (error) {
     console.error('Error fetching hotkeys:', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });

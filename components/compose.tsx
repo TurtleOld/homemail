@@ -47,6 +47,11 @@ import {
 } from '@/components/ui/dropdown-menu';
 import { useQuery } from '@tanstack/react-query';
 import { useTranslations } from 'next-intl';
+import {
+  extractTemplateVariables,
+  substituteTemplateVariables,
+  templateBodyToHtml,
+} from '@/lib/email-templates';
 
 export const composeExtensions = [StarterKit.configure({ link: { openOnClick: false } })];
 
@@ -210,6 +215,14 @@ interface Signature {
   context?: 'work' | 'personal' | 'autoReply' | 'general';
 }
 
+interface ComposeEmailTemplate {
+  id: string;
+  name: string;
+  subject: string;
+  body: string;
+  variables?: string[];
+}
+
 interface ComposeProps {
   open: boolean;
   onClose: () => void;
@@ -286,6 +299,7 @@ export function Compose({
   const draftStateRef = useRef({ draftId, to, cc, bcc, showCc, showBcc, subject, attachments });
   const onDraftSavedRef = useRef(onDraftSaved);
   const [selectedTemplateId, setSelectedTemplateId] = useState<string | null>(null);
+  const [templateVariableValues, setTemplateVariableValues] = useState<Record<string, string>>({});
   const [isMinimized, setIsMinimized] = useState(false);
   const [isExpanded, setIsExpanded] = useState(false);
   const [showAdvanced, setShowAdvanced] = useState(false);
@@ -329,7 +343,7 @@ export function Compose({
     });
   }, [open]);
 
-  const { data: templates = [] } = useQuery({
+  const { data: templates = [] } = useQuery<ComposeEmailTemplate[]>({
     queryKey: ['email-templates'],
     queryFn: async () => {
       const res = await fetch('/api/mail/templates');
@@ -337,6 +351,9 @@ export function Compose({
       return res.json();
     },
   });
+  const selectedTemplate =
+    templates.find((template) => template.id === selectedTemplateId) ?? null;
+  const templateVariables = selectedTemplate ? extractTemplateVariables(selectedTemplate) : [];
 
   useEffect(() => {
     if (signatures.length > 0) {
@@ -365,6 +382,8 @@ export function Compose({
     if (!editor || !open) {
       hydratedAttachmentsRef.current = null;
       hydratedRowsRef.current = [];
+      setSelectedTemplateId(null);
+      setTemplateVariableValues({});
       return;
     }
 
@@ -378,6 +397,8 @@ export function Compose({
     }`;
     if (hydratedAttachmentsRef.current === hydrationKey) return;
     hydratedAttachmentsRef.current = hydrationKey;
+    setSelectedTemplateId(null);
+    setTemplateVariableValues({});
 
     tabIdRef.current = tabId ?? `draft_${Date.now()}`;
     sessionIdRef.current += 1;
@@ -477,6 +498,34 @@ export function Compose({
     isDirtyRef.current = true;
     setIsDirty(true);
   }, []);
+
+  const applyTemplate = useCallback(
+    (template: ComposeEmailTemplate, values: Record<string, string>) => {
+      if (!editor) return;
+      setSubject(substituteTemplateVariables(template.subject, values));
+      editor.commands.setContent(
+        templateBodyToHtml(substituteTemplateVariables(template.body, values))
+      );
+      markDirty();
+    },
+    [editor, markDirty]
+  );
+
+  const handleTemplateSelect = (templateId: string) => {
+    if (!templateId) {
+      setSelectedTemplateId(null);
+      setTemplateVariableValues({});
+      return;
+    }
+    const template = templates.find((entry) => entry.id === templateId);
+    if (!template) return;
+    setSelectedTemplateId(templateId);
+    setTemplateVariableValues({});
+  };
+
+  const handleTemplateVariableChange = (name: string, value: string) => {
+    setTemplateVariableValues((current) => ({ ...current, [name]: value }));
+  };
 
   useEffect(() => {
     if (!editor) return;
@@ -767,7 +816,7 @@ export function Compose({
 
       if (!res.ok) {
         const data = await res.json().catch(() => ({}));
-        const errorMessage = data.error || data.details || `Ошибка отправки (${res.status})`;
+        const errorMessage = data.error || data.details || t('sendError');
         console.error('Send error:', errorMessage, data);
         toast.error(errorMessage);
         setSending(false);
@@ -1126,6 +1175,56 @@ export function Compose({
           onChange={(e) => setSubject(e.target.value)}
           className="max-md:text-sm"
         />
+        {templates.length > 0 && (
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <label htmlFor="compose-template" className="text-sm text-muted-foreground max-md:text-xs">
+                {t('templateLabel')}
+              </label>
+              <select
+                id="compose-template"
+                value={selectedTemplateId ?? ''}
+                onChange={(e) => handleTemplateSelect(e.target.value)}
+                className="rounded-md border border-input bg-background px-3 py-2 text-sm max-md:text-xs"
+              >
+                <option value="">{t('noTemplate')}</option>
+                {templates.map((template) => (
+                  <option key={template.id} value={template.id}>
+                    {template.name}
+                  </option>
+                ))}
+              </select>
+              {selectedTemplate && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => applyTemplate(selectedTemplate, templateVariableValues)}
+                  className="max-md:text-xs"
+                >
+                  {t('insertTemplate')}
+                </Button>
+              )}
+            </div>
+            {selectedTemplate && templateVariables.length > 0 && (
+              <div className="space-y-2 rounded-control border border-border bg-surface-subtle p-2">
+                <div className="text-sm font-medium max-md:text-xs">
+                  {t('templateVariables')}
+                </div>
+                {templateVariables.map((variable) => (
+                  <Input
+                    key={variable}
+                    aria-label={variable}
+                    placeholder={t('templateVariablePlaceholder', { name: variable })}
+                    value={templateVariableValues[variable] ?? ''}
+                    onChange={(e) => handleTemplateVariableChange(variable, e.target.value)}
+                    className="max-md:text-sm"
+                  />
+                ))}
+              </div>
+            )}
+          </div>
+        )}
         {signatures.length > 0 && (
           <div className="flex items-center gap-2">
             <span className="text-sm text-muted-foreground">{t('signatureLabel')}</span>
