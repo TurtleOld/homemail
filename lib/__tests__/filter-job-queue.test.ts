@@ -6,15 +6,14 @@ import path from 'node:path';
 describe('filter job queue storage', () => {
   let root: string;
   let dataDir: string;
-  let jobsFile: string;
   let legacyJobsFile: string;
 
   beforeEach(async () => {
     root = await fs.mkdtemp(path.join(os.tmpdir(), 'homemail-filter-jobs-test-'));
     dataDir = path.join(root, 'storage');
-    jobsFile = path.join(dataDir, 'filter-jobs.json');
     legacyJobsFile = path.join(root, 'data', 'filter-jobs.json');
     process.env.DATA_DIR = dataDir;
+    process.env.SESSION_SECRET = 'test-session-secret-at-least-32-characters-long';
     vi.spyOn(process, 'cwd').mockReturnValue(root);
     vi.resetModules();
   });
@@ -25,6 +24,21 @@ describe('filter job queue storage', () => {
     delete process.env.DATA_DIR;
   });
 
+  async function readStoredJobs(): Promise<Array<{ id: string }>> {
+    const { readStorage } = await import('@/lib/storage');
+    return readStorage<Array<{ id: string }>>('filter-jobs', []);
+  }
+
+  async function slotUpdatedAt(key: string): Promise<number> {
+    const { runStorageRead } = await import('@/lib/database');
+    return runStorageRead((db) => {
+      const row = db.prepare('SELECT updated_at FROM storage_slots WHERE key = ?').get(key) as
+        | { updated_at: number }
+        | undefined;
+      return row?.updated_at ?? 0;
+    });
+  }
+
   it('queues both jobs when requests arrive concurrently', async () => {
     const { addJob } = await import('@/lib/filter-job-queue');
 
@@ -33,8 +47,8 @@ describe('filter job queue storage', () => {
       addJob('account-2', 'rule-2'),
     ]);
 
-    const stored = JSON.parse(await fs.readFile(jobsFile, 'utf-8'));
-    expect(stored.map((job: { id: string }) => job.id).sort()).toEqual([first.id, second.id].sort());
+    const stored = await readStoredJobs();
+    expect(stored.map((job) => job.id).sort()).toEqual([first.id, second.id].sort());
   });
 
   it('upserts a job without dropping one queued meanwhile', async () => {
@@ -76,29 +90,25 @@ describe('filter job queue storage', () => {
     expect(dueClaim?.nextRetryAt).toBeUndefined();
   });
 
-  it('leaves the queue file untouched for an unknown job', async () => {
+  it('leaves the queue untouched for an unknown job', async () => {
     const { addJob, updateJob } = await import('@/lib/filter-job-queue');
     await addJob('account-1', 'rule-1');
-    const before = await fs.stat(jobsFile);
+    const before = await slotUpdatedAt('filter-jobs');
 
     await updateJob('missing-job', { status: 'completed' });
 
-    const after = await fs.stat(jobsFile);
-    expect(after.ino).toBe(before.ino);
-    expect(after.mtimeMs).toBe(before.mtimeMs);
+    expect(await slotUpdatedAt('filter-jobs')).toBe(before);
   });
 
-  it('leaves the queue file untouched when there is nothing to clean up', async () => {
+  it('leaves the queue untouched when there is nothing to clean up', async () => {
     const { addJob, markJobCompleted, cleanupOldJobs } = await import('@/lib/filter-job-queue');
     const queued = await addJob('account-1', 'rule-1');
     await markJobCompleted(queued.id);
-    const before = await fs.stat(jobsFile);
+    const before = await slotUpdatedAt('filter-jobs');
 
     await cleanupOldJobs();
 
-    const after = await fs.stat(jobsFile);
-    expect(after.ino).toBe(before.ino);
-    expect(after.mtimeMs).toBe(before.mtimeMs);
+    expect(await slotUpdatedAt('filter-jobs')).toBe(before);
   });
 
   it('picks up a queue left at the pre-DATA_DIR location', async () => {
@@ -116,7 +126,7 @@ describe('filter job queue storage', () => {
           createdAt: createdAt.toISOString(),
         },
       ]),
-      'utf-8'
+      'utf-8',
     );
 
     const { getPendingJobs } = await import('@/lib/filter-job-queue');
@@ -124,30 +134,37 @@ describe('filter job queue storage', () => {
 
     expect(pending).toHaveLength(1);
     expect(pending[0]).toMatchObject({ id: 'legacy-job', createdAt });
-    const migrated = JSON.parse(await fs.readFile(jobsFile, 'utf-8'));
-    expect(migrated.map((job: { id: string }) => job.id)).toEqual(['legacy-job']);
+    const migrated = await readStoredJobs();
+    expect(migrated.map((job) => job.id)).toEqual(['legacy-job']);
+    await expect(fs.access(path.join(dataDir, 'filter-jobs.json'))).rejects.toThrow();
   });
 
   it('throws instead of dropping a queue it cannot read', async () => {
     const corrupt = '[{"id":"job-1"';
-    await fs.mkdir(dataDir, { recursive: true });
-    await fs.writeFile(jobsFile, corrupt, 'utf-8');
+    const { runStorageWrite } = await import('@/lib/database');
+    await runStorageWrite((db) => {
+      db.prepare(
+        'INSERT INTO storage_slots (key, value, encrypted, updated_at) VALUES (?, ?, 0, ?)',
+      ).run('filter-jobs', corrupt, Date.now());
+    });
 
     const { getPendingJobs, addJob } = await import('@/lib/filter-job-queue');
 
     await expect(getPendingJobs()).rejects.toThrow(/filter-jobs/);
     await expect(addJob('account-1', 'rule-1')).rejects.toThrow(/filter-jobs/);
-    expect(await fs.readFile(jobsFile, 'utf-8')).toBe(corrupt);
+    const { readStorage } = await import('@/lib/storage');
+    await expect(readStorage('filter-jobs', null)).rejects.toThrow(/filter-jobs/);
   });
 
-  it('throws instead of skipping a legacy queue of the wrong shape', async () => {
+  it('keeps a legacy queue of the wrong shape in place instead of importing it', async () => {
     await fs.mkdir(path.dirname(legacyJobsFile), { recursive: true });
     await fs.writeFile(legacyJobsFile, '{}', 'utf-8');
 
     const { getPendingJobs } = await import('@/lib/filter-job-queue');
 
-    await expect(getPendingJobs()).rejects.toThrow(/legacy-filter-jobs/);
-    await expect(fs.readFile(jobsFile, 'utf-8')).rejects.toThrow(/ENOENT/);
+    await expect(getPendingJobs()).resolves.toEqual([]);
+    await expect(fs.readFile(legacyJobsFile, 'utf-8')).resolves.toBe('{}');
+    await expect(fs.access(path.join(dataDir, 'filter-jobs.json'))).rejects.toThrow();
   });
 
   it('returns a job abandoned in processing to the queue once its claim expires', async () => {
@@ -168,16 +185,14 @@ describe('filter job queue storage', () => {
     expect(claimed?.status).toBe('processing');
   });
 
-  it('leaves the queue file untouched when no claim has expired', async () => {
+  it('leaves the queue untouched when no claim has expired', async () => {
     const { addJob, claimNextPendingJob, resetStuckProcessingJobs } = await import('@/lib/filter-job-queue');
     await addJob('account-1', 'rule-1');
     await claimNextPendingJob();
-    const before = await fs.stat(jobsFile);
+    const before = await slotUpdatedAt('filter-jobs');
 
     await resetStuckProcessingJobs(new Date(), 60_000);
 
-    const after = await fs.stat(jobsFile);
-    expect(after.ino).toBe(before.ino);
-    expect(after.mtimeMs).toBe(before.mtimeMs);
+    expect(await slotUpdatedAt('filter-jobs')).toBe(before);
   });
 });

@@ -22,45 +22,43 @@ describe('storage file permissions', () => {
     delete process.env.SESSION_SECRET;
   });
 
-  it('creates a file only the owner can read even under a permissive umask', async () => {
-    const { atomicWriteFile } = await import('@/lib/storage');
-    const filePath = path.join(dataDir, 'sessions.json');
+  it('creates the database only for its owner even under a permissive umask', async () => {
+    const { readStorage } = await import('@/lib/storage');
+    await readStorage('settings:account-1', null);
 
-    await atomicWriteFile(filePath, '{"session":"marker"}');
-
-    const stats = await fs.stat(filePath);
+    const stats = await fs.stat(path.join(dataDir, 'homemail.db'));
     expect(stats.mode & 0o777).toBe(0o600);
   });
 
-  it('keeps storage slots owner-only through writeStorage', async () => {
-    const { writeStorage, storageFilePath } = await import('@/lib/storage');
-    const key = 'settings_account-1';
+  it('keeps the database owner-only after storage writes', async () => {
+    const { writeStorage } = await import('@/lib/storage');
 
-    await writeStorage(key, { locale: 'ru' });
+    await writeStorage('settings:account-1', { locale: 'ru' });
 
-    const stats = await fs.stat(storageFilePath(key));
+    const stats = await fs.stat(path.join(dataDir, 'homemail.db'));
     expect(stats.mode & 0o777).toBe(0o600);
   });
 
-  it('keeps encrypted storage slots owner-only through writeEncryptedStorage', async () => {
-    const { writeEncryptedStorage, storageFilePath } = await import('@/lib/storage');
-    const key = 'oauth_tokens';
+  it('keeps the database owner-only after encrypted writes', async () => {
+    const { writeEncryptedStorage } = await import('@/lib/storage');
 
-    await writeEncryptedStorage(key, { accessToken: 'marker' });
+    await writeEncryptedStorage('oauth-tokens', { accessToken: 'marker' });
 
-    const stats = await fs.stat(storageFilePath(key));
+    const stats = await fs.stat(path.join(dataDir, 'homemail.db'));
     expect(stats.mode & 0o777).toBe(0o600);
   });
 
-  it('replaces an existing world-readable slot with an owner-only one', async () => {
-    const { writeStorage, storageFilePath } = await import('@/lib/storage');
-    const key = 'contacts_account-1';
-    const filePath = storageFilePath(key);
-    await fs.writeFile(filePath, '[]', { mode: 0o644 });
+  it('tightens a database left world-readable by an older install', async () => {
+    const { readStorage } = await import('@/lib/storage');
+    await readStorage('settings:account-1', null);
+    const dbPath = path.join(dataDir, 'homemail.db');
+    await fs.chmod(dbPath, 0o644);
+    vi.resetModules();
 
-    await writeStorage(key, [{ id: 'contact-1' }]);
+    const { writeStorage } = await import('@/lib/storage');
+    await writeStorage('settings:account-1', { locale: 'en' });
 
-    const stats = await fs.stat(filePath);
+    const stats = await fs.stat(dbPath);
     expect(stats.mode & 0o777).toBe(0o600);
   });
 });

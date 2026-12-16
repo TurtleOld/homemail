@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSession } from '@/lib/session';
-import { readStorage } from '@/lib/storage';
+import { runStorageRead } from '@/lib/database';
+import { searchContactsIndex } from '@/lib/contacts-index';
 import type { Contact } from '@/lib/types';
 
 export async function GET(request: NextRequest) {
@@ -18,30 +19,11 @@ export async function GET(request: NextRequest) {
       return NextResponse.json([]);
     }
 
-    const contacts = await readStorage<Contact[]>(`contacts:${session.accountId}`, []);
-    const lowerQuery = query.toLowerCase();
+    const contacts = await runStorageRead((db) =>
+      searchContactsIndex(db, session.accountId, query, 10),
+    );
 
-    const filtered = contacts.filter((contact) => {
-      const emailMatch = contact.email.toLowerCase().includes(lowerQuery);
-      const nameMatch = contact.name?.toLowerCase().includes(lowerQuery);
-      return emailMatch || nameMatch;
-    });
-
-    const sorted = filtered.sort((a, b) => {
-      const aEmailMatch = a.email.toLowerCase().startsWith(lowerQuery);
-      const bEmailMatch = b.email.toLowerCase().startsWith(lowerQuery);
-      if (aEmailMatch && !bEmailMatch) return -1;
-      if (!aEmailMatch && bEmailMatch) return 1;
-      
-      const aNameMatch = a.name?.toLowerCase().startsWith(lowerQuery);
-      const bNameMatch = b.name?.toLowerCase().startsWith(lowerQuery);
-      if (aNameMatch && !bNameMatch) return -1;
-      if (!aNameMatch && bNameMatch) return 1;
-      
-      return a.email.localeCompare(b.email);
-    });
-
-    return NextResponse.json(sorted.slice(0, 10));
+    return NextResponse.json(contacts);
   } catch (error) {
     console.error('Error searching contacts:', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });

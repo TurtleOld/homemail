@@ -3,10 +3,9 @@
  * Used during Authorization Code Flow to prevent CSRF and validate PKCE
  *
  * Next.js production runs several worker processes that all read and write the
- * same slot, so every read-modify-write cycle runs under the storage lock from
- * `lib/storage.ts` and the file itself is replaced atomically. Two workers
- * finishing the same callback, or two sign-ins starting at once, therefore
- * cannot drop each other's state.
+ * same slot, so every read-modify-write cycle runs in one SQLite transaction
+ * from `lib/storage.ts`. Two workers finishing the same callback, or two
+ * sign-ins starting at once, therefore cannot drop each other's state.
  */
 
 import {
@@ -15,11 +14,7 @@ import {
   withStorageLock,
 } from './storage';
 
-/**
- * Storage key of the encrypted state slot. It doubles as the lock key: the
- * storage lock is a `.lock` file recorded next to the slot, so the two files
- * stay together and no other collection's key is taken.
- */
+/** Storage key of the encrypted state slot. */
 const STATES_STORAGE_KEY = 'oauth-states';
 
 // States are short-lived (10 minutes max)
@@ -41,7 +36,7 @@ export interface OAuthState {
 }
 
 /**
- * Read the state slot as it is on disk.
+ * Read the state slot from the database.
  *
  * Returns:
  *   Every stored record, expired and consumed ones included, so a mutation can
@@ -120,8 +115,8 @@ export async function storeOAuthState(
  *   True if the state still exists and carries a consumedAt timestamp.
  */
 export async function isStateRecentlyConsumed(state: string): Promise<boolean> {
-  // A pure read needs no lock: writes replace the slot atomically, so a reader
-  // observes either the previous content or the new one, never a partial file.
+  // A pure read needs no lock: SQLite WAL readers observe either the previous
+  // committed content or the new one, never a partial write.
   return liveStates(await readStoredStates()).get(state)?.consumedAt !== undefined;
 }
 

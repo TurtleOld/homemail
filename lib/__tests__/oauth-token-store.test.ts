@@ -12,13 +12,13 @@ const token = (accessToken: string): StoredToken => ({
   issuedAt: Date.now(),
 });
 
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
 describe('OAuth token store', () => {
   let dataDir: string;
-  let tokensFile: string;
 
   beforeEach(async () => {
     dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'homemail-oauth-tokens-test-'));
-    tokensFile = path.join(dataDir, 'oauth_tokens.enc');
     process.env.DATA_DIR = dataDir;
     process.env.SESSION_SECRET = 'test-session-secret-at-least-32-characters-long';
     vi.resetModules();
@@ -31,13 +31,13 @@ describe('OAuth token store', () => {
   });
 
   async function writeTokensFile(tokens: Record<string, StoredToken>): Promise<void> {
-    const { atomicWriteFile, encryptData } = await import('@/lib/storage');
-    await atomicWriteFile(tokensFile, encryptData(JSON.stringify(tokens)));
+    const { writeEncryptedStorage } = await import('@/lib/storage');
+    await writeEncryptedStorage('oauth-tokens', tokens);
   }
 
   async function readTokensFile(): Promise<Record<string, StoredToken>> {
-    const { decryptData } = await import('@/lib/storage');
-    return JSON.parse(decryptData(await fs.readFile(tokensFile, 'utf-8'))!);
+    const { readEncryptedStorage } = await import('@/lib/storage');
+    return readEncryptedStorage<Record<string, StoredToken>>('oauth-tokens', {});
   }
 
   it('picks up a token another worker saved after the cache was filled', async () => {
@@ -91,38 +91,41 @@ describe('OAuth token store', () => {
   });
 
   it('does not delete a token another worker refreshed meanwhile', async () => {
-    vi.useFakeTimers();
-    const issuedAt = Date.now();
-    vi.setSystemTime(issuedAt);
+    await writeTokensFile({
+      'account-1': { ...token('access-1'), expiresAt: Date.now() - 1_000 },
+    });
 
-    try {
-      await writeTokensFile({ 'account-1': { ...token('access-1'), expiresAt: issuedAt + 1_000 } });
+    const { OAuthTokenStore } = await import('@/lib/oauth-token-store');
+    const { withStorageLock, writeEncryptedStorage } = await import('@/lib/storage');
+    const store = new OAuthTokenStore();
 
-      const { OAuthTokenStore } = await import('@/lib/oauth-token-store');
-      const store = new OAuthTokenStore();
-      // Cached while the token was still valid, so no cleanup runs here.
-      await expect(store.getToken('account-1')).resolves.toMatchObject({ accessToken: 'access-1' });
+    let releaseLock!: () => void;
+    let markLocked!: () => void;
+    const lockGate = new Promise<void>((resolve) => {
+      releaseLock = resolve;
+    });
+    const lockHeld = new Promise<void>((resolve) => {
+      markLocked = resolve;
+    });
 
-      // The token expires in this cache while the other worker refreshes it,
-      // between this process's cached read and its locked write.
-      vi.setSystemTime(issuedAt + 2_000);
-      const realOpen = fs.open.bind(fs);
-      let injected = false;
-      vi.spyOn(fs, 'open').mockImplementation(async (...args) => {
-        if (!injected && String(args[0]).endsWith('.lock')) {
-          injected = true;
-          await writeTokensFile({ 'account-1': token('access-2') });
-        }
-        return (realOpen as (...params: typeof args) => ReturnType<typeof fs.open>)(...args);
-      });
+    // Another worker refreshes the token while this process waits to prune the
+    // expired record it read before the refresh.
+    const refresh = withStorageLock('oauth-tokens', async () => {
+      markLocked();
+      await lockGate;
+      await writeEncryptedStorage('oauth-tokens', { 'account-1': token('access-2') });
+    });
+    await lockHeld;
 
-      await expect(store.getToken('account-1')).resolves.toMatchObject({ accessToken: 'access-2' });
-      await expect(readTokensFile()).resolves.toMatchObject({
-        'account-1': { accessToken: 'access-2' },
-      });
-    } finally {
-      vi.useRealTimers();
-    }
+    const reading = store.getToken('account-1');
+    await sleep(20);
+    releaseLock();
+    await refresh;
+
+    await expect(reading).resolves.toMatchObject({ accessToken: 'access-2' });
+    await expect(readTokensFile()).resolves.toMatchObject({
+      'account-1': { accessToken: 'access-2' },
+    });
   });
 
   it('stores a refreshed token while the record it came from is still current', async () => {
@@ -202,12 +205,23 @@ describe('OAuth token store', () => {
 
   it('throws instead of dropping tokens it cannot decrypt', async () => {
     const unreadable = 'not-a-valid-encrypted-payload';
-    await fs.writeFile(tokensFile, unreadable, 'utf-8');
+    const { runStorageWrite } = await import('@/lib/database');
+    await runStorageWrite((db) => {
+      db.prepare(
+        'INSERT INTO storage_slots (key, value, encrypted, updated_at) VALUES (?, ?, 1, ?)',
+      ).run('oauth-tokens', unreadable, Date.now());
+    });
 
     const { OAuthTokenStore } = await import('@/lib/oauth-token-store');
     const store = new OAuthTokenStore();
 
     await expect(store.loadTokens()).rejects.toThrow(/oauth-tokens/);
-    await expect(fs.readFile(tokensFile, 'utf-8')).resolves.toBe(unreadable);
+    const stored = await runStorageWrite((db) => {
+      const row = db.prepare('SELECT value FROM storage_slots WHERE key = ?').get('oauth-tokens') as
+        | { value: string }
+        | undefined;
+      return row?.value;
+    });
+    expect(stored).toBe(unreadable);
   });
 });

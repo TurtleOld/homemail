@@ -1,9 +1,9 @@
 /**
  * The OAuth state slot is shared by every worker process, so its
- * read-modify-write cycles have to be serialized by the storage lock and the
- * file replaced atomically. What these tests pin down: concurrent sign-ins do
- * not lose each other's state, a state is claimed exactly once, and no temp or
- * lock file is left behind.
+ * read-modify-write cycles have to be serialized in one SQLite transaction.
+ * What these tests pin down: concurrent sign-ins do not lose each other's
+ * state, a state is claimed exactly once, and no temp or lock file is left
+ * behind.
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -13,11 +13,9 @@ import path from 'node:path';
 
 describe('OAuth state store', () => {
   let dataDir: string;
-  let statesFile: string;
 
   beforeEach(async () => {
     dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'homemail-oauth-states-test-'));
-    statesFile = path.join(dataDir, 'oauth-states.json');
     process.env.DATA_DIR = dataDir;
     process.env.SESSION_SECRET = 'test-session-secret-at-least-32-characters-long';
     vi.resetModules();
@@ -99,16 +97,22 @@ describe('OAuth state store', () => {
     const entries = await fs.readdir(dataDir);
     expect(entries.filter((entry) => entry.includes('.tmp.'))).toEqual([]);
     expect(entries.filter((entry) => entry.endsWith('.lock'))).toEqual([]);
+    expect(entries).toContain('homemail.db');
+    expect(entries).not.toContain('oauth-states.json');
   });
 
-  it('stores the states in the slot the storage lock protects', async () => {
-    const { storageFilePath } = await import('@/lib/storage');
-    const { storeOAuthState } = await import('@/lib/oauth-state-store');
+  it('stores the states encrypted in the oauth-states slot', async () => {
+    const { storeOAuthState, consumeOAuthState } = await import('@/lib/oauth-state-store');
 
     await storeOAuthState('state-1', 'verifier-1');
 
-    await expect(fs.readFile(statesFile, 'utf-8')).resolves.not.toHaveLength(0);
-    expect(storageFilePath('oauth-states')).toBe(statesFile);
+    const { readEncryptedStorage } = await import('@/lib/storage');
+    await expect(readEncryptedStorage('oauth-states', {})).resolves.toMatchObject({
+      'state-1': { codeVerifier: 'verifier-1' },
+    });
+    await expect(consumeOAuthState('state-1')).resolves.toMatchObject({
+      codeVerifier: 'verifier-1',
+    });
   });
 
   it('prunes expired states on cleanup', async () => {

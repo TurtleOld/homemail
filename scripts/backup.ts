@@ -4,6 +4,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import Database from 'better-sqlite3';
 
 const execFileAsync = promisify(execFile);
 
@@ -14,13 +15,19 @@ const BACKUP_RETENTION_DAYS = parseInt(process.env.BACKUP_RETENTION_DAYS || '30'
 const ALGORITHM = 'aes-256-gcm';
 const IV_LENGTH = 16;
 const TAG_LENGTH = 16;
+const SALT_LENGTH = 16;
 const MIN_ENCRYPTION_KEY_LENGTH = 32;
+const DATABASE_FILENAME = 'homemail.db';
+
+/** Prefix of the archive format that carries a per-archive key salt. */
+const BACKUP_MAGIC = Buffer.from('HOMEMAIL-BACKUP-V2\n', 'utf8');
 
 /**
  * Files that are rebuilt on every start or whose stale copy is harmful after a
- * restore: atomic-write leftovers, process locks and health probes.
+ * restore: atomic-write leftovers, process locks, SQLite sidecars and health
+ * probes.
  */
-const TRANSIENT_FILE_PATTERN = /(\.tmp\.|\.tmp$|\.lock$|^\.health-check|^restore-temp\.tar\.gz$)/;
+const TRANSIENT_FILE_PATTERN = /(\.tmp\.|\.tmp$|\.lock$|-wal$|-shm$|-journal$|^\.health-check|^restore-temp\.tar\.gz$)/;
 
 /**
  * Data files of removed features that a new archive must not carry.
@@ -31,7 +38,7 @@ const TRANSIENT_FILE_PATTERN = /(\.tmp\.|\.tmp$|\.lock$|^\.health-check|^restore
  */
 const OBSOLETE_DATA_FILES = new Set(['credentials.enc']);
 
-function getEncryptionKey(): Buffer {
+function getEncryptionSecret(): string {
   const secret = process.env.BACKUP_ENCRYPTION_KEY || process.env.SESSION_SECRET;
   if (!secret) {
     throw new Error('BACKUP_ENCRYPTION_KEY or SESSION_SECRET is required to encrypt backups');
@@ -39,17 +46,20 @@ function getEncryptionKey(): Buffer {
   if (secret.length < MIN_ENCRYPTION_KEY_LENGTH) {
     throw new Error(`Backup encryption key must be at least ${MIN_ENCRYPTION_KEY_LENGTH} characters long`);
   }
-  return crypto.scryptSync(secret, 'backup-salt', 32);
+  return secret;
 }
 
-async function encryptBackup(data: Buffer, key: Buffer): Promise<Buffer> {
+async function encryptBackup(data: Buffer, secret: string): Promise<Buffer> {
+  // A fresh salt per archive keeps precomputed tables useless across backups.
+  const salt = crypto.randomBytes(SALT_LENGTH);
+  const key = crypto.scryptSync(secret, salt, 32);
   const iv = crypto.randomBytes(IV_LENGTH);
   const cipher = crypto.createCipheriv(ALGORITHM, key, iv);
 
   const encrypted = Buffer.concat([cipher.update(data), cipher.final()]);
   const tag = cipher.getAuthTag();
 
-  return Buffer.concat([iv, tag, encrypted]);
+  return Buffer.concat([BACKUP_MAGIC, salt, iv, tag, encrypted]);
 }
 
 async function ensureBackupDir(): Promise<void> {
@@ -64,11 +74,11 @@ async function ensureBackupDir(): Promise<void> {
 /**
  * Lists the top-level entries of the data directory that belong in a backup.
  *
- * The data directory holds every persistent HomeMail file: sessions,
- * settings, contacts, groups, templates, labels, rules, OAuth tokens, the send
- * queue and the stored mail state. Everything is included, so new files are
- * covered without editing this list. The backup directory itself, transient
- * files and the stores of removed features are skipped.
+ * The data directory holds every persistent HomeMail file: the SQLite database,
+ * security logs and any not-yet-migrated legacy JSON files. The backup
+ * directory itself, transient files and the stores of removed features are
+ * skipped. The database is copied through a consistent SQLite snapshot by
+ * `createBackup`, never as a raw file with its WAL sidecars.
  *
  * Args:
  *   dataDir: Directory that holds the HomeMail data files.
@@ -104,6 +114,27 @@ export async function listBackupEntries(dataDir: string, backupDir: string): Pro
 }
 
 /**
+ * Write a consistent snapshot of a live SQLite database into the staging tree.
+ *
+ * `VACUUM INTO` reads committed data including frames that still live in the
+ * WAL file, so the snapshot does not need to copy or checkpoint the sidecars.
+ *
+ * Args:
+ *   sourcePath: Live HomeMail database.
+ *   destinationPath: File to create inside the backup staging directory.
+ */
+function snapshotDatabase(sourcePath: string, destinationPath: string): void {
+  const db = new Database(sourcePath);
+  try {
+    db.pragma('busy_timeout = 5000');
+    const escaped = destinationPath.replace(/'/g, "''");
+    db.exec(`VACUUM INTO '${escaped}'`);
+  } finally {
+    db.close();
+  }
+}
+
+/**
  * Creates an encrypted archive of HomeMail's persistent data.
  *
  * Only the local `DATA_DIR` is covered. Mailboxes, Sieve scripts and OAuth
@@ -114,7 +145,7 @@ export async function listBackupEntries(dataDir: string, backupDir: string): Pro
  *   Path of the encrypted backup, or an empty string when no data exists.
  */
 async function createBackup(): Promise<string> {
-  const key = getEncryptionKey();
+  const secret = getEncryptionSecret();
   await ensureBackupDir();
 
   const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
@@ -123,21 +154,36 @@ async function createBackup(): Promise<string> {
 
   const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'homemail-backup-'));
   const tempArchivePath = path.join(tempDir, 'backup.tar.gz');
+  const stagingDir = path.join(tempDir, 'staging');
 
   try {
     const entries = await listBackupEntries(DATA_DIR, BACKUP_DIR);
-
     if (entries.length === 0) {
       console.log('No files to backup');
       return '';
     }
 
+    await fs.mkdir(stagingDir, { mode: 0o700 });
+    const stagedEntries: string[] = [];
+
+    for (const entry of entries) {
+      const source = path.join(DATA_DIR, entry);
+      const destination = path.join(stagingDir, entry);
+      if (entry === DATABASE_FILENAME) {
+        snapshotDatabase(source, destination);
+        await fs.chmod(destination, 0o600);
+      } else {
+        await fs.cp(source, destination, { recursive: true });
+      }
+      stagedEntries.push(entry);
+    }
+
     // Prefixing with ./ keeps tar from reading an entry name as an option.
-    const archiveEntries = entries.map((entry) => `./${entry}`);
-    await execFileAsync('tar', ['-czf', tempArchivePath, '-C', DATA_DIR, ...archiveEntries]);
+    const archiveEntries = stagedEntries.map((entry) => `./${entry}`);
+    await execFileAsync('tar', ['-czf', tempArchivePath, '-C', stagingDir, ...archiveEntries]);
 
     const backupData = await fs.readFile(tempArchivePath);
-    const encryptedData = await encryptBackup(backupData, key);
+    const encryptedData = await encryptBackup(backupData, secret);
 
     // Written through a temp file and renamed: the archive carries every secret
     // of the instance, so it must never exist with a umask-derived mode nor be

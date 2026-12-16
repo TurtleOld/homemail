@@ -2,6 +2,10 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getSession } from '@/lib/session';
 import { readStorage, writeStorage } from '@/lib/storage';
 import { getAccountSettings, setAccountSettings } from '@/lib/settings-store';
+import { loadRules, saveRules } from '@/lib/filter-rules-store';
+import { loadFilters, saveFilters } from '@/lib/filters-store';
+import type { AutoSortRule, EmailSubscription, SavedFilter } from '@/lib/types';
+import { storedAutoSortRuleSchema } from '@/lib/auto-sort-rule-schema';
 import { strToU8, zipSync } from 'fflate';
 import { z } from 'zod';
 import { logger } from '@/lib/logger';
@@ -49,6 +53,30 @@ const ContactGroupSchema = z.object({
   name: z.string().max(512),
 }).passthrough();
 
+const SavedFilterSchema = z
+  .object({
+    id: z.string().min(1).max(256),
+    name: z.string().max(256),
+    query: z.string().max(4096),
+  })
+  .passthrough();
+
+const SubscriptionSchema = z
+  .object({
+    id: z.string().min(1).max(256),
+    senderEmail: z.string().email().optional(),
+  })
+  .passthrough();
+
+const HotkeySchema = z
+  .object({
+    id: z.string().min(1).max(256),
+    action: z.string().max(256),
+    keys: z.string().max(256),
+    enabled: z.boolean(),
+  })
+  .passthrough();
+
 const BackupMetadataSchema = z.object({
   accountId: z.string().min(1).max(256),
   backupDate: z.string(),
@@ -77,6 +105,16 @@ const RESTORE_SLOTS: RestoreSlot<any>[] = [
   },
   { filename: 'emailTemplates.json', schema: z.array(EmailTemplateSchema), restore: (id, value) => writeStorage(`emailTemplates:${id}`, value) },
   { filename: 'contactGroups.json',  schema: z.array(ContactGroupSchema),  restore: (id, value) => writeStorage(`contactGroups:${id}`, value) },
+  { filename: 'autoSortRules.json',  schema: z.array(storedAutoSortRuleSchema), restore: (id, value) => saveRules(id, value as AutoSortRule[]) },
+  { filename: 'savedFilters.json',   schema: z.array(SavedFilterSchema),   restore: (id, value) => saveFilters(id, value as SavedFilter[]) },
+  { filename: 'subscriptions.json',  schema: z.array(SubscriptionSchema),  restore: (id, value) => writeStorage(`subscriptions:${id}`, value as EmailSubscription[]) },
+  {
+    filename: 'hotkeys.json',
+    schema: z.array(HotkeySchema).nullable(),
+    restore: async (id, value) => {
+      if (value !== null) await writeStorage(`hotkeys:${id}`, value);
+    },
+  },
 ];
 
 // ─── GET: create backup ───────────────────────────────────────────────────────
@@ -95,20 +133,31 @@ export async function GET() {
     const settings      = await getAccountSettings(session.accountId);
     const emailTemplates = await readStorage<unknown[]>(`emailTemplates:${session.accountId}`, []);
     const contactGroups = await readStorage<unknown[]>(`contactGroups:${session.accountId}`, []);
+    const autoSortRules = await loadRules(session.accountId);
+    const savedFilters  = await loadFilters(session.accountId);
+    const subscriptions = await readStorage<unknown[]>(`subscriptions:${session.accountId}`, []);
+    const hotkeys       = await readStorage<unknown>(`hotkeys:${session.accountId}`, undefined);
 
-    const zipBuffer = zipSync({
+    const files: Record<string, Uint8Array> = {
       'contacts.json':       strToU8(JSON.stringify(contacts, null, 2)),
       'labels.json':         strToU8(JSON.stringify(labels, null, 2)),
       'messageLabels.json':  strToU8(JSON.stringify(messageLabels, null, 2)),
       'settings.json':       strToU8(JSON.stringify(settings, null, 2)),
       'emailTemplates.json': strToU8(JSON.stringify(emailTemplates, null, 2)),
       'contactGroups.json':  strToU8(JSON.stringify(contactGroups, null, 2)),
+      'autoSortRules.json':  strToU8(JSON.stringify(autoSortRules, null, 2)),
+      'savedFilters.json':   strToU8(JSON.stringify(savedFilters, null, 2)),
+      'subscriptions.json':  strToU8(JSON.stringify(subscriptions, null, 2)),
       'backup-metadata.json': strToU8(JSON.stringify({
         accountId: session.accountId,
         backupDate: new Date().toISOString(),
         version: '1.0',
       }, null, 2)),
-    });
+    };
+    if (hotkeys !== undefined) {
+      files['hotkeys.json'] = strToU8(JSON.stringify(hotkeys, null, 2));
+    }
+    const zipBuffer = zipSync(files);
     const filename = `backup_${Date.now()}.zip`;
 
     return new NextResponse(new Uint8Array(zipBuffer), {

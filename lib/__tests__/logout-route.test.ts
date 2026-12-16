@@ -1,14 +1,11 @@
 import fs from 'node:fs/promises';
-import path from 'node:path';
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { NextRequest } from 'next/server';
 
 const mocks = vi.hoisted(() => {
-  // Must be set before any module (in particular lib/storage) is imported,
-  // because DATA_DIR is resolved at import time.
-  // No imports available in vi.hoisted, so the path is assembled by hand.
   const dataDir = `${process.env.TMPDIR || '/tmp'}/homemail-logout-test-${process.pid}-${Date.now()}`;
   process.env.DATA_DIR = dataDir;
+  process.env.SESSION_SECRET = 'test-session-secret-at-least-32-characters-long';
 
   return {
     dataDir,
@@ -81,8 +78,20 @@ function sessionData(sessionId: string) {
   };
 }
 
-async function readSessionsFile(): Promise<Record<string, unknown>> {
-  return JSON.parse(await fs.readFile(path.join(mocks.dataDir, 'sessions.json'), 'utf-8'));
+async function seedSessions(sessions: Record<string, ReturnType<typeof storedSession>>): Promise<void> {
+  const { runStorageWrite } = await import('@/lib/database');
+  const { saveSession } = await import('@/lib/storage');
+  await runStorageWrite((db) => {
+    db.prepare('DELETE FROM sessions').run();
+  });
+  for (const session of Object.values(sessions)) {
+    await saveSession(session);
+  }
+}
+
+async function readStoredSessions(): Promise<Record<string, unknown>> {
+  const { loadSessions } = await import('@/lib/storage');
+  return Object.fromEntries(await loadSessions());
 }
 
 describe('POST /api/auth/logout', () => {
@@ -100,10 +109,8 @@ describe('POST /api/auth/logout', () => {
     // The real lib/session.deleteSession clears the cookie and removes the
     // stored record; only the storage side is observable here.
     mocks.deleteSession.mockImplementation(async () => {
-      const file = path.join(mocks.dataDir, 'sessions.json');
-      const sessions = JSON.parse(await fs.readFile(file, 'utf-8').catch(() => '{}'));
-      delete sessions[mocks.currentSessionId];
-      await fs.writeFile(file, JSON.stringify(sessions));
+      const { deleteSession } = await import('@/lib/storage');
+      await deleteSession(mocks.currentSessionId);
     });
     mocks.getToken.mockResolvedValue({
       accountId: ACCOUNT_ID,
@@ -118,14 +125,10 @@ describe('POST /api/auth/logout', () => {
   });
 
   it('keeps the shared OAuth token until the last session of the account logs out', async () => {
-    await fs.mkdir(mocks.dataDir, { recursive: true });
-    await fs.writeFile(
-      path.join(mocks.dataDir, 'sessions.json'),
-      JSON.stringify({
-        sess_first: storedSession('sess_first'),
-        sess_second: storedSession('sess_second'),
-      })
-    );
+    await seedSessions({
+      sess_first: storedSession('sess_first'),
+      sess_second: storedSession('sess_second'),
+    });
 
     mocks.getSession.mockResolvedValueOnce(sessionData('sess_first'));
     const firstResponse = await POST(logoutRequest());
@@ -134,7 +137,7 @@ describe('POST /api/auth/logout', () => {
     // The second device still holds a session, so the account token must survive.
     expect(mocks.revokeToken).not.toHaveBeenCalled();
     expect(mocks.deleteTokenIfMatches).not.toHaveBeenCalled();
-    expect(Object.keys(await readSessionsFile())).toEqual(['sess_second']);
+    expect(Object.keys(await readStoredSessions())).toEqual(['sess_second']);
     mocks.getSession.mockResolvedValueOnce(sessionData('sess_second'));
     const secondResponse = await POST(logoutRequest());
 
@@ -150,15 +153,11 @@ describe('POST /api/auth/logout', () => {
     // The check, the read and the deletion run under the lock shared with
     // token refresh, so a refresh cannot store the token again afterwards.
     expect(mocks.withAccountTokenLock).toHaveBeenCalledWith(ACCOUNT_ID, expect.any(Function));
-    expect(await readSessionsFile()).toEqual({});
+    expect(await readStoredSessions()).toEqual({});
   });
 
   it('skips revocation when no token is stored', async () => {
-    await fs.mkdir(mocks.dataDir, { recursive: true });
-    await fs.writeFile(
-      path.join(mocks.dataDir, 'sessions.json'),
-      JSON.stringify({ sess_only: storedSession('sess_only') })
-    );
+    await seedSessions({ sess_only: storedSession('sess_only') });
     mocks.getSession.mockResolvedValueOnce(sessionData('sess_only'));
     mocks.getToken.mockResolvedValue(null);
 
@@ -170,11 +169,7 @@ describe('POST /api/auth/logout', () => {
   });
 
   it('keeps the session when the account lock cannot be taken', async () => {
-    await fs.mkdir(mocks.dataDir, { recursive: true });
-    await fs.writeFile(
-      path.join(mocks.dataDir, 'sessions.json'),
-      JSON.stringify({ sess_only: storedSession('sess_only') })
-    );
+    await seedSessions({ sess_only: storedSession('sess_only') });
     mocks.getSession.mockResolvedValueOnce(sessionData('sess_only'));
     mocks.withAccountTokenLock.mockRejectedValueOnce(new Error('storage lock timeout'));
 
@@ -184,20 +179,16 @@ describe('POST /api/auth/logout', () => {
     // retry instead of being half signed out.
     expect(response.status).toBe(503);
     expect(mocks.deleteSession).not.toHaveBeenCalled();
-    expect(Object.keys(await readSessionsFile())).toEqual(['sess_only']);
+    expect(Object.keys(await readStoredSessions())).toEqual(['sess_only']);
     expect(mocks.deleteTokenIfMatches).not.toHaveBeenCalled();
   });
 
   it('drops the token when the other session expired after the cache was loaded', async () => {
-    await fs.mkdir(mocks.dataDir, { recursive: true });
     const now = Date.now();
-    await fs.writeFile(
-      path.join(mocks.dataDir, 'sessions.json'),
-      JSON.stringify({
-        sess_current: { ...storedSession('sess_current'), expiresAt: now + 10 * HOUR },
-        sess_other: { ...storedSession('sess_other'), expiresAt: now + HOUR },
-      })
-    );
+    await seedSessions({
+      sess_current: { ...storedSession('sess_current'), expiresAt: now + 10 * HOUR },
+      sess_other: { ...storedSession('sess_other'), expiresAt: now + HOUR },
+    });
 
     // Both sessions are live when the cache is filled.
     const { loadSessions } = await import('@/lib/storage');
@@ -225,9 +216,8 @@ describe('POST /api/auth/logout', () => {
   });
 
   it('skips revocation when another sign-out already removed the session', async () => {
-    await fs.mkdir(mocks.dataDir, { recursive: true });
     // The cookie outlived its stored record, as after a repeated sign-out.
-    await fs.writeFile(path.join(mocks.dataDir, 'sessions.json'), '{}');
+    await seedSessions({});
     mocks.getSession.mockResolvedValueOnce(sessionData('sess_gone'));
 
     const response = await POST(logoutRequest());
@@ -241,11 +231,7 @@ describe('POST /api/auth/logout', () => {
   });
 
   it('keeps the session when the token cleanup fails before it', async () => {
-    await fs.mkdir(mocks.dataDir, { recursive: true });
-    await fs.writeFile(
-      path.join(mocks.dataDir, 'sessions.json'),
-      JSON.stringify({ sess_only: storedSession('sess_only') })
-    );
+    await seedSessions({ sess_only: storedSession('sess_only') });
     mocks.getSession.mockResolvedValueOnce(sessionData('sess_only'));
     mocks.deleteTokenIfMatches.mockRejectedValueOnce(new Error('token store unavailable'));
 
@@ -255,7 +241,7 @@ describe('POST /api/auth/logout', () => {
     // place and the sign-out can simply be retried.
     expect(response.status).toBe(503);
     expect(mocks.deleteSession).not.toHaveBeenCalled();
-    expect(Object.keys(await readSessionsFile())).toEqual(['sess_only']);
+    expect(Object.keys(await readStoredSessions())).toEqual(['sess_only']);
   });
 
   it('rejects a sign-out requested from another site', async () => {

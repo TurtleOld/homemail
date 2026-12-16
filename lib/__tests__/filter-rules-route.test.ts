@@ -47,12 +47,11 @@ function rule(name: string) {
 
 describe('/api/mail/filters/rules storage', () => {
   let root: string;
-  let rulesFile: string;
 
   beforeEach(async () => {
     root = await fs.mkdtemp(path.join(os.tmpdir(), 'homemail-rules-route-test-'));
-    rulesFile = path.join(root, 'storage', 'filter-rules.json');
     process.env.DATA_DIR = path.join(root, 'storage');
+    process.env.SESSION_SECRET = 'test-session-secret-at-least-32-characters-long';
     vi.spyOn(process, 'cwd').mockReturnValue(root);
     vi.resetModules();
     mocks.getSession.mockResolvedValue({ accountId: ACCOUNT_ID });
@@ -75,8 +74,9 @@ describe('/api/mail/filters/rules storage', () => {
     ]);
 
     expect(responses.map((response) => response.status)).toEqual([200, 200]);
-    const stored = JSON.parse(await fs.readFile(rulesFile, 'utf-8'));
-    expect(stored[ACCOUNT_ID].map((saved: { name: string }) => saved.name).sort()).toEqual([
+    const { readStorage } = await import('@/lib/storage');
+    const stored = await readStorage<Record<string, Array<{ name: string }>>>('filter-rules', {});
+    expect(stored[ACCOUNT_ID].map((saved) => saved.name).sort()).toEqual([
       'First',
       'Second',
     ]);
@@ -100,7 +100,8 @@ describe('/api/mail/filters/rules storage', () => {
     const update = await route.POST(post({ ...rule('Nope'), id: 'missing' }));
     expect(update.status).toBe(404);
     expect(await route.DELETE(remove('missing'))).toHaveProperty('status', 404);
-    await expect(fs.readFile(rulesFile, 'utf-8')).rejects.toThrow(/ENOENT/);
+    const { hasStorageSlot } = await import('@/lib/storage');
+    await expect(hasStorageSlot('filter-rules')).resolves.toBe(false);
   });
 
   it('rejects a rule with a malformed condition', async () => {
@@ -118,7 +119,8 @@ describe('/api/mail/filters/rules storage', () => {
 
     expect(response.status).toBe(400);
     expect(mocks.addJob).not.toHaveBeenCalled();
-    await expect(fs.readFile(rulesFile, 'utf-8')).rejects.toThrow(/ENOENT/);
+    const { hasStorageSlot } = await import('@/lib/storage');
+    await expect(hasStorageSlot('filter-rules')).resolves.toBe(false);
   });
 
   it('rejects a rule with an unknown action type', async () => {
