@@ -30,6 +30,10 @@ export const RATE_LIMITS: Record<string, RateLimitConfig> = {
     max: parseInt(process.env.RATE_LIMIT_API_MAX || '100', 10),
     window: parseInt(process.env.RATE_LIMIT_API_WINDOW || '60000', 10),
   },
+  auto_sort_run: {
+    max: parseInt(process.env.RATE_LIMIT_AUTO_SORT_RUN_MAX || '5', 10),
+    window: parseInt(process.env.RATE_LIMIT_AUTO_SORT_RUN_WINDOW || '60000', 10),
+  },
   default: {
     max: parseInt(process.env.RATE_LIMIT_DEFAULT_MAX || '100', 10),
     window: parseInt(process.env.RATE_LIMIT_DEFAULT_WINDOW || '60000', 10),

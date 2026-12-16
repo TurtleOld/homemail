@@ -8,6 +8,7 @@ export default async function SettingsCapabilityFixture({
 }: {
   params: Promise<{ screen: string }>;
 }) {
+  if (process.env.NODE_ENV === 'production') notFound();
   const { screen } = await params;
   if (!isSettingsSectionId(screen)) notFound();
 

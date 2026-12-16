@@ -59,6 +59,9 @@ data/sessions.json
 # Encrypted stores (OAuth tokens, PKCE state)
 data/*.enc
 
+# Security logs contain client IPs and email addresses
+data/security-logs/
+
 # Settings
 .settings.json
 data/.settings.json

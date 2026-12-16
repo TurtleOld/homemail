@@ -104,6 +104,14 @@ export async function middleware(request: NextRequest) {
   // Determine locale for page routes
   const locale = getLocaleFromPath(pathname);
 
+  // Visual-regression fixtures are development-only helpers.
+  if (
+    process.env.NODE_ENV === 'production' &&
+    pathname.match(/^\/(ru|en)\/visual-regression(\/|$)/)
+  ) {
+    return new NextResponse('Not Found', { status: 404 });
+  }
+
   // Routes under /[locale]/mail require auth
   if (pathname.match(/^\/(ru|en)\/mail/)) {
     const sessionCookie = request.cookies.get('mail_session');
