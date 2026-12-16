@@ -110,12 +110,17 @@ describe('Workspace shell', () => {
     expect(push).toHaveBeenCalledWith('/en/settings/stalwart');
   });
 
-  it('keeps the user signed in on the page when sign-out fails', async () => {
+  it('keeps the user signed in and keeps Service Worker caches when sign-out fails', async () => {
     const user = userEvent.setup();
+    const deleteCache = vi.fn();
     vi.stubGlobal(
       'fetch',
       vi.fn(async () => ({ ok: false, status: 503 }))
     );
+    vi.stubGlobal('caches', {
+      keys: vi.fn().mockResolvedValue(['mail-client-v2']),
+      delete: deleteCache,
+    });
 
     renderWithQueryClient(
       <AccountMenu
@@ -128,6 +133,7 @@ describe('Workspace shell', () => {
 
     expect(toastError).toHaveBeenCalledWith('logoutError');
     expect(push).not.toHaveBeenCalled();
+    expect(deleteCache).not.toHaveBeenCalled();
   });
 
   it('reports a network failure instead of signing the user out', async () => {
@@ -188,30 +194,5 @@ describe('Workspace shell', () => {
     expect(deleteCache).toHaveBeenCalledWith('mail-client-v2');
     expect(deleteCache).toHaveBeenCalledWith('other-cache');
     expect(push).toHaveBeenCalledWith('/en/login');
-  });
-
-  it('keeps Service Worker caches when sign-out fails', async () => {
-    const user = userEvent.setup();
-    const deleteCache = vi.fn();
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async () => ({ ok: false, status: 503 }))
-    );
-    vi.stubGlobal('caches', {
-      keys: vi.fn().mockResolvedValue(['mail-client-v2']),
-      delete: deleteCache,
-    });
-
-    renderWithQueryClient(
-      <AccountMenu
-        account={{ id: 'account-1', email: 'alexander@example.com', displayName: 'Alexander' }}
-      />
-    );
-
-    await user.click(screen.getByRole('button', { name: 'Account menu' }));
-    await user.click(await screen.findByRole('menuitem', { name: 'Sign out' }));
-
-    expect(deleteCache).not.toHaveBeenCalled();
-    expect(push).not.toHaveBeenCalled();
   });
 });

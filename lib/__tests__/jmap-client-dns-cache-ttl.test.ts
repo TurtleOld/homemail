@@ -60,17 +60,6 @@ describe('JMAP client DNS cache expiry', () => {
     vi.resetAllMocks();
   });
 
-  it('serves the cached address inside the TTL without asking DNS again', async () => {
-    dnsAnswers('172.17.0.5');
-    const client = new JMAPClient('http://stalwart:8080', 'token', 'account-1');
-
-    await resolveUrlToIp(client, downloadUrl('stalwart', 'blob-1'));
-    vi.advanceTimersByTime(40_000);
-    await resolveUrlToIp(client, downloadUrl('stalwart', 'blob-2'));
-
-    expect(dnsMocks.resolve4).toHaveBeenCalledTimes(1);
-  });
-
   it('counts the TTL from the DNS query, so constant traffic still picks up a new address', async () => {
     dnsAnswers('172.17.0.5', '172.17.0.6');
     const client = new JMAPClient(
@@ -82,6 +71,7 @@ describe('JMAP client DNS cache expiry', () => {
     const first = await resolveUrlToIp(client, downloadUrl('homemail-stalwart', 'blob-1'));
     vi.advanceTimersByTime(40_000);
     const cached = await resolveUrlToIp(client, downloadUrl('homemail-stalwart', 'blob-2'));
+    expect(dnsMocks.resolve4).toHaveBeenCalledTimes(1);
     vi.advanceTimersByTime(40_000);
     const refreshed = await resolveUrlToIp(client, downloadUrl('homemail-stalwart', 'blob-3'));
 
