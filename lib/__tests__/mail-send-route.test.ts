@@ -12,6 +12,7 @@ const mocks = vi.hoisted(() => ({
   updateScheduledMessages: vi.fn(),
   writeStorage: vi.fn(),
   loggerError: vi.fn(),
+  checkRateLimit: vi.fn(),
 }));
 
 vi.mock('@/lib/csrf', () => ({ validateCsrf: mocks.validateCsrf }));
@@ -42,6 +43,7 @@ vi.mock('@/lib/logger', () => ({
 vi.mock('@/lib/scheduled-messages', () => ({
   updateScheduledMessages: mocks.updateScheduledMessages,
 }));
+vi.mock('@/lib/rate-limit', () => ({ checkRateLimit: mocks.checkRateLimit }));
 
 import { POST } from '@/app/api/mail/send/route';
 
@@ -57,6 +59,7 @@ describe('mail send route', () => {
   beforeEach(() => {
     vi.resetAllMocks();
     mocks.validateCsrf.mockResolvedValue(true);
+    mocks.checkRateLimit.mockReturnValue({ allowed: true, remaining: 19, resetAt: 0 });
     mocks.getSession.mockResolvedValue({ accountId: 'current-account' });
     mocks.sendMessage.mockResolvedValue('sent-message-id');
     mocks.deleteDraft.mockResolvedValue(undefined);
@@ -72,6 +75,22 @@ describe('mail send route', () => {
       getAttachment: mocks.getAttachment,
       getAttachmentStream: mocks.getAttachmentStream,
     });
+  });
+
+  it('refuses a send over the account send limit', async () => {
+    mocks.checkRateLimit.mockReturnValue({ allowed: false, remaining: 0, resetAt: 1234 });
+    const request = sendRequest({
+      to: ['owner@example.test'],
+      subject: 'Hello',
+      html: '<p>Body</p>',
+    });
+
+    const response = await POST(request);
+
+    expect(response.status).toBe(429);
+    expect(await response.json()).toEqual({ error: 'Too many requests', resetAt: 1234 });
+    expect(mocks.checkRateLimit).toHaveBeenCalledWith('current-account:unknown', 'send', request, 'unknown');
+    expect(mocks.sendMessage).not.toHaveBeenCalled();
   });
 
   it('permanently removes only the saved draft after a successful self-send', async () => {

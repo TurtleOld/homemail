@@ -34,10 +34,7 @@ export async function GET(request: NextRequest) {
     return NextResponse.json(rules);
   } catch (error) {
     console.error('[filter-rules] Error loading rules:', error);
-    return NextResponse.json(
-      { error: 'Failed to load rules', message: error instanceof Error ? error.message : 'Unknown error' },
-      { status: 500 }
-    );
+    return NextResponse.json({ error: 'Failed to load rules' }, { status: 500 });
   }
 }
 
@@ -114,10 +111,7 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: 'Invalid rule data', details: error.issues }, { status: 400 });
     }
     console.error('[filter-rules] Error saving rule:', error);
-    return NextResponse.json(
-      { error: 'Failed to save rule', message: error instanceof Error ? error.message : 'Unknown error' },
-      { status: 500 }
-    );
+    return NextResponse.json({ error: 'Failed to save rule' }, { status: 500 });
   }
 }
 
@@ -155,9 +149,6 @@ export async function DELETE(request: NextRequest) {
     return NextResponse.json({ success: true });
   } catch (error) {
     console.error('[filter-rules] Error deleting rule:', error);
-    return NextResponse.json(
-      { error: 'Failed to delete rule', message: error instanceof Error ? error.message : 'Unknown error' },
-      { status: 500 }
-    );
+    return NextResponse.json({ error: 'Failed to delete rule' }, { status: 500 });
   }
 }

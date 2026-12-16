@@ -40,10 +40,31 @@ const LOG_DIR =
 const MAX_LOG_FILE_SIZE = 10 * 1024 * 1024;
 const MAX_LOG_FILES = 10;
 const ROTATION_INTERVAL = 24 * 60 * 60 * 1000;
+const MAX_REQUEST_ID_LENGTH = 128;
+const MAX_USER_AGENT_LENGTH = 512;
+const MAX_PENDING_WRITES = 1000;
 
 let currentLogFile: string | null = null;
 let lastRotationTime = Date.now();
 let fileLoggingDisabled = false;
+let writeQueue: Promise<void> = Promise.resolve();
+let pendingWrites = 0;
+
+/**
+ * Serializes file log writes in this process so concurrent events cannot race
+ * through the rotation check and lose an entry.
+ *
+ * Args:
+ *   task: File operation to run after prior queued writes.
+ *
+ * Returns:
+ *   Promise that settles when the queued task finishes.
+ */
+function serializeLogWrite(task: () => Promise<void>): Promise<void> {
+  const run = writeQueue.then(task);
+  writeQueue = run.catch(() => undefined);
+  return run;
+}
 
 function emitToConsole(event: SecurityEvent): void {
   if (event.severity === 'critical' || event.severity === 'high') {
@@ -124,6 +145,82 @@ async function rotateLogs(): Promise<void> {
   }
 }
 
+/**
+ * Deletes the oldest security log files beyond a retention limit.
+ *
+ * Args:
+ *   maxFiles: Maximum number of log files to keep.
+ *   protectedName: Archive created by the current rotation, never deleted.
+ */
+async function pruneOldLogFiles(maxFiles: number, protectedName?: string): Promise<void> {
+  try {
+    const files = await fs.readdir(LOG_DIR);
+    const entries = await Promise.all(
+      files
+        .filter((name) => name.startsWith('security-') && name.endsWith('.jsonl'))
+        .map(async (name) => {
+          const filePath = path.join(LOG_DIR, name);
+          try {
+            const stats = await fs.stat(filePath);
+            return { name, path: filePath, mtime: stats.mtime.getTime() };
+          } catch {
+            return null;
+          }
+        })
+    );
+    const logFiles = entries
+      .filter((entry): entry is { name: string; path: string; mtime: number } => entry !== null)
+      .sort((a, b) => b.mtime - a.mtime);
+
+    if (protectedName) {
+      const index = logFiles.findIndex((file) => file.name === protectedName);
+      if (index > 0) {
+        const [protectedFile] = logFiles.splice(index, 1);
+        logFiles.unshift(protectedFile);
+      }
+    }
+
+    for (const file of logFiles.slice(maxFiles)) {
+      try {
+        await fs.unlink(file.path);
+        logger.info(`[SecurityLogger] Deleted old log file: ${file.name}`);
+      } catch (error) {
+        logger.error(`[SecurityLogger] Failed to delete log file ${file.name}:`, error);
+      }
+    }
+  } catch (error) {
+    logger.error('[SecurityLogger] Failed to prune old log files:', error);
+  }
+}
+
+/**
+ * Rotates the active log file when the next entry would push it over the size
+ * limit.
+ *
+ * Args:
+ *   logFile: Path of the active daily log file.
+ *   incomingBytes: Size of the line about to be appended.
+ */
+async function rotateOversizedLogFile(logFile: string, incomingBytes: number): Promise<void> {
+  let size: number;
+  try {
+    size = (await fs.stat(logFile)).size;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw error;
+  }
+
+  if (size + incomingBytes <= MAX_LOG_FILE_SIZE) return;
+
+  const archiveName = path
+    .basename(logFile)
+    .replace('.jsonl', `-${Date.now()}-${crypto.randomUUID()}.jsonl`);
+  await fs.rename(logFile, path.join(LOG_DIR, archiveName));
+  logger.info(`[SecurityLogger] Rotated large log file: ${path.basename(logFile)} -> ${archiveName}`);
+  // Keep one slot for the daily file the upcoming append recreates.
+  await pruneOldLogFiles(Math.max(1, MAX_LOG_FILES - 1), archiveName);
+}
+
 async function writeLogEntry(event: SecurityEvent): Promise<void> {
   try {
     if (fileLoggingDisabled) {
@@ -131,13 +228,29 @@ async function writeLogEntry(event: SecurityEvent): Promise<void> {
       return;
     }
 
-    await ensureLogDir();
-    await rotateLogs();
+    // A stalled disk must not let a flood of rejected requests grow memory.
+    if (pendingWrites >= MAX_PENDING_WRITES) {
+      emitToConsole(event);
+      return;
+    }
 
-    const logFile = getLogFileName();
-    const logLine = JSON.stringify(event) + '\n';
+    pendingWrites += 1;
+    try {
+      await serializeLogWrite(async () => {
+        if (fileLoggingDisabled) return;
 
-    await fs.appendFile(logFile, logLine, 'utf-8');
+        await ensureLogDir();
+        await rotateLogs();
+
+        const logFile = getLogFileName();
+        const logLine = JSON.stringify(event) + '\n';
+        await rotateOversizedLogFile(logFile, Buffer.byteLength(logLine, 'utf8'));
+
+        await fs.appendFile(logFile, logLine, 'utf-8');
+      });
+    } finally {
+      pendingWrites -= 1;
+    }
 
     emitToConsole(event);
   } catch (error) {
@@ -163,11 +276,34 @@ async function writeLogEntry(event: SecurityEvent): Promise<void> {
  */
 export async function __rotateSecurityLogsForTests(): Promise<void> {
   lastRotationTime = 0;
-  await rotateLogs();
+  await serializeLogWrite(() => rotateLogs());
 }
 
+/**
+ * Reads the User-Agent header, capped to the size the log accepts.
+ *
+ * Args:
+ *   request: Incoming request.
+ *
+ * Returns:
+ *   The header value, or `'unknown'` when it was absent.
+ */
 function getUserAgent(request: Request): string {
-  return request.headers.get('user-agent') || 'unknown';
+  return (request.headers.get('user-agent') || 'unknown').slice(0, MAX_USER_AGENT_LENGTH);
+}
+
+/**
+ * Uses the client flow id when present, capped to the size the log accepts.
+ *
+ * Args:
+ *   request: Incoming request.
+ *
+ * Returns:
+ *   The flow id, or a fresh random id when the header was absent.
+ */
+function getRequestId(request: Request): string {
+  const flowId = request.headers.get('x-auth-flow-id')?.trim();
+  return flowId ? flowId.slice(0, MAX_REQUEST_ID_LENGTH) : crypto.randomUUID();
 }
 
 export class SecurityLogger {
@@ -182,7 +318,7 @@ export class SecurityLogger {
   ): void {
     // We propagate a stable request/flow id from the client where possible.
     // This allows correlating multiple /api/auth/* calls within one login flow.
-    const requestId = request.headers.get('x-auth-flow-id') || crypto.randomUUID();
+    const requestId = getRequestId(request);
 
     const event: SecurityEvent = {
       timestamp: new Date().toISOString(),

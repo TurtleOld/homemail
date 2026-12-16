@@ -178,10 +178,7 @@ export async function GET(request: NextRequest) {
     return NextResponse.json(filters);
   } catch (error) {
     console.error('[filters] Error loading filters:', error);
-    return NextResponse.json(
-      { error: 'Failed to load filters', message: error instanceof Error ? error.message : 'Unknown error' },
-      { status: 500 }
-    );
+    return NextResponse.json({ error: 'Failed to load filters' }, { status: 500 });
   }
 }
 
@@ -239,10 +236,7 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: 'Invalid filter data', details: error.issues }, { status: 400 });
     }
     console.error('[filters] Error saving filter:', error);
-    return NextResponse.json(
-      { error: 'Failed to save filter', message: error instanceof Error ? error.message : 'Unknown error' },
-      { status: 500 }
-    );
+    return NextResponse.json({ error: 'Failed to save filter' }, { status: 500 });
   }
 }
 
@@ -278,9 +272,6 @@ export async function DELETE(request: NextRequest) {
     return NextResponse.json({ success: true });
   } catch (error) {
     console.error('[filters] Error deleting filter:', error);
-    return NextResponse.json(
-      { error: 'Failed to delete filter', message: error instanceof Error ? error.message : 'Unknown error' },
-      { status: 500 }
-    );
+    return NextResponse.json({ error: 'Failed to delete filter' }, { status: 500 });
   }
 }

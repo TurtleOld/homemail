@@ -69,12 +69,7 @@ export async function GET(request: NextRequest) {
       );
     }
 
-    return NextResponse.json(
-      {
-        error: 'Failed to collect selection',
-        message: error instanceof Error ? error.message : 'Unknown error',
-      },
-      { status: 500 }
-    );
+    console.error('[messages/selection] Error collecting selection:', error);
+    return NextResponse.json({ error: 'Failed to collect selection' }, { status: 500 });
   }
 }

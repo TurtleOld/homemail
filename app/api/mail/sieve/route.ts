@@ -26,10 +26,7 @@ export async function GET(_request: NextRequest) {
     }
 
     console.error('[sieve] Error fetching scripts:', error);
-    return NextResponse.json(
-      { error: 'Failed to fetch Sieve scripts', message: error instanceof Error ? error.message : 'Unknown error' },
-      { status: 500 }
-    );
+    return NextResponse.json({ error: 'Failed to fetch Sieve scripts' }, { status: 500 });
   }
 }
 
@@ -70,10 +67,7 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: 'Invalid request', details: error.issues }, { status: 400 });
     }
     console.error('[sieve] Error saving script:', error);
-    return NextResponse.json(
-      { error: 'Failed to save Sieve script', message: error instanceof Error ? error.message : 'Unknown error' },
-      { status: 500 }
-    );
+    return NextResponse.json({ error: 'Failed to save Sieve script' }, { status: 500 });
   }
 }
 
@@ -99,9 +93,6 @@ export async function DELETE(request: NextRequest) {
     }
 
     console.error('[sieve] Error deleting script:', error);
-    return NextResponse.json(
-      { error: 'Failed to delete Sieve script', message: error instanceof Error ? error.message : 'Unknown error' },
-      { status: 500 }
-    );
+    return NextResponse.json({ error: 'Failed to delete Sieve script' }, { status: 500 });
   }
 }

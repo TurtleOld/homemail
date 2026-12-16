@@ -73,13 +73,12 @@ export async function GET(request: NextRequest) {
 
     return NextResponse.json(response, { status: statusCode });
   } catch (error) {
+    console.error('[health] Health check failed:', error);
     return NextResponse.json(
       {
         status: 'unhealthy',
         timestamp: new Date().toISOString(),
-        ...(authorized
-          ? { error: error instanceof Error ? error.message : 'Unknown error' }
-          : {}),
+        error: 'Health check failed',
       },
       { status: 503 }
     );

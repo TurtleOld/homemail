@@ -2,6 +2,8 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getSession } from '@/lib/session';
 import { z } from 'zod';
 import { logger } from '@/lib/logger';
+import { checkRateLimit } from '@/lib/rate-limit';
+import { getClientIp } from '@/lib/client-ip';
 import { MAX_TRANSLATE_TEXT_LENGTH } from '@/lib/translation';
 
 // ── Feature flag ──────────────────────────────────────────────────────────────
@@ -34,6 +36,20 @@ export async function POST(request: NextRequest) {
 
     if (!session) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+    }
+
+    const clientIp = getClientIp(request);
+    const rateLimit = checkRateLimit(
+      `${session.accountId}:${clientIp}`,
+      'translate',
+      request,
+      clientIp
+    );
+    if (!rateLimit.allowed) {
+      return NextResponse.json(
+        { error: 'Too many requests', resetAt: rateLimit.resetAt },
+        { status: 429 }
+      );
     }
 
     const body = await request.json();

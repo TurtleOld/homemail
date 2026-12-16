@@ -9,9 +9,58 @@ interface RateLimitEntry {
 }
 
 const rateLimitStore = new Map<string, RateLimitEntry>();
+const MAX_RATE_LIMIT_ENTRIES = 10_000;
+const PRUNE_INTERVAL_MS = 60_000;
+let lastPruneAt = 0;
 
 function getRateLimitKey(identifier: string, type: string): string {
   return `${type}:${identifier}`;
+}
+
+/**
+ * Drops buckets whose window has already expired.
+ *
+ * Args:
+ *   now: Current timestamp used to compare against each window end.
+ */
+function pruneExpiredEntries(now: number): void {
+  for (const [key, entry] of rateLimitStore.entries()) {
+    if (entry.resetAt < now) {
+      rateLimitStore.delete(key);
+    }
+  }
+  lastPruneAt = now;
+}
+
+/**
+ * Drops expired buckets at most once per prune interval so a burst of new keys
+ * cannot make every request walk the whole store.
+ *
+ * Args:
+ *   now: Current timestamp.
+ */
+function pruneExpiredEntriesIfDue(now: number): void {
+  if (now - lastPruneAt >= PRUNE_INTERVAL_MS) {
+    pruneExpiredEntries(now);
+  }
+}
+
+/**
+ * Checks whether a new bucket can be stored without dropping an active quota.
+ *
+ * Args:
+ *   now: Current timestamp used for occasional expired-entry cleanup.
+ *
+ * Returns:
+ *   True when a new key fits; false when the store stays full.
+ */
+function hasRoomForEntry(now: number): boolean {
+  if (rateLimitStore.size < MAX_RATE_LIMIT_ENTRIES) {
+    return true;
+  }
+
+  pruneExpiredEntriesIfDue(now);
+  return rateLimitStore.size < MAX_RATE_LIMIT_ENTRIES;
 }
 
 type RateLimitResult = { allowed: boolean; remaining: number; resetAt: number; blockedUntil?: number };
@@ -19,9 +68,11 @@ type RateLimitResult = { allowed: boolean; remaining: number; resetAt: number; b
 function evaluateRateLimit(
   identifier: string,
   type: string,
-  request: Request | undefined
+  request: Request | undefined,
+  ip?: string
 ): RateLimitResult {
-  if (isIpWhitelisted(identifier)) {
+  const clientIp = ip ?? identifier;
+  if (isIpWhitelisted(clientIp)) {
     return {
       allowed: true,
       remaining: Infinity,
@@ -29,9 +80,9 @@ function evaluateRateLimit(
     };
   }
 
-  if (isIpBlacklisted(identifier)) {
+  if (isIpBlacklisted(clientIp)) {
     if (request) {
-      SecurityLogger.logRateLimitExceeded(request, identifier, type);
+      SecurityLogger.logRateLimitExceeded(request, clientIp, type);
     }
     return {
       allowed: false,
@@ -60,6 +111,19 @@ function evaluateRateLimit(
   }
 
   if (!entry || entry.resetAt < now) {
+    if (entry) {
+      rateLimitStore.delete(key);
+    }
+    if (!hasRoomForEntry(now)) {
+      if (request) {
+        SecurityLogger.logRateLimitExceeded(request, identifier, type);
+      }
+      return {
+        allowed: false,
+        remaining: 0,
+        resetAt: now + config.window,
+      };
+    }
     const newEntry: RateLimitEntry = {
       count: 1,
       resetAt: now + config.window,
@@ -109,21 +173,23 @@ function evaluateRateLimit(
  *   identifier: Client address, or any key the caller counts by.
  *   type: Bucket name from `RATE_LIMITS`.
  *   request: Incoming request, used to log a rejection.
+ *   ip: Client address when `identifier` also carries an account or other
+ *     composite key part; used for the IP allow/deny lists.
  *
  * Returns:
  *   Whether the request is allowed, and the state of the bucket.
  */
-export function checkRateLimit(identifier: string, type: string = 'default', request?: Request): RateLimitResult {
-  return evaluateRateLimit(identifier, type, request);
+export function checkRateLimit(
+  identifier: string,
+  type: string = 'default',
+  request?: Request,
+  ip?: string
+): RateLimitResult {
+  return evaluateRateLimit(identifier, type, request, ip);
 }
 
 export function cleanupRateLimitStore(): void {
-  const now = Date.now();
-  for (const [key, entry] of rateLimitStore.entries()) {
-    if (entry.resetAt < now) {
-      rateLimitStore.delete(key);
-    }
-  }
+  pruneExpiredEntries(Date.now());
 }
 
 setInterval(cleanupRateLimitStore, 5 * 60 * 1000);

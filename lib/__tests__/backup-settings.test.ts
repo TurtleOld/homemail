@@ -31,7 +31,10 @@ function restoreRequest(archive: ArrayBuffer): NextRequest {
     size: archive.byteLength,
     arrayBuffer: async () => archive,
   };
-  return { formData: async () => ({ get: () => file }) } as unknown as NextRequest;
+  return {
+    headers: new Headers(),
+    formData: async () => ({ get: () => file }),
+  } as unknown as NextRequest;
 }
 
 describe('backup settings slot', () => {

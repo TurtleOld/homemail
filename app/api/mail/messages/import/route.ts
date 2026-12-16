@@ -4,7 +4,12 @@ import { getSession } from '@/lib/session';
 import { getMailProviderForAccount } from '@/lib/get-provider';
 import { logger } from '@/lib/logger';
 import { oauthReauthorizationResponse } from '@/lib/mail-route-errors';
+import { readBodyWithLimit } from '@/lib/request-body';
+import { checkRateLimit } from '@/lib/rate-limit';
+import { getClientIp } from '@/lib/client-ip';
 import { simpleParser } from 'mailparser';
+
+const MAX_EML_IMPORT_BYTES = 25 * 1024 * 1024;
 
 const importSchema = z.object({
   emlContent: z.string().min(1),
@@ -18,8 +23,32 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   }
 
+  const clientIp = getClientIp(request);
+  const rateLimit = checkRateLimit(
+    `${session.accountId}:${clientIp}`,
+    'mail_import',
+    request,
+    clientIp
+  );
+  if (!rateLimit.allowed) {
+    return NextResponse.json(
+      { error: 'Too many requests', resetAt: rateLimit.resetAt },
+      { status: 429 }
+    );
+  }
+
   try {
-    const body = await request.json();
+    const rawBody = await readBodyWithLimit(request, MAX_EML_IMPORT_BYTES);
+    if (rawBody === null) {
+      return NextResponse.json({ error: 'EML message is too large' }, { status: 413 });
+    }
+
+    let body: unknown;
+    try {
+      body = JSON.parse(rawBody);
+    } catch {
+      return NextResponse.json({ error: 'Invalid input' }, { status: 400 });
+    }
     const data = importSchema.parse(body);
 
     const provider = getMailProviderForAccount(session.accountId);

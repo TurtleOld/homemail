@@ -1,3 +1,5 @@
+import net from 'node:net';
+
 export interface RateLimitConfig {
   max: number;
   window: number;
@@ -17,6 +19,22 @@ export const RATE_LIMITS: Record<string, RateLimitConfig> = {
   send: {
     max: parseInt(process.env.RATE_LIMIT_SEND_MAX || '20', 10),
     window: parseInt(process.env.RATE_LIMIT_SEND_WINDOW || '60000', 10),
+  },
+  oauth_callback: {
+    max: parseInt(process.env.RATE_LIMIT_OAUTH_CALLBACK_MAX || '20', 10),
+    window: parseInt(process.env.RATE_LIMIT_OAUTH_CALLBACK_WINDOW || '60000', 10),
+  },
+  mail_import: {
+    max: parseInt(process.env.RATE_LIMIT_MAIL_IMPORT_MAX || '10', 10),
+    window: parseInt(process.env.RATE_LIMIT_MAIL_IMPORT_WINDOW || '60000', 10),
+  },
+  translate: {
+    max: parseInt(process.env.RATE_LIMIT_TRANSLATE_MAX || '30', 10),
+    window: parseInt(process.env.RATE_LIMIT_TRANSLATE_WINDOW || '60000', 10),
+  },
+  backup: {
+    max: parseInt(process.env.RATE_LIMIT_BACKUP_MAX || '10', 10),
+    window: parseInt(process.env.RATE_LIMIT_BACKUP_WINDOW || '60000', 10),
   },
   image_resource: {
     max: parseInt(process.env.RATE_LIMIT_IMAGE_RESOURCE_MAX || '120', 10),
@@ -40,63 +58,80 @@ export const RATE_LIMITS: Record<string, RateLimitConfig> = {
   },
 };
 
-const IP_WHITELIST = process.env.RATE_LIMIT_IP_WHITELIST
-  ? process.env.RATE_LIMIT_IP_WHITELIST.split(',').map((ip) => ip.trim())
-  : [];
+interface IpBlockLists {
+  ipv4: net.BlockList;
+  ipv6: net.BlockList;
+}
 
-const IP_BLACKLIST = process.env.RATE_LIMIT_IP_BLACKLIST
-  ? process.env.RATE_LIMIT_IP_BLACKLIST.split(',').map((ip) => ip.trim())
-  : [];
+/**
+ * Parses a comma-separated IP allow/deny list into validated IPv4 and IPv6
+ * block lists.
+ *
+ * Invalid entries and invalid prefixes are dropped: a malformed entry must
+ * never widen the list or match an address it was not written for.
+ *
+ * Args:
+ *   value: Comma-separated addresses or CIDR blocks.
+ *
+ * Returns:
+ *   Separate block lists per address family.
+ */
+function parseIpBlockLists(value: string | undefined): IpBlockLists {
+  const lists: IpBlockLists = {
+    ipv4: new net.BlockList(),
+    ipv6: new net.BlockList(),
+  };
 
-export function isIpWhitelisted(ip: string): boolean {
-  if (IP_WHITELIST.length === 0) {
-    return false;
-  }
+  for (const rawEntry of (value ?? '').split(',')) {
+    const entry = rawEntry.trim();
+    if (!entry) continue;
 
-  for (const whitelistedIp of IP_WHITELIST) {
-    if (whitelistedIp.includes('/')) {
-      const [networkIp, prefix] = whitelistedIp.split('/');
-      const prefixLength = parseInt(prefix, 10);
-      const networkNum = ipToNumber(networkIp);
-      const mask = (0xffffffff << (32 - prefixLength)) >>> 0;
-      const ipNum = ipToNumber(ip);
+    const [address, prefixText, ...rest] = entry.split('/');
+    if (rest.length > 0) continue;
 
-      if ((networkNum & mask) === (ipNum & mask)) {
-        return true;
-      }
-    } else if (ip === whitelistedIp) {
-      return true;
+    const family = net.isIP(address);
+    if (family === 0) continue;
+
+    const maxPrefix = family === 4 ? 32 : 128;
+    if (prefixText !== undefined && !/^\d+$/.test(prefixText)) continue;
+    const prefix = prefixText === undefined ? maxPrefix : Number(prefixText);
+    if (prefix < 0 || prefix > maxPrefix) continue;
+
+    const blockList = family === 4 ? lists.ipv4 : lists.ipv6;
+    try {
+      blockList.addSubnet(address, prefix, family === 4 ? 'ipv4' : 'ipv6');
+    } catch {
+      // An entry the runtime rejects cannot match anything.
     }
   }
 
+  return lists;
+}
+
+const IP_WHITELIST = parseIpBlockLists(process.env.RATE_LIMIT_IP_WHITELIST);
+const IP_BLACKLIST = parseIpBlockLists(process.env.RATE_LIMIT_IP_BLACKLIST);
+
+/**
+ * Checks an address against a parsed block list of its own family.
+ *
+ * Args:
+ *   ip: Client address, possibly `'unknown'`.
+ *   lists: Block lists parsed from the environment.
+ *
+ * Returns:
+ *   True only when the value is a valid address matching the list.
+ */
+function matchesIpList(ip: string, lists: IpBlockLists): boolean {
+  const family = net.isIP(ip);
+  if (family === 4) return lists.ipv4.check(ip, 'ipv4');
+  if (family === 6) return lists.ipv6.check(ip, 'ipv6');
   return false;
+}
+
+export function isIpWhitelisted(ip: string): boolean {
+  return matchesIpList(ip, IP_WHITELIST);
 }
 
 export function isIpBlacklisted(ip: string): boolean {
-  if (IP_BLACKLIST.length === 0) {
-    return false;
-  }
-
-  for (const blacklistedIp of IP_BLACKLIST) {
-    if (blacklistedIp.includes('/')) {
-      const [networkIp, prefix] = blacklistedIp.split('/');
-      const prefixLength = parseInt(prefix, 10);
-      const networkNum = ipToNumber(networkIp);
-      const mask = (0xffffffff << (32 - prefixLength)) >>> 0;
-      const ipNum = ipToNumber(ip);
-
-      if ((networkNum & mask) === (ipNum & mask)) {
-        return true;
-      }
-    } else if (ip === blacklistedIp) {
-      return true;
-    }
-  }
-
-  return false;
-}
-
-function ipToNumber(ip: string): number {
-  const parts = ip.split('.').map(Number);
-  return parts[0] * 256 ** 3 + parts[1] * 256 ** 2 + parts[2] * 256 + parts[3];
+  return matchesIpList(ip, IP_BLACKLIST);
 }

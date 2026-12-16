@@ -56,9 +56,6 @@ export async function POST(request: NextRequest) {
     }
 
     console.error('[process-message] Error processing message:', error);
-    return NextResponse.json(
-      { error: 'Failed to process message', message: error instanceof Error ? error.message : 'Unknown error' },
-      { status: 500 }
-    );
+    return NextResponse.json({ error: 'Failed to process message' }, { status: 500 });
   }
 }

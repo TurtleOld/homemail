@@ -5,6 +5,8 @@ import { getAccountSettings, setAccountSettings } from '@/lib/settings-store';
 import JSZip from 'jszip';
 import { z } from 'zod';
 import { logger } from '@/lib/logger';
+import { checkRateLimit } from '@/lib/rate-limit';
+import { getClientIp } from '@/lib/client-ip';
 import {
   BackupLimitExceededError,
   MAX_ARCHIVE_FILES,
@@ -130,6 +132,20 @@ export async function POST(request: NextRequest) {
 
   if (!session) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  }
+
+  const clientIp = getClientIp(request);
+  const rateLimit = checkRateLimit(
+    `${session.accountId}:${clientIp}`,
+    'backup',
+    request,
+    clientIp
+  );
+  if (!rateLimit.allowed) {
+    return NextResponse.json(
+      { error: 'Too many requests', resetAt: rateLimit.resetAt },
+      { status: 429 }
+    );
   }
 
   try {
