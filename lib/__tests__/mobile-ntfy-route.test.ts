@@ -3,6 +3,7 @@ import { NextRequest } from 'next/server';
 import { GET } from '../../app/api/mobile/ntfy/poll/route';
 import { JMAPClient } from '@/providers/stalwart-jmap/jmap-client';
 import { derivePushTopic } from '@/lib/push-topic';
+import { OAuthDiscovery } from '@/lib/oauth-discovery';
 
 vi.mock('@/providers/stalwart-jmap/jmap-client', () => ({
   JMAPClient: vi.fn(),
@@ -67,6 +68,9 @@ describe('mobile ntfy poll route', () => {
   });
 
   afterEach(() => {
+    new OAuthDiscovery(
+      'https://mail.example.test/.well-known/oauth-authorization-server'
+    ).clearCache();
     process.env = originalEnv;
     vi.restoreAllMocks();
   });
@@ -235,4 +239,29 @@ describe('mobile ntfy poll route', () => {
     );
     expect(responseBody).not.toContain(process.env.NTFY_TOKEN);
   });
+
+  it('gives discovery, introspection and ntfy requests explicit timeouts', async () => {
+    const ntfyBody = '{"id":"msg-1","event":"message","message":"hello"}\n';
+    const timeoutSpy = vi.spyOn(AbortSignal, 'timeout');
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse(DISCOVERY))
+      .mockResolvedValueOnce(jsonResponse({ active: true, account_id: 'user@example.com' }))
+      .mockResolvedValueOnce(
+        new Response(ntfyBody, {
+          status: 200,
+          headers: { 'Content-Type': 'application/x-ndjson; charset=utf-8' },
+        })
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const response = await GET(pollRequest('user@example.com', 'valid-oauth-token'));
+
+    expect(response.status).toBe(200);
+    for (const call of fetchMock.mock.calls) {
+      expect((call[1] as RequestInit | undefined)?.signal).toBeInstanceOf(AbortSignal);
+    }
+    expect(timeoutSpy).toHaveBeenCalledWith(10_000);
+  });
+
 });

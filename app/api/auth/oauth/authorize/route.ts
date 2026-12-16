@@ -24,6 +24,8 @@ import { SecurityLogger } from '@/lib/security-logger';
  * The state is also stored in a browser cookie: the callback can then tell that
  * the flow was started by the same browser that finishes it.
  */
+const OAUTH_DISCOVERY_TIMEOUT_MS = 10_000;
+
 export async function GET(request: NextRequest) {
   const ip = getClientIp(request);
   const rl = checkRateLimit(ip, 'api', request);
@@ -71,7 +73,9 @@ export async function GET(request: NextRequest) {
     for (const candidate of discoveryUrls) {
       try {
         discoveryUrl = candidate;
-        endpoints = await new OAuthDiscovery(candidate).discover();
+        endpoints = await new OAuthDiscovery(candidate).discover(
+          AbortSignal.timeout(OAUTH_DISCOVERY_TIMEOUT_MS)
+        );
         break;
       } catch (error) {
         lastDiscoveryError = error;

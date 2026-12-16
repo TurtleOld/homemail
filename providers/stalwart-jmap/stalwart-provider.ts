@@ -32,6 +32,55 @@ import { OAuthJMAPClient } from '@/lib/oauth-jmap-client';
 import { readStorage, writeStorage } from '@/lib/storage';
 import { OAuthReauthorizationRequiredError } from '@/lib/oauth-errors';
 
+// A body fallback is only a convenience copy of the message content; a blob
+// past this size is not a body any client can render and must not fill memory.
+const MAX_FALLBACK_BODY_BYTES = 8 * 1024 * 1024;
+
+/**
+ * Reads a response body as text without buffering more than the limit.
+ *
+ * Args:
+ *   response: Response carrying the body blob.
+ *   maxBytes: Largest body accepted.
+ *
+ * Returns:
+ *   The decoded body text.
+ *
+ * Raises:
+ *   Error: The body exceeds `maxBytes`.
+ */
+async function readResponseTextWithLimit(response: Response, maxBytes: number): Promise<string> {
+  const declaredLength = Number(response.headers.get('content-length'));
+  if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
+    await response.body?.cancel().catch(() => {});
+    throw new Error(`Fallback body exceeds ${maxBytes} bytes`);
+  }
+  if (!response.body) return '';
+
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new Error(`Fallback body exceeds ${maxBytes} bytes`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // The lock is already gone when the stream was cancelled.
+    }
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
 interface JMAPStateSnapshot {
   mailboxState: string;
   emailObjectState: string;
@@ -1464,7 +1513,7 @@ export class StalwartJMAPProvider implements MailProvider {
               type: 'text/plain',
             });
             if (response.ok) {
-              textBody = await response.text();
+              textBody = await readResponseTextWithLimit(response, MAX_FALLBACK_BODY_BYTES);
             }
           } catch {}
         }
@@ -1478,7 +1527,7 @@ export class StalwartJMAPProvider implements MailProvider {
               type: 'text/html',
             });
             if (response.ok) {
-              htmlBody = await response.text();
+              htmlBody = await readResponseTextWithLimit(response, MAX_FALLBACK_BODY_BYTES);
             }
           } catch {}
         }
@@ -2875,6 +2924,14 @@ export class StalwartJMAPProvider implements MailProvider {
     // Keep JMAP state in memory for this subscriber — no cross-process race.
     let memState: { mailboxState: string; emailObjectState: string } | undefined;
 
+    const stopPolling = () => {
+      isActive = false;
+      if (intervalId) {
+        clearInterval(intervalId);
+        intervalId = null;
+      }
+    };
+
     const poll = async () => {
       if (!isActive || isPollRunning) return;
       isPollRunning = true;
@@ -2916,7 +2973,10 @@ export class StalwartJMAPProvider implements MailProvider {
                 data: { messageId: email.id, id: email.id, folderId: mailboxId, mailboxId },
               });
             }
-          } catch {
+          } catch (error) {
+            if (error instanceof OAuthReauthorizationRequiredError) {
+              throw error;
+            }
             callback({ type: 'message.updated', data: {} });
           }
         }
@@ -2925,6 +2985,14 @@ export class StalwartJMAPProvider implements MailProvider {
           callback({ type: 'message.updated', data: {} });
         }
       } catch (error) {
+        if (error instanceof OAuthReauthorizationRequiredError) {
+          stopPolling();
+          callback({
+            type: 'oauth.reauthorization_required',
+            data: { accountId, requiresOAuth: true },
+          });
+          return;
+        }
         logger.error('[stalwart-provider] Error in subscribeToUpdates poll:', error);
       } finally {
         isPollRunning = false;
@@ -2935,8 +3003,7 @@ export class StalwartJMAPProvider implements MailProvider {
     poll();
 
     return () => {
-      isActive = false;
-      if (intervalId) clearInterval(intervalId);
+      stopPolling();
     };
   }
 

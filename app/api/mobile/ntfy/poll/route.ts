@@ -7,6 +7,8 @@ import { checkRateLimit } from '@/lib/rate-limit';
 import { derivePushTopic } from '@/lib/push-topic';
 import { SecurityLogger } from '@/lib/security-logger';
 
+const MOBILE_NTFY_REQUEST_TIMEOUT_MS = 10_000;
+
 type IntrospectionResponse = {
   active?: boolean;
   account_id?: string;
@@ -63,7 +65,9 @@ async function introspectAccessToken(accessToken: string): Promise<Introspection
   }
 
   const discovery = new OAuthDiscovery(discoveryUrl);
-  const endpoints = await discovery.discover();
+  const endpoints = await discovery.discover(
+    AbortSignal.timeout(MOBILE_NTFY_REQUEST_TIMEOUT_MS)
+  );
   if (!endpoints.introspection_endpoint) {
     return null;
   }
@@ -87,6 +91,7 @@ async function introspectAccessToken(accessToken: string): Promise<Introspection
     method: 'POST',
     headers,
     body: body.toString(),
+    signal: AbortSignal.timeout(MOBILE_NTFY_REQUEST_TIMEOUT_MS),
   });
 
   if (!response.ok) {
@@ -218,6 +223,7 @@ export async function GET(request: NextRequest) {
         Accept: 'application/x-ndjson, application/json',
         Authorization: `Bearer ${ntfyToken}`,
       },
+      signal: AbortSignal.timeout(MOBILE_NTFY_REQUEST_TIMEOUT_MS),
     });
 
     if (!upstreamResponse.ok) {

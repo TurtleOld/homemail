@@ -78,6 +78,9 @@ describe('auto-sort daemon spilled events', () => {
     globalThis.__autoSortDaemonDeferredEvents = undefined;
     globalThis.__autoSortDaemonSpilledBacklog = undefined;
     globalThis.__autoSortDaemonSpilledAttempts = undefined;
+    globalThis.__autoSortDaemonAccountGenerations = new Map();
+    (globalThis as { __autoSortPausedAccounts?: Map<string, number> }).__autoSortPausedAccounts =
+      new Map();
     spilledSlot = [];
 
     mocks.loadTokens.mockResolvedValue(
@@ -111,6 +114,9 @@ describe('auto-sort daemon spilled events', () => {
     globalThis.__autoSortDaemonStarted = false;
     globalThis.__autoSortDaemonUnsubscribes = undefined;
     globalThis.__autoSortDaemonSpilledAttempts = undefined;
+    globalThis.__autoSortDaemonAccountGenerations = undefined;
+    (globalThis as { __autoSortPausedAccounts?: Map<string, number> }).__autoSortPausedAccounts =
+      undefined;
   });
   it('drops a spilled event whose account needs a new authorization', async () => {
     mocks.getMessage.mockRejectedValue(new OAuthReauthorizationRequiredError());
