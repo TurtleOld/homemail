@@ -1,6 +1,6 @@
 # ADR 0011: Single matching engine for auto-sort rules, with visible preview and background-job status
 
-Status: Accepted
+Status: Accepted; amended by ADR 0014 (auto-sort rules are no longer synced to Sieve, and the single JavaScript engine is the only execution path)
 
 Date: 2026-07-22
 
@@ -54,3 +54,7 @@ Rejected in favor of matching the daemon's full folder scan exactly. The user pr
 ### Store matched message IDs or per-message details (subject/sender) in the preview result
 
 Rejected in favor of a count only, to keep the job's stored result small and the feature scope narrow; a future increment can add per-message preview detail if a count alone proves insufficient in practice.
+
+## Addendum (2026-12-16): Auto-sort rule sync to Sieve removed
+
+Amended by ADR 0014. The best-effort accelerator `lib/auto-sort-to-sieve.ts` described above is removed entirely. HomeMail no longer translates auto-sort rules into Sieve, no longer generates or activates the `mailclient-auto-sort` Sieve script, and removes `sync-rules-to-sieve` together with the `/api/mail/filters/rules/sync-sieve` endpoint. The single JavaScript matching engine (`lib/apply-auto-sort-rules.ts` with `lib/auto-sort-daemon.ts`) is the only execution path for auto-sort rules, for both new and existing mail. The manual Sieve editor remains for a family member's own scripts; the managed `homemail-forwarding` script is used only for forwarding.
