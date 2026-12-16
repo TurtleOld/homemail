@@ -49,6 +49,8 @@ export interface MailProvider {
   getAccount(accountId: string): Promise<Account | null>;
   /** Addresses the server itself reports as identities of the account. */
   getIdentityEmails(accountId: string): Promise<string[]>;
+  /** Identities the server reports for the account, with their display names. */
+  getIdentities(accountId: string): Promise<Array<{ id: string; email: string; name?: string }>>;
   /** Number of distinct messages the account holds across all its mailboxes. */
   getAccountMessageTotal(accountId: string): Promise<number>;
   getFolders(accountId: string): Promise<Folder[]>;
@@ -103,6 +105,7 @@ export interface MailProvider {
       bcc?: string[];
       subject: string;
       html: string;
+      identityId?: string;
       attachments?: OutgoingAttachment[];
       inReplyTo?: string;
       references?: string[];

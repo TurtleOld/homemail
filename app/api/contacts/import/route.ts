@@ -31,29 +31,84 @@ function unescapeVCardValue(value: string): string {
   );
 }
 
+/**
+ * Finds the colon separating a vCard property header from its value.
+ *
+ * Args:
+ *   line: Unfolded vCard line.
+ *
+ * Returns:
+ *   Index of the first colon outside quoted parameter values, or -1.
+ */
+function findPropertyValueColon(line: string): number {
+  let quoted = false;
+  for (let index = 0; index < line.length; index += 1) {
+    const char = line[index];
+    if (char === '"') {
+      quoted = !quoted;
+    } else if (char === ':' && !quoted) {
+      return index;
+    }
+  }
+  return -1;
+}
+
+/**
+ * Reads one vCard property line, including parameters and group prefixes.
+ *
+ * Args:
+ *   line: Unfolded vCard line.
+ *
+ * Returns:
+ *   The upper-case property name and unescaped value, or null for a malformed line.
+ */
+function parseVCardLine(line: string): { name: string; value: string } | null {
+  const colon = findPropertyValueColon(line);
+  if (colon === -1) return null;
+
+  const header = line.slice(0, colon);
+  const rawValue = line.slice(colon + 1);
+  const firstPart = header.split(';')[0] ?? '';
+  const name = firstPart.split('.').pop()?.trim().toUpperCase();
+  if (!name) return null;
+
+  return { name, value: unescapeVCardValue(rawValue.trim()) };
+}
+
 function parseVCard(content: string): Contact[] {
   const contacts: Contact[] = [];
+  const normalized = content.replace(/\r\n|\r/g, '\n');
+  // RFC 6350 folding continues a line after a newline and one whitespace.
+  const unfolded = normalized.replace(/\n[ \t]/g, '');
   // A note may mention END:VCARD; only a whole line ends a card.
-  const vcards = content.split(/(?:^|\r?\n)END:VCARD(?:\r?\n|$)/i);
+  const vcards = unfolded.split(/(?:^|\n)END:VCARD(?:\n|$)/i);
   
   for (const vcard of vcards) {
     if (!vcard.trim()) continue;
     
-    const lines = vcard.split(/\r?\n/);
+    const lines = vcard.split('\n');
     let email = '';
     let name = '';
     let phone = '';
     let notes = '';
     
     for (const line of lines) {
-      if (line.startsWith('EMAIL:')) {
-        email = unescapeVCardValue(line.substring(6).trim());
-      } else if (line.startsWith('FN:')) {
-        name = unescapeVCardValue(line.substring(3).trim());
-      } else if (line.startsWith('TEL:')) {
-        phone = unescapeVCardValue(line.substring(4).trim());
-      } else if (line.startsWith('NOTE:')) {
-        notes = unescapeVCardValue(line.substring(5).trim());
+      const property = parseVCardLine(line);
+      if (!property) continue;
+
+      switch (property.name) {
+        case 'EMAIL':
+          if (!email) email = property.value;
+          break;
+        case 'FN':
+          if (!name) name = property.value;
+          break;
+        case 'TEL':
+          if (!phone) phone = property.value;
+          break;
+        case 'NOTE':
+          if (!notes) notes = property.value;
+          break;
       }
     }
     

@@ -79,6 +79,7 @@ interface JMAPIdentity {
   id: string;
   name?: string;
   email: string;
+  mayDelete?: boolean;
 }
 
 export interface JMAPEmail {
@@ -817,30 +818,52 @@ export class JMAPClient {
 
   async setIdentities(
     identities: Array<{ email: string; name?: string }>,
-    accountId?: string
+    accountId?: string,
+    options: { previousEmails?: string[]; protectedEmails?: string[] } = {}
   ): Promise<{
     created?: Record<string, JMAPIdentity>;
     updated?: Record<string, JMAPIdentity>;
+    destroyed?: string[];
     notCreated?: Record<string, any>;
     notUpdated?: Record<string, any>;
+    notDestroyed?: Record<string, any>;
   }> {
     const targetAccountId = accountId || this.accountId;
 
     const existingIdentities = await this.getIdentities(targetAccountId);
-    const existingEmails = new Set(existingIdentities.map((id) => id.email));
+    const existingByEmail = new Map(
+      existingIdentities.map((identity) => [identity.email.toLowerCase(), identity])
+    );
+    const wantedEmails = new Set(identities.map((identity) => identity.email.toLowerCase()));
 
     const create: Record<string, { email: string; name?: string }> = {};
-    const update: Record<string, { email: string; name?: string }> = {};
+    const update: Record<string, { name?: string }> = {};
 
     for (const identity of identities) {
-      const existing = existingIdentities.find((id) => id.email === identity.email);
+      const existing = existingByEmail.get(identity.email.toLowerCase());
       if (existing) {
-        update[existing.id] = { email: identity.email, name: identity.name };
+        // Identity email is immutable: RFC 8621 only allows updating name
+        // (and signature/replyTo/bcc/textSignature), and Stalwart rejects an
+        // email in the update object.
+        update[existing.id] = { name: identity.name };
       } else {
         const tempId = `temp-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
         create[tempId] = { email: identity.email, name: identity.name };
       }
     }
+
+    const previousEmails = new Set(
+      (options.previousEmails ?? []).map((email) => email.toLowerCase())
+    );
+    const protectedEmails = new Set(
+      (options.protectedEmails ?? []).map((email) => email.toLowerCase())
+    );
+    const destroy = existingIdentities
+      .filter((identity) => identity.mayDelete !== false)
+      .filter((identity) => !protectedEmails.has(identity.email.toLowerCase()))
+      .filter((identity) => previousEmails.has(identity.email.toLowerCase()))
+      .filter((identity) => !wantedEmails.has(identity.email.toLowerCase()))
+      .map((identity) => identity.id);
 
     const requestBody: any = {
       accountId: targetAccountId,
@@ -852,9 +875,16 @@ export class JMAPClient {
     if (Object.keys(update).length > 0) {
       requestBody.update = update;
     }
+    if (destroy.length > 0) {
+      requestBody.destroy = destroy;
+    }
 
-    if (Object.keys(create).length === 0 && Object.keys(update).length === 0) {
-      return { created: {}, updated: {} };
+    if (
+      Object.keys(create).length === 0 &&
+      Object.keys(update).length === 0 &&
+      destroy.length === 0
+    ) {
+      return { created: {}, updated: {}, destroyed: [] };
     }
 
     const response = await this.requestWithUsing(
@@ -875,13 +905,32 @@ export class JMAPClient {
       updated?: Record<string, JMAPIdentity>;
       notCreated?: Record<string, any>;
       notUpdated?: Record<string, any>;
+      notDestroyed?: Record<string, any>;
     };
+
+    if (data.notCreated && Object.keys(data.notCreated).length > 0) {
+      throw new Error(
+        `Identity/set could not create ${Object.keys(data.notCreated).length} identity(ies): ${JSON.stringify(data.notCreated)}`
+      );
+    }
+    if (data.notUpdated && Object.keys(data.notUpdated).length > 0) {
+      throw new Error(
+        `Identity/set could not update ${Object.keys(data.notUpdated).length} identity(ies): ${JSON.stringify(data.notUpdated)}`
+      );
+    }
+    if (data.notDestroyed && Object.keys(data.notDestroyed).length > 0) {
+      throw new Error(
+        `Identity/set could not destroy ${Object.keys(data.notDestroyed).length} identity(ies): ${JSON.stringify(data.notDestroyed)}`
+      );
+    }
 
     return {
       created: data.created || {},
       updated: data.updated || {},
+      destroyed: destroy,
       notCreated: data.notCreated,
       notUpdated: data.notUpdated,
+      notDestroyed: data.notDestroyed,
     };
   }
 

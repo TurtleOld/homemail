@@ -193,11 +193,13 @@ export type OutgoingAttachment = {
 
 export type Draft = {
   id?: string;
+  from?: { email: string; name?: string };
   to: string[];
   cc?: string[];
   bcc?: string[];
   subject: string;
   html: string;
+  identityId?: string;
   attachments?: DraftAttachment[];
 };
 

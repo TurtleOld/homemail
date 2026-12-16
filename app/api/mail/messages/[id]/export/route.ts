@@ -1,9 +1,29 @@
+import { readFile } from 'node:fs/promises';
+import path from 'node:path';
 import { NextRequest, NextResponse } from 'next/server';
 import { getSession } from '@/lib/session';
 import { getMailProviderForAccount } from '@/lib/get-provider';
 import { readStorage } from '@/lib/storage';
 import { logger } from '@/lib/logger';
 import { oauthReauthorizationResponse } from '@/lib/mail-route-errors';
+
+let pdfFontBase64: string | null = null;
+
+/**
+ * Loads the Unicode font embedded into exported PDFs.
+ *
+ * jsPDF's built-in fonts cover Latin only and leave Cyrillic blank, so a font
+ * with Cyrillic glyphs travels with the app.
+ *
+ * Returns:
+ *   Base64 content of the font file.
+ */
+async function loadPdfFont(): Promise<string> {
+  if (pdfFontBase64) return pdfFontBase64;
+  const fontPath = path.join(process.cwd(), 'public', 'fonts', 'Geist-Regular.ttf');
+  pdfFontBase64 = (await readFile(fontPath)).toString('base64');
+  return pdfFontBase64;
+}
 
 function formatEmailAddress(addr: { email: string; name?: string }): string {
   if (addr.name) {
@@ -49,6 +69,10 @@ export async function GET(
       try {
         const { jsPDF } = await import('jspdf');
         const doc = new jsPDF();
+        const font = await loadPdfFont();
+        doc.addFileToVFS('Geist-Regular.ttf', font);
+        doc.addFont('Geist-Regular.ttf', 'Geist', 'normal');
+        doc.setFont('Geist');
 
         let y = 20;
         const pageWidth = doc.internal.pageSize.getWidth();

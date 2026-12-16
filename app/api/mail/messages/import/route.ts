@@ -7,14 +7,27 @@ import { oauthReauthorizationResponse } from '@/lib/mail-route-errors';
 import { readBodyWithLimit } from '@/lib/request-body';
 import { checkRateLimit } from '@/lib/rate-limit';
 import { getClientIp } from '@/lib/client-ip';
+import { isBase64 } from '@/lib/attachment-input';
 import { simpleParser } from 'mailparser';
 
 const MAX_EML_IMPORT_BYTES = 25 * 1024 * 1024;
+const MAX_EML_IMPORT_BODY_BYTES = 35 * 1024 * 1024;
 
-const importSchema = z.object({
-  emlContent: z.string().min(1),
-  folderId: z.string().optional(),
-});
+const importSchema = z
+  .object({
+    emlBase64: z
+      .string()
+      .min(1)
+      .refine(isBase64, {
+        message: 'EML content must be base64',
+      })
+      .optional(),
+    emlContent: z.string().min(1).optional(),
+    folderId: z.string().optional(),
+  })
+  .refine((data) => data.emlBase64 !== undefined || data.emlContent !== undefined, {
+    message: 'EML content is required',
+  });
 
 export async function POST(request: NextRequest) {
   const session = await getSession();
@@ -38,7 +51,7 @@ export async function POST(request: NextRequest) {
   }
 
   try {
-    const rawBody = await readBodyWithLimit(request, MAX_EML_IMPORT_BYTES);
+    const rawBody = await readBodyWithLimit(request, MAX_EML_IMPORT_BODY_BYTES);
     if (rawBody === null) {
       return NextResponse.json({ error: 'EML message is too large' }, { status: 413 });
     }
@@ -53,7 +66,14 @@ export async function POST(request: NextRequest) {
 
     const provider = getMailProviderForAccount(session.accountId);
 
-    const parsed = await simpleParser(data.emlContent);
+    const emlBuffer =
+      data.emlBase64 !== undefined
+        ? Buffer.from(data.emlBase64, 'base64')
+        : Buffer.from(data.emlContent ?? '', 'utf8');
+    if (emlBuffer.length > MAX_EML_IMPORT_BYTES) {
+      return NextResponse.json({ error: 'EML message is too large' }, { status: 413 });
+    }
+    const parsed = await simpleParser(emlBuffer);
 
     const fromAddr = Array.isArray(parsed.from) 
       ? parsed.from[0]
@@ -90,6 +110,7 @@ export async function POST(request: NextRequest) {
 
     if (provider && 'importMessage' in provider) {
       const messageId = await (provider as any).importMessage(session.accountId, {
+        emlContent: data.emlBase64 !== undefined ? emlBuffer : data.emlContent,
         from: { email: from.address, name: from.name },
         to: to.map((email) => ({ email })),
         cc: cc.length > 0 ? cc.map((email) => ({ email })) : undefined,

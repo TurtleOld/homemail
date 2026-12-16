@@ -11,6 +11,10 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import type { Draft } from '@/lib/types';
 
 const editorState = vi.hoisted(() => ({ html: '<p>Hello</p>' }));
+const queryState = vi.hoisted(() => ({
+  identities: [] as Array<{ id: string; email: string; name?: string }>,
+  isLoading: false,
+}));
 
 vi.mock('@tiptap/starter-kit', () => ({ default: { configure: () => ({}) } }));
 
@@ -42,7 +46,12 @@ vi.mock('next-intl', () => ({ useTranslations: () => (key: string) => key }));
 
 vi.mock('sonner', () => ({ toast: { error: vi.fn(), success: vi.fn() } }));
 
-vi.mock('@tanstack/react-query', () => ({ useQuery: () => ({ data: [] }) }));
+vi.mock('@tanstack/react-query', () => ({
+  useQuery: ({ queryKey }: { queryKey?: unknown[] }) =>
+    queryKey?.[0] === 'mail-identities'
+      ? { data: queryState.identities, isLoading: queryState.isLoading }
+      : { data: [] },
+}));
 
 vi.mock('@/components/contact-autocomplete', () => ({
   ContactAutocomplete: ({
@@ -63,6 +72,7 @@ vi.mock('@/components/contact-autocomplete', () => ({
 }));
 
 import { Compose } from '@/components/compose';
+import { toast } from 'sonner';
 
 type SaveResponse = { success?: boolean; id: string; attachments?: unknown[] };
 
@@ -70,6 +80,14 @@ type SaveResponse = { success?: boolean; id: string; attachments?: unknown[] };
 let pendingSaves: Array<(response: SaveResponse) => void> = [];
 /** Bodies of the save requests, in the order the composer sent them. */
 let saveBodies: Array<Record<string, unknown>> = [];
+/** Bodies of the send requests, in the order the composer sent them. */
+let sendBodies: Array<Record<string, unknown>> = [];
+/** URLs of draft delete requests. */
+let deleteRequests: string[] = [];
+/** Pending delete responses when a test holds the request in flight. */
+let pendingDeletes: Array<(response: unknown) => void> = [];
+/** Whether draft delete requests wait for the test to release them. */
+let holdDeletes = false;
 
 function jsonResponse(body: unknown) {
   return { ok: true, status: 200, json: async () => body } as unknown as Response;
@@ -97,6 +115,8 @@ function renderCompose(options: {
   onClose?: () => void;
   onMinimize?: (draft: any) => void;
   onDraftSaved?: (saved: any) => void;
+  onDraftDeleted?: (tabId: string) => void;
+  identities?: Array<{ id: string; email: string; name?: string }>;
 }) {
   return render(
     <Compose
@@ -106,6 +126,8 @@ function renderCompose(options: {
       onClose={options.onClose ?? (() => {})}
       onMinimize={options.onMinimize ?? (() => {})}
       onDraftSaved={options.onDraftSaved}
+      onDraftDeleted={options.onDraftDeleted}
+      identities={options.identities}
     />
   );
 }
@@ -154,7 +176,15 @@ describe('Compose draft saving', () => {
   beforeEach(() => {
     pendingSaves = [];
     saveBodies = [];
+    sendBodies = [];
+    deleteRequests = [];
+    pendingDeletes = [];
+    holdDeletes = false;
+    queryState.identities = [];
+    queryState.isLoading = false;
     editorState.html = '<p>Hello</p>';
+    vi.mocked(toast.error).mockClear();
+    vi.mocked(toast.success).mockClear();
     document.cookie = 'csrf_token=test-token';
     // The composer keeps `suppressDirtyRef` in a frame callback; running it at once
     // keeps the assertions independent of frame timing under a loaded test run.
@@ -171,6 +201,19 @@ describe('Compose draft saving', () => {
           return new Promise<Response>((resolve) => {
             pendingSaves.push((body) => resolve(jsonResponse(body)));
           });
+        }
+        if (url.startsWith('/api/mail/drafts?id=') && init?.method === 'DELETE') {
+          deleteRequests.push(String(url));
+          if (holdDeletes) {
+            return new Promise<Response>((resolve) => {
+              pendingDeletes.push((body) => resolve(jsonResponse(body)));
+            });
+          }
+          return Promise.resolve(jsonResponse({ success: true }));
+        }
+        if (url === '/api/mail/send') {
+          sendBodies.push(JSON.parse(String(init?.body ?? '{}')));
+          return Promise.resolve(jsonResponse({ success: true, messageId: 'sent-1' }));
         }
         return Promise.resolve(jsonResponse({}));
       })
@@ -454,5 +497,215 @@ describe('Compose draft saving', () => {
 
     expect(screen.queryByDisplayValue('cc@example.test')).not.toBeInTheDocument();
     expect(screen.queryByPlaceholderText('ccPlaceholder')).not.toBeInTheDocument();
+  });
+  it('does not send a message with an empty subject', async () => {
+    renderCompose({ initialDraft: draft({ subject: '   ' }) });
+
+    fireEvent.click(screen.getByRole('button', { name: 'send' }));
+    await flush();
+
+    expect(sendBodies).toHaveLength(0);
+    expect(toast.error).toHaveBeenCalledWith('subjectRequired');
+  });
+
+  it('does not send immediately when scheduled send has no date or time', async () => {
+    renderCompose({});
+
+    fireEvent.click(screen.getByRole('button', { name: 'advancedOptions' }));
+    fireEvent.click(screen.getByLabelText('scheduleSend'));
+    fireEvent.click(screen.getByRole('button', { name: 'scheduledSend' }));
+    await flush();
+
+    expect(sendBodies).toHaveLength(0);
+    expect(toast.error).toHaveBeenCalledWith('scheduledDateTimeRequired');
+  });
+
+  it('deletes the saved draft through the drafts API', async () => {
+    const onClose = vi.fn();
+    const onDraftDeleted = vi.fn();
+    renderCompose({ tabId: 'tab-a', onClose, onDraftDeleted });
+
+    fireEvent.click(screen.getByRole('button', { name: 'deleteDraft' }));
+    await flush();
+
+    expect(deleteRequests).toEqual(['/api/mail/drafts?id=draft-a']);
+    expect(onDraftDeleted).toHaveBeenCalledWith('tab-a');
+    expect(onClose).toHaveBeenCalled();
+  });
+
+  it('saves and sends with the selected sender identity', async () => {
+    const identities = [
+      { id: 'identity-main', email: 'user@example.test', name: 'Main User' },
+      { id: 'identity-alias', email: 'alias@example.test', name: 'Alias Name' },
+    ];
+    renderCompose({ tabId: 'tab-a', identities });
+
+    fireEvent.change(screen.getByLabelText('fromLabel'), {
+      target: { value: 'identity-alias' },
+    });
+    fireEvent.click(screen.getByLabelText('close'));
+    await flush();
+    expect(saveBodies[0]).toMatchObject({ identityId: 'identity-alias' });
+    await settleSaves({ id: 'draft-a2', attachments: [] });
+
+    fireEvent.click(screen.getByRole('button', { name: 'send' }));
+    await flush();
+
+    expect(sendBodies[0]).toMatchObject({ identityId: 'identity-alias' });
+  });
+  it('restores the From identity of a draft opened from the Drafts folder', async () => {
+    queryState.identities = [
+      { id: 'identity-main', email: 'user@example.test', name: 'Main User' },
+      { id: 'identity-alias', email: 'alias@example.test', name: 'Alias Name' },
+    ];
+    renderCompose({
+      tabId: 'tab-a',
+      initialDraft: draft({ from: { email: 'alias@example.test', name: 'Alias Name' } }),
+    });
+    await flush();
+
+    expect(screen.getByLabelText('fromLabel')).toHaveValue('identity-alias');
+
+    fireEvent.click(screen.getByLabelText('close'));
+    await flush();
+    expect(saveBodies[0]).toMatchObject({ identityId: 'identity-alias' });
+  });
+
+  it('falls back to the default sender when the draft From alias was deleted', async () => {
+    queryState.identities = [
+      { id: 'identity-main', email: 'user@example.test', name: 'Main User' },
+    ];
+    renderCompose({
+      tabId: 'tab-a',
+      initialDraft: draft({ from: { email: 'removed-alias@example.test' } }),
+    });
+    await flush();
+
+    expect(screen.getByLabelText('fromLabel')).toHaveValue('identity-main');
+    expect(toast.error).toHaveBeenCalledWith('senderIdentityUnavailable');
+  });
+
+  it('blocks sending and saving while the draft delete request is in flight', async () => {
+    holdDeletes = true;
+    const onClose = vi.fn();
+    renderCompose({ tabId: 'tab-a', onClose });
+
+    fireEvent.change(screen.getByPlaceholderText('subjectPlaceholder'), {
+      target: { value: 'Edited before delete' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'deleteDraft' }));
+    await flush();
+
+    expect(deleteRequests).toHaveLength(1);
+    expect(screen.getByRole('button', { name: 'send' })).toBeDisabled();
+
+    fireEvent.click(screen.getByRole('button', { name: 'send' }));
+    fireEvent.click(screen.getByLabelText('close'));
+    await flush();
+
+    expect(sendBodies).toHaveLength(0);
+    expect(saveBodies).toHaveLength(0);
+
+    await act(async () => {
+      pendingDeletes[0]!({ success: true });
+    });
+    await flush();
+
+    expect(onClose).toHaveBeenCalled();
+  });
+
+  it('does not autosave over a draft being deleted', async () => {
+    vi.useFakeTimers();
+    try {
+      holdDeletes = true;
+      const onClose = vi.fn();
+      renderCompose({ tabId: 'tab-a', onClose });
+
+      fireEvent.change(screen.getByPlaceholderText('subjectPlaceholder'), {
+        target: { value: 'Edited before delete' },
+      });
+      fireEvent.click(screen.getByRole('button', { name: 'deleteDraft' }));
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(deleteRequests).toHaveLength(1);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(15_000);
+      });
+
+      expect(saveBodies).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+  it('ignores a removed alias still present in stale settings when matching draft From', async () => {
+    queryState.identities = [
+      { id: 'identity-main', email: 'user@example.test', name: 'Main User' },
+    ];
+    renderCompose({
+      tabId: 'tab-a',
+      identities: [
+        { id: 'stale-id', email: 'removed-alias@example.test', name: 'Removed' },
+        { id: 'identity-main', email: 'user@example.test', name: 'Main User' },
+      ],
+      initialDraft: draft({ from: { email: 'removed-alias@example.test' } }),
+    });
+    await flush();
+
+    expect(screen.getByLabelText('fromLabel')).toHaveValue('identity-main');
+    expect(toast.error).toHaveBeenCalledWith('senderIdentityUnavailable');
+  });
+  it('does not send or save a draft with saved From while identities are loading', async () => {
+    queryState.isLoading = true;
+    renderCompose({
+      tabId: 'tab-a',
+      identities: [
+        { id: 'identity-main', email: 'user@example.test', name: 'Main User' },
+        { id: 'identity-alias', email: 'alias@example.test', name: 'Alias Name' },
+      ],
+      initialDraft: draft({ from: { email: 'alias@example.test' } }),
+    });
+    await flush();
+
+    expect(screen.getByRole('button', { name: 'send' })).toBeDisabled();
+    fireEvent.click(screen.getByRole('button', { name: 'send' }));
+    fireEvent.click(screen.getByLabelText('close'));
+    await flush();
+
+    expect(sendBodies).toHaveLength(0);
+    expect(saveBodies).toHaveLength(0);
+  });
+
+  it('shows senderIdentityUnavailable when the identities list loads empty for a draft From', async () => {
+    queryState.identities = [];
+    queryState.isLoading = false;
+    renderCompose({
+      tabId: 'tab-a',
+      initialDraft: draft({ from: { email: 'alias@example.test' } }),
+    });
+    await flush();
+
+    expect(toast.error).toHaveBeenCalledWith('senderIdentityUnavailable');
+  });
+  it('does not use a settings alias id as identityId when server identities failed to load', async () => {
+    queryState.identities = [];
+    queryState.isLoading = false;
+    renderCompose({
+      tabId: 'tab-a',
+      identities: [
+        { id: 'local-alias-id', email: 'alias@example.test', name: 'Local Alias' },
+      ],
+      initialDraft: draft({ from: { email: 'alias@example.test' } }),
+    });
+    await flush();
+
+    expect(toast.error).toHaveBeenCalledWith('senderIdentityUnavailable');
+    expect(screen.queryByLabelText('fromLabel')).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByLabelText('close'));
+    await flush();
+    expect(saveBodies[0]).not.toHaveProperty('identityId');
   });
 });

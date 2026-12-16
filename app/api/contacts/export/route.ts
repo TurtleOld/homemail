@@ -21,19 +21,30 @@ function vcardValue(value: string): string {
     .replace(/([;,])/g, '\\$1');
 }
 
+function vcardNameParts(name: string): { family: string; given: string } {
+  const trimmed = name.trim();
+  if (trimmed.includes(',')) {
+    const [family, ...rest] = trimmed.split(',');
+    return { family: (family ?? '').trim(), given: rest.join(',').trim() };
+  }
+  const parts = trimmed.split(/\s+/).filter(Boolean);
+  return {
+    family: parts.length > 1 ? parts.slice(1).join(' ') : '',
+    given: parts[0] ?? '',
+  };
+}
+
 function contactToVCard(contact: Contact): string {
   const lines: string[] = [];
   lines.push('BEGIN:VCARD');
   lines.push('VERSION:3.0');
   if (contact.name) {
-    const nameParts = contact.name.split(' ');
-    const givenName = nameParts[0] || '';
-    const familyName = nameParts.slice(1).join(' ') || '';
+    const { family, given } = vcardNameParts(contact.name);
     lines.push(`FN:${vcardValue(contact.name)}`);
-    lines.push(`N:${vcardValue(familyName)};${vcardValue(givenName)};;;`);
+    lines.push(`N:${vcardValue(family)};${vcardValue(given)};;;`);
   } else {
     lines.push(`FN:${vcardValue(contact.email)}`);
-    lines.push(`N:;;;${vcardValue(contact.email)};;`);
+    lines.push('N:;;;;');
   }
   lines.push(`EMAIL:${vcardValue(contact.email)}`);
   if (contact.phone) {

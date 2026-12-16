@@ -26,17 +26,30 @@ async function getFolders(): Promise<Folder[]> {
   return res.json();
 }
 
-async function importEmail(emlContent: string, folderId?: string): Promise<{ success: boolean; messageId: string }> {
+async function importEmail(emlBase64: string, folderId?: string): Promise<{ success: boolean; messageId: string }> {
   const res = await fetch('/api/mail/messages/import', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ emlContent, folderId }),
+    body: JSON.stringify({ emlBase64, folderId }),
   });
   if (!res.ok) {
     const data = await res.json().catch(() => ({}));
     throw new Error(data.error || 'Failed to import email');
   }
   return res.json();
+}
+
+function readFileAsBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = String(reader.result ?? '');
+      const comma = result.indexOf(',');
+      resolve(comma >= 0 ? result.slice(comma + 1) : result);
+    };
+    reader.onerror = () => reject(reader.error ?? new Error('Failed to read file'));
+    reader.readAsDataURL(file);
+  });
 }
 
 interface EmailImportProps {
@@ -57,21 +70,9 @@ export function EmailImport({ open, onClose }: EmailImportProps) {
   });
 
   const importMutation = useMutation({
-    mutationFn: ({ file, folderId }: { file: File; folderId?: string }) => {
-      return new Promise<{ success: boolean; messageId: string }>((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = async (e) => {
-          try {
-            const content = e.target?.result as string;
-            const result = await importEmail(content, folderId);
-            resolve(result);
-          } catch (error) {
-            reject(error);
-          }
-        };
-        reader.onerror = reject;
-        reader.readAsText(file);
-      });
+    mutationFn: async ({ file, folderId }: { file: File; folderId?: string }) => {
+      const content = await readFileAsBase64(file);
+      return importEmail(content, folderId);
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['messages'] });
@@ -98,8 +99,10 @@ export function EmailImport({ open, onClose }: EmailImportProps) {
           for (const emlName of emlFiles) {
             const emlFile = zip.files[emlName];
             if (emlFile && !emlFile.dir) {
-              const content = await emlFile.async('string');
-              const blob = new Blob([content], { type: 'message/rfc822' });
+              const bytes = await emlFile.async('uint8array');
+              const blob = new Blob([bytes as unknown as BlobPart], {
+                type: 'message/rfc822',
+              });
               const extractedFile = new File([blob], emlName, { type: 'message/rfc822' });
               setSelectedFiles((prev) => [...prev, extractedFile]);
             }

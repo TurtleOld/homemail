@@ -81,6 +81,7 @@ export interface MinimizedDraft {
   showBcc: boolean;
   subject: string;
   html: string;
+  identityId?: string;
   attachments?: DraftAttachment[];
 }
 
@@ -98,6 +99,7 @@ export interface SavedDraftTab {
   showBcc: boolean;
   subject: string;
   html: string;
+  identityId?: string;
   attachments: DraftAttachment[];
 }
 
@@ -230,6 +232,8 @@ interface ComposeProps {
   onDraftSaved?: (saved: SavedDraftTab) => void;
   /** Called with the tab of a draft that was sent, so it is no longer offered. */
   onDraftSent?: (tabId: string) => void;
+  /** Called with the tab of a draft that was deleted, so it is no longer offered. */
+  onDraftDeleted?: (tabId: string) => void;
   initialDraft?: Draft | null;
   /** Stable identity of the minimized tab this composer works on, if any. */
   tabId?: string;
@@ -244,6 +248,7 @@ interface ComposeProps {
   forwardFrom?: { subject: string; body: string };
   signatures?: Signature[];
   mode?: 'floating' | 'inline';
+  identities?: Array<{ id: string; email: string; name?: string }>;
 }
 
 export function Compose({
@@ -252,12 +257,14 @@ export function Compose({
   onMinimize,
   onDraftSaved,
   onDraftSent,
+  onDraftDeleted,
   initialDraft,
   tabId,
   replyTo,
   forwardFrom,
   signatures = [],
   mode = 'floating',
+  identities: identitiesProp,
 }: ComposeProps) {
   const t = useTranslations('compose');
   const tCommon = useTranslations('common');
@@ -267,8 +274,10 @@ export function Compose({
   const [showCc, setShowCc] = useState(false);
   const [showBcc, setShowBcc] = useState(false);
   const [subject, setSubject] = useState('');
+  const [selectedIdentityId, setSelectedIdentityId] = useState<string | undefined>(undefined);
   const [saving, setSaving] = useState(false);
   const [sending, setSending] = useState(false);
+  const [deleting, setDeleting] = useState(false);
   const [draftId, setDraftId] = useState<string | undefined>(initialDraft?.id);
   const [isDirty, setIsDirty] = useState(false);
   const [attachments, setAttachments] = useState<AttachmentFile[]>([]);
@@ -295,8 +304,20 @@ export function Compose({
   const attachmentsRef = useRef(attachments);
   const fileAddQueueRef = useRef<Promise<void>>(Promise.resolve());
   const sendInProgressRef = useRef(false);
+  const deleteInProgressRef = useRef(false);
+  const resolvedDraftFromRef = useRef<string | null>(null);
   const tabIdRef = useRef('');
-  const draftStateRef = useRef({ draftId, to, cc, bcc, showCc, showBcc, subject, attachments });
+  const draftStateRef = useRef({
+    draftId,
+    to,
+    cc,
+    bcc,
+    showCc,
+    showBcc,
+    subject,
+    identityId: undefined as string | undefined,
+    attachments,
+  });
   const onDraftSavedRef = useRef(onDraftSaved);
   const [selectedTemplateId, setSelectedTemplateId] = useState<string | null>(null);
   const [templateVariableValues, setTemplateVariableValues] = useState<Record<string, string>>({});
@@ -355,6 +376,42 @@ export function Compose({
     templates.find((template) => template.id === selectedTemplateId) ?? null;
   const templateVariables = selectedTemplate ? extractTemplateVariables(selectedTemplate) : [];
 
+  const { data: fetchedIdentities = [], isLoading: identitiesLoading } = useQuery<
+    Array<{ id: string; email: string; name?: string }>
+  >({
+    queryKey: ['mail-identities'],
+    queryFn: async () => {
+      const res = await fetch('/api/mail/identities');
+      if (!res.ok) return [];
+      const data = await res.json();
+      return Array.isArray(data) ? data : [];
+    },
+    enabled: open,
+    staleTime: 60000,
+  });
+
+  const needsSenderResolution = Boolean(initialDraft?.from?.email && !initialDraft?.identityId);
+  const senderIdentities = (() => {
+    if (fetchedIdentities.length === 0) {
+      return needsSenderResolution ? [] : identitiesProp ?? [];
+    }
+    const byEmail = new Map<string, { id: string; email: string; name?: string }>();
+    for (const identity of fetchedIdentities) {
+      byEmail.set(identity.email.toLowerCase(), identity);
+    }
+    for (const identity of identitiesProp ?? []) {
+      const key = identity.email.toLowerCase();
+      const existing = byEmail.get(key);
+      if (existing && !existing.name && identity.name) {
+        byEmail.set(key, { ...existing, name: identity.name });
+      }
+    }
+    return [...byEmail.values()];
+  })();
+  const effectiveIdentityId = selectedIdentityId ?? senderIdentities[0]?.id;
+  const senderResolutionPending =
+    needsSenderResolution && Boolean(identitiesLoading);
+
   useEffect(() => {
     if (signatures.length > 0) {
       const defaultSig = signatures.find((s) => s.isDefault);
@@ -399,10 +456,12 @@ export function Compose({
     hydratedAttachmentsRef.current = hydrationKey;
     setSelectedTemplateId(null);
     setTemplateVariableValues({});
+    resolvedDraftFromRef.current = null;
 
     tabIdRef.current = tabId ?? `draft_${Date.now()}`;
     sessionIdRef.current += 1;
     isDirtyRef.current = false;
+    setSelectedIdentityId(initialDraft?.identityId);
 
     let fields: ComposerFields = {
       to: '',
@@ -471,6 +530,42 @@ export function Compose({
     didInitRef.current = true;
   }, [initialDraft, replyTo, forwardFrom, editor, open, signatures, tabId]);
 
+  const initialFromEmail = initialDraft?.from?.email;
+
+  useEffect(() => {
+    if (
+      !open ||
+      !initialDraft ||
+      initialDraft.identityId ||
+      !initialFromEmail ||
+      identitiesLoading
+    ) {
+      return;
+    }
+
+    const resolutionKey = `${tabId ?? initialDraft.id ?? ''}:${initialFromEmail.toLowerCase()}`;
+    if (resolvedDraftFromRef.current === resolutionKey) return;
+    resolvedDraftFromRef.current = resolutionKey;
+
+    const match = fetchedIdentities.find(
+      (identity) => identity.email.toLowerCase() === initialFromEmail.toLowerCase()
+    );
+    if (match) {
+      setSelectedIdentityId(match.id);
+    } else {
+      setSelectedIdentityId(undefined);
+      toast.error(t('senderIdentityUnavailable'));
+    }
+  }, [
+    open,
+    initialDraft,
+    initialFromEmail,
+    identitiesLoading,
+    fetchedIdentities,
+    tabId,
+    t,
+  ]);
+
   useEffect(() => {
     if (!open || mode !== 'inline') return;
     const frame = requestAnimationFrame(() => {
@@ -485,8 +580,18 @@ export function Compose({
   }, [onDraftSaved]);
 
   useEffect(() => {
-    draftStateRef.current = { draftId, to, cc, bcc, showCc, showBcc, subject, attachments };
-  }, [draftId, to, cc, bcc, showCc, showBcc, subject, attachments]);
+    draftStateRef.current = {
+      draftId,
+      to,
+      cc,
+      bcc,
+      showCc,
+      showBcc,
+      subject,
+      identityId: effectiveIdentityId,
+      attachments,
+    };
+  }, [draftId, to, cc, bcc, showCc, showBcc, subject, effectiveIdentityId, attachments]);
 
   useEffect(() => {
     isDirtyRef.current = isDirty;
@@ -527,6 +632,11 @@ export function Compose({
     setTemplateVariableValues((current) => ({ ...current, [name]: value }));
   };
 
+  const handleIdentityChange = (value: string) => {
+    setSelectedIdentityId(value);
+    markDirty();
+  };
+
   useEffect(() => {
     if (!editor) return;
     const handleUpdate = () => {
@@ -548,6 +658,7 @@ export function Compose({
   }, [to, cc, bcc, subject, showCc, showBcc, open, markDirty]);
 
   const performSave = useCallback(async (): Promise<SaveDraftResult> => {
+    if (deleteInProgressRef.current || senderResolutionPending) return { status: 'stale' };
     if (!editor) return { status: 'empty' };
 
     const state = draftStateRef.current;
@@ -581,6 +692,7 @@ export function Compose({
           bcc: bccList,
           subject: state.subject,
           html,
+          identityId: state.identityId,
           attachments: draftAttachmentPayload(sent),
         }),
       });
@@ -611,6 +723,7 @@ export function Compose({
         showBcc: state.showBcc,
         subject: state.subject,
         html,
+        identityId: state.identityId,
         attachments: tabAttachments,
       };
 
@@ -719,22 +832,58 @@ export function Compose({
     return saveQueueRef.current!.run();
   }, []);
 
+  const handleDeleteDraft = async () => {
+    if (sendInProgressRef.current || deleteInProgressRef.current) return;
+    deleteInProgressRef.current = true;
+    setDeleting(true);
+    try {
+      await saveQueueRef.current?.wait();
+      const id = draftStateRef.current.draftId;
+      if (id) {
+        const csrfToken = await getCsrfToken();
+        const res = await fetch(`/api/mail/drafts?id=${encodeURIComponent(id)}`, {
+          method: 'DELETE',
+          headers: csrfToken ? { 'x-csrf-token': csrfToken } : {},
+        });
+        if (!res.ok) {
+          toast.error(t('draftDeleteError'));
+          return;
+        }
+      }
+      isDirtyRef.current = false;
+      setIsDirty(false);
+      onDraftDeleted?.(tabIdRef.current);
+      onClose();
+    } catch (error) {
+      console.error('Failed to delete draft:', error);
+      toast.error(t('draftDeleteError'));
+    } finally {
+      deleteInProgressRef.current = false;
+      setDeleting(false);
+    }
+  };
+
   useEffect(() => {
     if (!open || !editor) return;
 
     const interval = setInterval(() => {
       // A send owns the draft until it is done: a save replacing it would change
       // the id and the attachment references the send is addressing.
-      if (isDirty && !sendInProgressRef.current) {
+      if (
+        isDirty &&
+        !sendInProgressRef.current &&
+        !deleteInProgressRef.current &&
+        !senderResolutionPending
+      ) {
         saveDraft();
       }
     }, 10000);
 
     return () => clearInterval(interval);
-  }, [open, editor, saveDraft, isDirty]);
+  }, [open, editor, saveDraft, isDirty, senderResolutionPending]);
 
   const handleSend = async () => {
-    if (!editor) return;
+    if (!editor || deleteInProgressRef.current || senderResolutionPending) return;
 
     const sendTabId = tabIdRef.current;
     const toList = parseEmailList(draftStateRef.current.to);
@@ -748,6 +897,11 @@ export function Compose({
         toast.error(t('invalidEmail', { email }));
         return;
       }
+    }
+
+    if (!subject.trim()) {
+      toast.error(t('subjectRequired'));
+      return;
     }
 
     setSending(true);
@@ -784,24 +938,27 @@ export function Compose({
         subject: sendState.subject,
         html,
         draftId: sendState.draftId,
+        identityId: sendState.identityId,
         attachments: draftAttachmentPayload(sendState.attachments),
         requestReadReceipt,
         ...(replyTo?.inReplyTo ? { inReplyTo: replyTo.inReplyTo } : {}),
         ...(replyTo?.references?.length ? { references: replyTo.references } : {}),
       };
 
-      if (scheduledSend && scheduledDate && scheduledTime) {
-        const sendAt = new Date(`${scheduledDate}T${scheduledTime}`);
-        if (sendAt.getTime() > Date.now()) {
-          body.scheduledSend = {
-            enabled: true,
-            sendAt: sendAt.toISOString(),
-          };
-        } else {
-          toast.error(t('pasteDateError'));
-          setSending(false);
+      if (scheduledSend) {
+        if (!scheduledDate || !scheduledTime) {
+          toast.error(t('scheduledDateTimeRequired'));
           return;
         }
+        const sendAt = new Date(`${scheduledDate}T${scheduledTime}`);
+        if (!(sendAt.getTime() > Date.now())) {
+          toast.error(t('pasteDateError'));
+          return;
+        }
+        body.scheduledSend = {
+          enabled: true,
+          sendAt: sendAt.toISOString(),
+        };
       }
 
       const csrfToken = await getCsrfToken();
@@ -1025,7 +1182,13 @@ export function Compose({
   };
 
   const handleClose = async () => {
-    if (sendInProgressRef.current) return;
+    if (
+      sendInProgressRef.current ||
+      deleteInProgressRef.current ||
+      senderResolutionPending
+    ) {
+      return;
+    }
 
     let result = await saveDraft();
 
@@ -1056,6 +1219,7 @@ export function Compose({
         showBcc: snapshot.showBcc,
         subject: snapshot.subject,
         html: editor?.getHTML() || '',
+        identityId: snapshot.identityId,
         attachments: snapshot.attachments,
       });
     } else {
@@ -1127,6 +1291,28 @@ export function Compose({
       </div>
       <div className="flex-1 overflow-auto space-y-4 p-4 max-md:space-y-2 max-md:p-3">
         <div>
+          {senderIdentities.length > 0 && (
+            <div className="mb-2 flex items-center gap-2">
+              <label htmlFor="compose-from" className="text-sm text-muted-foreground">
+                {t('fromLabel')}
+              </label>
+              <select
+                id="compose-from"
+                aria-label={t('fromLabel')}
+                value={effectiveIdentityId ?? ''}
+                onChange={(event) => handleIdentityChange(event.target.value)}
+                className="min-w-0 flex-1 rounded-md border border-input bg-background px-3 py-2 text-sm"
+              >
+                {senderIdentities.map((identity) => (
+                  <option key={identity.id} value={identity.id}>
+                    {identity.name
+                      ? `${identity.name} <${identity.email}>`
+                      : identity.email}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
           <ContactAutocomplete
             value={to}
             onChange={setTo}
@@ -1514,6 +1700,15 @@ export function Compose({
         )}
       </div>
       <div className="flex flex-shrink-0 items-center gap-2 border-t border-border px-4 py-3">
+        <Button
+          variant="ghost"
+          size="sm"
+          onClick={handleDeleteDraft}
+          disabled={sending || saving || deleting}
+          className="text-destructive hover:bg-destructive/10 hover:text-destructive"
+        >
+          {t('deleteDraft')}
+        </Button>
         <Button variant="ghost" size="sm" onClick={handleClose} className="text-muted-foreground">
           {tCommon('cancel')}
         </Button>
@@ -1527,7 +1722,7 @@ export function Compose({
         </span>
         <Button
           onClick={handleSend}
-          disabled={sending || saving}
+          disabled={sending || saving || deleting || senderResolutionPending}
           size="sm"
           className="min-w-28 px-5 font-medium"
         >

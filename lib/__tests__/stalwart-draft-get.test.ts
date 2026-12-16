@@ -7,6 +7,7 @@
 
 import { describe, expect, it, vi } from 'vitest';
 import { StalwartJMAPProvider } from '@/providers/stalwart-jmap/stalwart-provider';
+import { OAuthReauthorizationRequiredError } from '@/lib/oauth-errors';
 
 /**
  * Builds a provider whose JMAP client is the given mock.
@@ -66,5 +67,16 @@ describe('StalwartJMAPProvider getDraft', () => {
     });
 
     await expect(provider.getDraft('account-1', 'missing')).resolves.toBeNull();
+  });
+
+  it('propagates a reauthorization error instead of reporting a missing draft', async () => {
+    const provider = providerWithClient({
+      getSession: vi.fn().mockResolvedValue(SESSION),
+      getEmails: vi.fn().mockRejectedValue(new OAuthReauthorizationRequiredError()),
+    });
+
+    await expect(provider.getDraft('account-1', 'draft-1')).rejects.toBeInstanceOf(
+      OAuthReauthorizationRequiredError
+    );
   });
 });

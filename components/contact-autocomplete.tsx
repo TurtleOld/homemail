@@ -27,12 +27,52 @@ async function searchContacts(query: string): Promise<Contact[]> {
   return res.json();
 }
 
+async function getContacts(): Promise<Contact[]> {
+  const res = await fetch('/api/contacts');
+  if (!res.ok) {
+    return [];
+  }
+  return res.json();
+}
+
 async function getContactGroups(): Promise<ContactGroup[]> {
   const res = await fetch('/api/contacts/groups');
   if (!res.ok) {
     return [];
   }
   return res.json();
+}
+
+/**
+ * Returns the recipient token the user is currently typing.
+ *
+ * Args:
+ *   value: Full value of the recipient field.
+ *   multiple: Whether the field holds a comma-separated list.
+ *
+ * Returns:
+ *   Text after the last comma for a multi-recipient field, otherwise the whole value.
+ */
+function currentToken(value: string, multiple: boolean): string {
+  if (!multiple) return value.trim();
+  const parts = value.split(',');
+  return (parts[parts.length - 1] ?? '').trim();
+}
+
+function completedRecipients(value: string, multiple: boolean): string[] {
+  if (!multiple) return [];
+  const parts = value.split(',');
+  parts.pop();
+  return parts.map((part) => part.trim()).filter(Boolean);
+}
+
+function extractEmail(entry: string): string {
+  const match = entry.match(/<([^>]+)>/);
+  return (match ? match[1]! : entry).trim().toLowerCase();
+}
+
+function contactEntry(contact: Contact): string {
+  return contact.name ? `${contact.name} <${contact.email}>` : contact.email;
 }
 
 export function ContactAutocomplete({
@@ -49,10 +89,20 @@ export function ContactAutocomplete({
   const listRef = useRef<HTMLDivElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
 
+  const token = currentToken(value, multiple);
+  const isGroupQuery = token.startsWith('@');
+
   const { data: contacts = [], isLoading } = useQuery<Contact[]>({
-    queryKey: ['contacts-search', value],
-    queryFn: () => searchContacts(value),
-    enabled: value.length > 0 && isOpen,
+    queryKey: ['contacts-search', token],
+    queryFn: () => searchContacts(token),
+    enabled: token.length > 0 && isOpen && !isGroupQuery,
+    staleTime: 5000,
+  });
+
+  const { data: allContacts = [], isLoading: isContactsLoading } = useQuery<Contact[]>({
+    queryKey: ['contacts'],
+    queryFn: getContacts,
+    enabled: token.length > 0 && isOpen && isGroupQuery,
     staleTime: 5000,
   });
 
@@ -62,13 +112,18 @@ export function ContactAutocomplete({
     staleTime: 60000,
   });
 
+  const matchingGroups = useMemo(() => {
+    if (!isGroupQuery) return [];
+    const groupName = token.substring(1).toLowerCase();
+    return groups.filter((group) => group.name.toLowerCase().startsWith(groupName));
+  }, [token, groups, isGroupQuery]);
+
   const groupContacts = useMemo(() => {
-    if (!value.startsWith('@')) return [];
-    const groupName = value.substring(1).toLowerCase();
-    const group = groups.find((g) => g.name.toLowerCase().startsWith(groupName));
-    if (!group) return [];
-    return contacts.filter((c) => c.groups?.includes(group.id));
-  }, [value, groups, contacts]);
+    if (!isGroupQuery) return [];
+    return allContacts.filter((contact) =>
+      matchingGroups.some((group) => contact.groups?.includes(group.id))
+    );
+  }, [allContacts, matchingGroups, isGroupQuery]);
 
   useEffect(() => {
     const handleClickOutside = (event: MouseEvent) => {
@@ -93,31 +148,41 @@ export function ContactAutocomplete({
   };
 
   const handleInputFocus = () => {
-    if (value.length > 0 && contacts.length > 0) {
+    if (token.length > 0) {
       setIsOpen(true);
     }
   };
 
   const handleSelect = useCallback((contact: Contact) => {
+    const entry = contactEntry(contact);
     if (multiple) {
-      const emails = value.split(',').map((e) => e.trim()).filter(Boolean);
-      const emailToAdd = contact.name ? `${contact.name} <${contact.email}>` : contact.email;
-      if (!emails.includes(contact.email) && !emails.some((e) => e.includes(contact.email))) {
-        emails.push(emailToAdd);
-        onChange(emails.join(', '));
-      }
+      const completed = completedRecipients(value, multiple);
+      const selectedEmail = contact.email.toLowerCase();
+      const alreadyAdded = completed.some((item) => extractEmail(item) === selectedEmail);
+      onChange(
+        alreadyAdded
+          ? completed.join(', ')
+          : [...completed, entry].join(', ')
+      );
     } else {
-      const emailToSet = contact.name ? `${contact.name} <${contact.email}>` : contact.email;
-      onChange(emailToSet);
+      onChange(entry);
     }
     onSelect?.(contact);
     setIsOpen(false);
     inputRef.current?.focus();
   }, [value, onChange, onSelect, multiple]);
 
+  const displayContacts = isGroupQuery ? groupContacts : contacts;
+  const showGroupSuggestions = isGroupQuery && matchingGroups.length > 0;
+  const showSuggestions =
+    isOpen &&
+    (displayContacts.length > 0 || showGroupSuggestions) &&
+    !isLoading &&
+    !(isGroupQuery && isContactsLoading);
+
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (!isOpen || contacts.length === 0) {
-      if (e.key === 'ArrowDown' && value.length > 0) {
+    if (!isOpen || displayContacts.length === 0) {
+      if (e.key === 'ArrowDown' && token.length > 0) {
         setIsOpen(true);
       }
       return;
@@ -126,7 +191,7 @@ export function ContactAutocomplete({
     switch (e.key) {
       case 'ArrowDown':
         e.preventDefault();
-        setHighlightedIndex((prev) => (prev < contacts.length - 1 ? prev + 1 : prev));
+        setHighlightedIndex((prev) => (prev < displayContacts.length - 1 ? prev + 1 : prev));
         break;
       case 'ArrowUp':
         e.preventDefault();
@@ -134,8 +199,8 @@ export function ContactAutocomplete({
         break;
       case 'Enter':
         e.preventDefault();
-        if (highlightedIndex >= 0 && highlightedIndex < contacts.length) {
-          handleSelect(contacts[highlightedIndex]!);
+        if (highlightedIndex >= 0 && highlightedIndex < displayContacts.length) {
+          handleSelect(displayContacts[highlightedIndex]!);
         }
         break;
       case 'Escape':
@@ -147,7 +212,7 @@ export function ContactAutocomplete({
 
   useEffect(() => {
     if (highlightedIndex >= 0 && listRef.current) {
-      const item = listRef.current.children[highlightedIndex] as HTMLElement;
+      const item = listRef.current.children[highlightedIndex] as HTMLElement | undefined;
       if (item) {
         item.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
       }
@@ -155,30 +220,33 @@ export function ContactAutocomplete({
   }, [highlightedIndex]);
 
   const handleGroupSelect = useCallback((group: ContactGroup) => {
-    const groupContacts = contacts.filter((c) => c.groups?.includes(group.id));
-    if (groupContacts.length === 0) {
+    const members = allContacts.filter((contact) => contact.groups?.includes(group.id));
+    if (members.length === 0) {
       return;
     }
-    
+
     if (multiple) {
-      const emails = value.split(',').map((e) => e.trim()).filter(Boolean);
-      const groupEmails = groupContacts.map((c) => c.name ? `${c.name} <${c.email}>` : c.email);
-      const newEmails = groupEmails.filter((e) => !emails.some((existing) => existing.includes(e.split('<')[1]?.split('>')[0] || e)));
-      onChange([...emails, ...newEmails].join(', '));
+      const completed = completedRecipients(value, multiple);
+      const existingEmails = new Set(completed.map(extractEmail));
+      const additions: string[] = [];
+
+      for (const member of members) {
+        const memberEmail = member.email.toLowerCase();
+        if (existingEmails.has(memberEmail)) continue;
+        existingEmails.add(memberEmail);
+        additions.push(contactEntry(member));
+      }
+
+      onChange([...completed, ...additions].join(', '));
     } else {
-      const firstContact = groupContacts[0];
+      const firstContact = members[0];
       if (firstContact) {
-        const emailToSet = firstContact.name ? `${firstContact.name} <${firstContact.email}>` : firstContact.email;
-        onChange(emailToSet);
+        onChange(contactEntry(firstContact));
       }
     }
     setIsOpen(false);
     inputRef.current?.focus();
-  }, [value, onChange, multiple, contacts]);
-
-  const displayContacts = value.startsWith('@') ? groupContacts : contacts;
-  const showGroupSuggestions = value.startsWith('@') && groups.some((g) => g.name.toLowerCase().startsWith(value.substring(1).toLowerCase()));
-  const showSuggestions = isOpen && (displayContacts.length > 0 || showGroupSuggestions) && !isLoading;
+  }, [value, onChange, multiple, allContacts]);
 
   return (
     <div ref={containerRef} className={cn('relative', className)}>
@@ -197,27 +265,27 @@ export function ContactAutocomplete({
           ref={listRef}
           className="absolute z-50 w-full mt-1 bg-background border rounded-md shadow-lg max-h-60 overflow-auto"
         >
-          {value.startsWith('@') && showGroupSuggestions && (
+          {isGroupQuery && showGroupSuggestions && (
             <>
-              {groups
-                .filter((g) => g.name.toLowerCase().startsWith(value.substring(1).toLowerCase()))
-                .map((group) => {
-                  const groupContactCount = contacts.filter((c) => c.groups?.includes(group.id)).length;
-                  return (
-                    <button
-                      key={group.id}
-                      type="button"
-                      onClick={() => handleGroupSelect(group)}
-                      className="w-full text-left px-3 py-2 flex items-center gap-2 hover:bg-muted transition-colors"
-                    >
-                      <Users className="h-4 w-4 text-muted-foreground" />
-                      <div className="flex-1 min-w-0">
-                        <div className="font-medium truncate">{group.name}</div>
-                        <div className="text-sm text-muted-foreground">{groupContactCount} контактов</div>
-                      </div>
-                    </button>
-                  );
-                })}
+              {matchingGroups.map((group) => {
+                const groupContactCount = allContacts.filter((contact) =>
+                  contact.groups?.includes(group.id)
+                ).length;
+                return (
+                  <button
+                    key={group.id}
+                    type="button"
+                    onClick={() => handleGroupSelect(group)}
+                    className="w-full text-left px-3 py-2 flex items-center gap-2 hover:bg-muted transition-colors"
+                  >
+                    <Users className="h-4 w-4 text-muted-foreground" />
+                    <div className="flex-1 min-w-0">
+                      <div className="font-medium truncate">{group.name}</div>
+                      <div className="text-sm text-muted-foreground">{groupContactCount} контактов</div>
+                    </div>
+                  </button>
+                );
+              })}
               {displayContacts.length > 0 && <div className="border-t my-1" />}
             </>
           )}

@@ -134,6 +134,7 @@ async function processScheduledMessages() {
             bcc: message.bcc,
             subject: message.subject,
             html,
+            identityId: message.identityId,
             inReplyTo: message.inReplyTo,
             references: message.references,
             requestReadReceipt: message.requestReadReceipt,
