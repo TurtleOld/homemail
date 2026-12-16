@@ -11,19 +11,16 @@ import { JMAPClient } from '@/providers/stalwart-jmap/jmap-client';
 import { isCredentialRejection } from '@/lib/oauth-errors';
 
 /**
- * Builds a client that reaches `fetch` without resolving real DNS.
+ * Builds a client whose session is stubbed.
  *
  * Returns:
- *   A client whose session and URL resolution are stubbed.
+ *   A client that never contacts a server for its session.
  */
 function createClient(): JMAPClient {
   const client = new JMAPClient('http://stalwart:8080', 'secret', 'account');
   vi.spyOn(client, 'getSession').mockResolvedValue({
     apiUrl: 'http://stalwart:8080/jmap',
   } as never);
-  (client as unknown as { resolveUrlToIp: (url: string) => Promise<string> }).resolveUrlToIp = (
-    url: string
-  ) => Promise.resolve(url);
   return client;
 }
 

@@ -2,9 +2,8 @@
  * Blob download behaviour of the JMAP client (RFC 8620, sections 2 and 6.2).
  *
  * The session hands out one URI template whose variables must all be
- * substituted and percent-encoded, and the resulting URL has to go through the
- * address resolution the rest of the client uses — otherwise the container name
- * in the template is not reachable from this process.
+ * substituted and percent-encoded, and the resulting URL must stay on a trusted
+ * origin before it receives the bearer token.
  */
 
 import { describe, expect, it, vi } from 'vitest';
@@ -109,16 +108,10 @@ describe('JMAPClient.getBlobDownloadUrl', () => {
 });
 
 describe('JMAPClient.downloadBlob', () => {
-  it('requests the blob through the resolved address, not the raw session URL', async () => {
+  it('requests the blob from the session URL without rewriting its hostname', async () => {
     const client = clientWithSession(
-      'http://stalwart:8080/jmap/download/{accountId}/{blobId}/{name}?accept={type}'
+      'https://stalwart.example.test/jmap/download/{accountId}/{blobId}/{name}?accept={type}'
     );
-    const resolveUrlToIp = vi
-      .spyOn(
-        client as unknown as { resolveUrlToIp: (url: string) => Promise<string> },
-        'resolveUrlToIp'
-      )
-      .mockResolvedValue('http://172.17.0.2:8080/jmap/download/account-1/blob-1/a.eml');
     const fetchMock = vi.fn().mockResolvedValue(new Response('raw bytes', { status: 200 }));
     vi.stubGlobal('fetch', fetchMock);
 
@@ -129,13 +122,11 @@ describe('JMAPClient.downloadBlob', () => {
       });
 
       expect(await response.text()).toBe('raw bytes');
-      expect(resolveUrlToIp).toHaveBeenCalledWith(
-        'http://stalwart:8080/jmap/download/account-1/blob-1/a.eml?accept=message%2Frfc822'
-      );
       expect(fetchMock).toHaveBeenCalledWith(
-        'http://172.17.0.2:8080/jmap/download/account-1/blob-1/a.eml',
+        'https://stalwart.example.test/jmap/download/account-1/blob-1/a.eml?accept=message%2Frfc822',
         {
           headers: { Authorization: 'Bearer token' },
+          redirect: 'manual',
           signal: expect.any(AbortSignal),
         }
       );

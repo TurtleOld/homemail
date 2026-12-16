@@ -26,8 +26,8 @@ export async function PUT(
 
     const provider = getMailProviderForAccount(session.accountId);
 
-    if (provider && 'updateFolder' in provider) {
-      const updatedFolder = await (provider as any).updateFolder(session.accountId, id, {
+    if (typeof provider.updateFolder === 'function') {
+      const updatedFolder = await provider.updateFolder(session.accountId, id, {
         name: data.name,
         parentId: data.parentId,
       });

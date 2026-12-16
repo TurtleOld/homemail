@@ -1,8 +1,29 @@
 import { describe, expect, it, vi } from 'vitest';
 import { JMAPClient } from '@/providers/stalwart-jmap/jmap-client';
 
-function clientWithUploadedBlob(blobId = 'blob-1') {
+const SIEVE_SESSION = {
+  apiUrl: 'https://stalwart.example.test/jmap',
+  accounts: {
+    'account-1': {
+      accountCapabilities: {
+        'urn:ietf:params:jmap:sieve': { maxSizeScriptName: 512 },
+      },
+    },
+  },
+  primaryAccounts: { mail: 'account-1' },
+  capabilities: {
+    'urn:ietf:params:jmap:sieve': { implementation: 'test' },
+  },
+};
+
+function sieveClient(): JMAPClient {
   const client = new JMAPClient('https://stalwart.example.test', 'token', 'account-1');
+  vi.spyOn(client, 'getSession').mockResolvedValue(SIEVE_SESSION as never);
+  return client;
+}
+
+function clientWithUploadedBlob(blobId = 'blob-1') {
+  const client = sieveClient();
   vi.spyOn(client, 'uploadBlob').mockResolvedValue(blobId);
   return client;
 }
@@ -59,7 +80,7 @@ describe('JMAPClient SieveScript/validate', () => {
 
 describe('JMAPClient SieveScript/set destroy', () => {
   it('destroys an inactive script without deactivating the active one', async () => {
-    const client = new JMAPClient('https://stalwart.example.test', 'token', 'account-1');
+    const client = sieveClient();
     const requestWithUsing = vi
       .spyOn(client, 'requestWithUsing')
       .mockResolvedValueOnce({
@@ -92,7 +113,7 @@ describe('JMAPClient SieveScript/set destroy', () => {
   });
 
   it('deactivates the active script before destroying it', async () => {
-    const client = new JMAPClient('https://stalwart.example.test', 'token', 'account-1');
+    const client = sieveClient();
     const requestWithUsing = vi
       .spyOn(client, 'requestWithUsing')
       .mockResolvedValueOnce({
@@ -155,7 +176,7 @@ describe('JMAPClient SieveScript/set destroy', () => {
   });
 
   it('uses the state from the caller listing without reading scripts again', async () => {
-    const client = new JMAPClient('https://stalwart.example.test', 'token', 'account-1');
+    const client = sieveClient();
     const requestWithUsing = vi
       .spyOn(client, 'requestWithUsing')
       .mockResolvedValueOnce({
@@ -199,7 +220,7 @@ describe('JMAPClient SieveScript/set destroy', () => {
   });
 
   it('does not destroy when another script becomes active before the destroy step', async () => {
-    const client = new JMAPClient('https://stalwart.example.test', 'token', 'account-1');
+    const client = sieveClient();
     const requestWithUsing = vi
       .spyOn(client, 'requestWithUsing')
       .mockResolvedValueOnce({
@@ -238,7 +259,7 @@ describe('JMAPClient SieveScript/set destroy', () => {
   });
 
   it('aborts deletion without destroying when deactivation hits a stateMismatch', async () => {
-    const client = new JMAPClient('https://stalwart.example.test', 'token', 'account-1');
+    const client = sieveClient();
     const requestWithUsing = vi
       .spyOn(client, 'requestWithUsing')
       .mockResolvedValueOnce({

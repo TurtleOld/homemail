@@ -88,9 +88,6 @@ function providerOverStubbedClient() {
   const provider = new StalwartJMAPProvider();
   const client = new JMAPClient('http://stalwart:8080', 'token', 'account-1');
   vi.spyOn(client, 'getSession').mockResolvedValue(SESSION as never);
-  (client as unknown as { resolveUrlToIp: (url: string) => Promise<string> }).resolveUrlToIp = (
-    url: string
-  ) => Promise.resolve(url);
   (provider as unknown as { getClient: () => Promise<unknown> }).getClient = vi
     .fn()
     .mockResolvedValue(client);

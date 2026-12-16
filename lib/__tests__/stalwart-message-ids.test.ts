@@ -16,6 +16,7 @@ function withClient(provider: StalwartJMAPProvider, client: Record<string, unkno
     .mockResolvedValue({
       getSession: vi.fn().mockResolvedValue({
         primaryAccounts: { mail: 'jmap-account' },
+        capabilities: { 'urn:ietf:params:jmap:core': { maxObjectsInGet: 500 } },
         accounts: { 'jmap-account': {} },
       }),
       ...client,

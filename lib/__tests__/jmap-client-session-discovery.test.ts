@@ -30,10 +30,6 @@ const SESSION_RESOURCE = {
 describe('JMAPClient session discovery', () => {
   it('reads the session straight from /.well-known/jmap without calling Session/get', async () => {
     const client = new JMAPClient('http://127.0.0.1:8080', 'token', 'account-1');
-    vi.spyOn(
-      client as unknown as { resolveUrlToIp: (url: string) => Promise<string> },
-      'resolveUrlToIp'
-    ).mockImplementation(async (url: string) => url);
     const fetchMock = vi.fn(async (url: string | URL, _init?: RequestInit) => {
       const target = String(url);
       if (target.endsWith('/jmap/session')) {
@@ -63,10 +59,6 @@ describe('JMAPClient session discovery', () => {
 
   it('rejects a discovery response that carries no account', async () => {
     const client = new JMAPClient('http://127.0.0.1:8080', 'token', 'account-2');
-    vi.spyOn(
-      client as unknown as { resolveUrlToIp: (url: string) => Promise<string> },
-      'resolveUrlToIp'
-    ).mockImplementation(async (url: string) => url);
     vi.stubGlobal(
       'fetch',
       vi.fn(async (url: string | URL) =>

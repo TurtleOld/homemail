@@ -29,9 +29,19 @@ import { logger } from '@/lib/logger';
 import {
   JMAPClient,
   UnsupportedFilterError,
+  expandEventSourceUrl,
   type JMAPBodyPart,
   type JMAPEmail,
 } from './jmap-client';
+import {
+  JMAP_SIEVE_CAPABILITY,
+  UnsupportedCapabilityError,
+  checkDelayedSubmission,
+  resolveJmapCapabilities,
+  type DelayedSubmissionCheck,
+  type JmapSubmissionCapabilities,
+  type NegotiatedJmapCapabilities,
+} from './jmap-capabilities';
 import { resolveActualAccountId } from '@/lib/jmap-account-id';
 import {
   andFilters,
@@ -43,6 +53,12 @@ import {
 import { OAuthJMAPClient } from '@/lib/oauth-jmap-client';
 import { readStorage, writeStorage } from '@/lib/storage';
 import { OAuthReauthorizationRequiredError } from '@/lib/oauth-errors';
+import {
+  subscribeToSharedJmapUpdates,
+  type JmapSubscriptionEvent,
+  type JmapSubscriptionState,
+  type JmapSubscriptionSyncOutcome,
+} from './jmap-subscription-manager';
 
 // A body fallback is only a convenience copy of the message content; a blob
 // past this size is not a body any client can render and must not fill memory.
@@ -171,32 +187,21 @@ const config: StalwartConfig = {
   oauthClientId: process.env.OAUTH_CLIENT_ID || '',
 };
 
-if (
-  config.baseUrl.includes('://') &&
-  !config.baseUrl.includes('localhost') &&
-  !config.baseUrl.includes('127.0.0.1')
-) {
-  try {
-    const url = new URL(config.baseUrl);
-    if (url.hostname.includes('.')) {
-      logger.warn(
-        `[StalwartProvider] ⚠ WARNING: STALWART_BASE_URL contains domain name (${url.hostname}) instead of container name!`
-      );
-      logger.warn(
-        `[StalwartProvider] ⚠ Domain names resolve to external IPs and won't work for Docker container communication.`
-      );
-      logger.warn(
-        `[StalwartProvider] ⚠ Please use container name (e.g., 'stalwart' or 'homemail-stalwart') instead: STALWART_BASE_URL=http://stalwart:8080`
-      );
-    }
-  } catch {}
-}
-
 /** Returns whether a MIME type names a body part rather than an attachment. */
 function isRenderedBodyType(type: unknown): boolean {
   if (typeof type !== 'string') return false;
   const mime = type.split(';')[0].trim().toLowerCase();
   return mime === 'text/plain' || mime === 'text/html';
+}
+
+/** Reads the server's Email/get limit from a JMAP session, with a safe fallback. */
+function maxObjectsInGetForSession(session: unknown, accountId?: string): number {
+  return resolveJmapCapabilities(session, accountId).core.maxObjectsInGet;
+}
+
+/** Reads the server's Email/set limit from a JMAP session, with a safe fallback. */
+function maxObjectsInSetForSession(session: unknown, accountId?: string): number {
+  return resolveJmapCapabilities(session, accountId).core.maxObjectsInSet;
 }
 
 /**
@@ -205,18 +210,6 @@ function isRenderedBodyType(type: unknown): boolean {
  * RFC 8621 allows `disposition` to be null, and senders routinely leave it
  * unset on real attachments; a named non-body leaf is still an attachment.
  */
-const DEFAULT_EMAIL_GET_BATCH_SIZE = 200;
-
-/** Reads the server's Email/get limit from a JMAP session, with a safe fallback. */
-function maxObjectsInGetForSession(session: unknown): number {
-  const capabilities = (session as { capabilities?: Record<string, any> } | null)
-    ?.capabilities;
-  const configured = capabilities?.['urn:ietf:params:jmap:core']?.maxObjectsInGet;
-  return typeof configured === 'number' && Number.isFinite(configured) && configured > 0
-    ? Math.floor(configured)
-    : DEFAULT_EMAIL_GET_BATCH_SIZE;
-}
-
 function resolveAttachmentDisposition(node: any): Attachment['disposition'] | undefined {
   if (node.disposition === 'attachment' || node.disposition === 'inline') {
     return node.disposition;
@@ -1109,7 +1102,6 @@ function findMailboxForFolder<T extends { id: string; role?: string | null }>(
 // it turns a listing of a system folder into one request instead of two.
 const MAILBOX_ROLE_CACHE_TTL_MS = 5 * 60 * 1000;
 
-const MESSAGE_ID_PAGE_SIZE = 500;
 const MESSAGE_ID_QUERY_LIMIT = 10_000;
 // Pages can repeat ids when messages move between requests, so termination
 // counts what the server returned rather than what was kept.
@@ -1859,6 +1851,7 @@ export class StalwartJMAPProvider implements MailProvider {
     const resolvedFolderId = await this.cachedMailboxId(client, actualAccountId, folderId);
     const { mailboxId, cleanFilter } = buildEmailQueryFilter(resolvedFolderId, options);
 
+    const pageSize = maxObjectsInGetForSession(session, actualAccountId);
     const ids = new Set<string>();
     let position = 0;
     let scanned = 0;
@@ -1866,7 +1859,7 @@ export class StalwartJMAPProvider implements MailProvider {
     while (ids.size < MESSAGE_ID_QUERY_LIMIT && scanned < MESSAGE_ID_SCAN_LIMIT) {
       const page = await this.queryEmailIds(client, actualAccountId, mailboxId, cleanFilter, {
         position,
-        limit: MESSAGE_ID_PAGE_SIZE,
+        limit: pageSize,
         quickFilter: options.messageFilter?.quickFilter,
       });
 
@@ -2470,11 +2463,15 @@ export class StalwartJMAPProvider implements MailProvider {
     }
   ): Promise<void> {
     try {
-      const BATCH_SIZE = 200;
+      const client = await this.getClient(accountId);
+
+      const session = await client.getSession();
+      const actualAccountId = resolveActualAccountId(session, accountId);
+      const batchSize = maxObjectsInSetForSession(session, actualAccountId);
       const chunkIds = <T>(items: T[]): T[][] => {
         const chunks: T[][] = [];
-        for (let i = 0; i < items.length; i += BATCH_SIZE) {
-          chunks.push(items.slice(i, i + BATCH_SIZE));
+        for (let i = 0; i < items.length; i += batchSize) {
+          chunks.push(items.slice(i, i + batchSize));
         }
         return chunks;
       };
@@ -2483,9 +2480,9 @@ export class StalwartJMAPProvider implements MailProvider {
         targetAccountId: string
       ) => {
         const entries = Object.entries(updates);
-        for (let i = 0; i < entries.length; i += BATCH_SIZE) {
+        for (let i = 0; i < entries.length; i += batchSize) {
           await client.bulkSetEmails(
-            Object.fromEntries(entries.slice(i, i + BATCH_SIZE)),
+            Object.fromEntries(entries.slice(i, i + batchSize)),
             targetAccountId
           );
         }
@@ -2495,11 +2492,6 @@ export class StalwartJMAPProvider implements MailProvider {
           await client.destroyEmails(batchIds, targetAccountId);
         }
       };
-
-      const client = await this.getClient(accountId);
-
-      const session = await client.getSession();
-      const actualAccountId = resolveActualAccountId(session, accountId);
 
       if (action.action === 'delete') {
         const mailboxes = await client.getMailboxes(actualAccountId);
@@ -2650,10 +2642,10 @@ export class StalwartJMAPProvider implements MailProvider {
             updates[id] = patch;
           }
         } else if (action.ids.length > 0) {
-          const batchSize = maxObjectsInGetForSession(session);
+          const readBatchSize = maxObjectsInGetForSession(session, actualAccountId);
           const emailMap = new Map<string, { id: string; mailboxIds?: Record<string, boolean> }>();
-          for (let i = 0; i < action.ids.length; i += batchSize) {
-            const batchIds = action.ids.slice(i, i + batchSize);
+          for (let i = 0; i < action.ids.length; i += readBatchSize) {
+            const batchIds = action.ids.slice(i, i + readBatchSize);
             const emails = await client.getEmails(batchIds, {
               accountId: actualAccountId,
               properties: ['mailboxIds'],
@@ -3615,11 +3607,15 @@ export class StalwartJMAPProvider implements MailProvider {
       }
     }
 
-    // Email/changes
-    const emailChanges = await client.getEmailChanges(stored.emailObjectState, actualAccountId);
-    let created: string[] = [];
-    let updated: string[] = [];
-    let destroyed: string[] = [];
+    // Email/changes; follow every page so no created id is skipped before the
+    // next state-change notification arrives.
+    const created: string[] = [];
+    const updated: string[] = [];
+    const destroyed: string[] = [];
+    let emailChanges = await client.getEmailChanges(
+      stored.emailObjectState,
+      actualAccountId
+    );
 
     if ('cannotCalculateChanges' in emailChanges) {
       needsFullRefresh = true;
@@ -3631,11 +3627,34 @@ export class StalwartJMAPProvider implements MailProvider {
           ? ((seedResp.methodResponses[0][1] as any).state ?? stored.emailObjectState)
           : stored.emailObjectState;
     } else {
-      newEmailObjectState = emailChanges.newState;
-      created = emailChanges.created;
-      updated = emailChanges.updated;
-      destroyed = emailChanges.destroyed;
-      if (emailChanges.hasMoreChanges) needsFullRefresh = true;
+      let sinceState = stored.emailObjectState;
+      while (true) {
+        created.push(...emailChanges.created);
+        updated.push(...emailChanges.updated);
+        destroyed.push(...emailChanges.destroyed);
+        newEmailObjectState = emailChanges.newState;
+
+        if (!emailChanges.hasMoreChanges) break;
+
+        if (!emailChanges.newState || emailChanges.newState === sinceState) {
+          needsFullRefresh = true;
+          break;
+        }
+        sinceState = emailChanges.newState;
+        emailChanges = await client.getEmailChanges(sinceState, actualAccountId);
+
+        if ('cannotCalculateChanges' in emailChanges) {
+          needsFullRefresh = true;
+          const seedResp = await client.request([
+            ['Email/get', { accountId: actualAccountId, ids: [] }, '0'],
+          ]);
+          newEmailObjectState =
+            seedResp.methodResponses?.[0]?.[1] != null
+              ? ((seedResp.methodResponses[0][1] as any).state ?? sinceState)
+              : sinceState;
+          break;
+        }
+      }
     }
 
     // Persist to disk only when state actually changed (restart recovery).
@@ -3662,100 +3681,192 @@ export class StalwartJMAPProvider implements MailProvider {
     };
   }
 
+  /**
+   * Opens the account event source stream used by the shared listener.
+   *
+   * Args:
+   *   accountId: Account whose stream is opened.
+   *   signal: Aborts the long-lived connection when the listener stops.
+   *
+   * Returns:
+   *   The streaming response, or null when the session publishes no eventSourceUrl.
+   */
+  private async openAccountEventSource(
+    accountId: string,
+    signal: AbortSignal
+  ): Promise<Response | null> {
+    const client = await this.getClient(accountId);
+    if (typeof client.openEventSource === 'function') {
+      return client.openEventSource({
+        signal,
+        types: ['Email', 'EmailDelivery', 'Mailbox'],
+        closeafter: 'no',
+        ping: 10,
+      });
+    }
+
+    const session = await client.getSession();
+    if (!session.eventSourceUrl) {
+      return null;
+    }
+    const url =
+      typeof client.buildEventSourceUrl === 'function'
+        ? client.buildEventSourceUrl(session.eventSourceUrl, {
+            types: ['Email', 'EmailDelivery', 'Mailbox'],
+            closeafter: 'no',
+            ping: 10,
+          })
+        : expandEventSourceUrl(session.eventSourceUrl, {
+            types: ['Email', 'EmailDelivery', 'Mailbox'],
+            closeafter: 'no',
+            ping: 10,
+          });
+    const authorization = (client as unknown as { authHeader?: string }).authHeader;
+    const response = await fetch(url, {
+      headers: {
+        Accept: 'text/event-stream',
+        ...(authorization ? { Authorization: authorization } : {}),
+      },
+      signal,
+    });
+    if (!response.ok) {
+      throw new Error(`Event source failed: ${response.status} ${response.statusText}`);
+    }
+    return response;
+  }
+
+  /**
+   * Runs one sync cycle and turns the changes into client events.
+   *
+   * Args:
+   *   accountId: Account to synchronise.
+   *   previousState: State carried by the shared listener, when known.
+   *
+   * Returns:
+   *   Events to fan out and the state for the next cycle.
+   */
+  private async runSubscriptionSync(
+    accountId: string,
+    previousState?: JmapSubscriptionState
+  ): Promise<JmapSubscriptionSyncOutcome> {
+    const result = await this.syncMessages(accountId, previousState);
+    const state: JmapSubscriptionState = {
+      mailboxState: result.newMailboxState,
+      emailObjectState: result.newEmailObjectState,
+    };
+    const events: JmapSubscriptionEvent[] = [];
+
+    if (result.needsFullRefresh) {
+      if (result.mailboxCountsChanged) {
+        events.push({ type: 'mailbox.counts', data: {} });
+      }
+      events.push({ type: 'message.updated', data: {} });
+    } else {
+      if (result.mailboxCountsChanged) {
+        events.push({ type: 'mailbox.counts', data: {} });
+      }
+      if (result.updated.length > 0 || result.destroyed.length > 0) {
+        events.push({ type: 'message.updated', data: {} });
+      }
+    }
+
+    if (result.created.length > 0) {
+      try {
+        const client = await this.getClient(accountId);
+        const session = await client.getSession();
+        const actualAccountId = resolveActualAccountId(session, accountId);
+        const newEmails = await client.getEmails(result.created, {
+          accountId: actualAccountId,
+          properties: ['id', 'mailboxIds'],
+        });
+        for (const email of newEmails) {
+          const mailboxId = Object.keys((email as any).mailboxIds || {})[0] || '';
+          events.push({
+            type: 'message.new',
+            data: { messageId: email.id, id: email.id, folderId: mailboxId, mailboxId },
+          });
+        }
+      } catch (error) {
+        if (error instanceof OAuthReauthorizationRequiredError) {
+          throw error;
+        }
+        events.push({ type: 'message.updated', data: {} });
+      }
+    }
+
+    return { events, state };
+  }
+
   subscribeToUpdates(
     accountId: string,
     callback: (event: { type: string; data: any }) => void
   ): () => void {
-    let intervalId: NodeJS.Timeout | null = null;
-    let isActive = true;
-    let isPollRunning = false;
-    // Keep JMAP state in memory for this subscriber — no cross-process race.
-    let memState: { mailboxState: string; emailObjectState: string } | undefined;
+    return subscribeToSharedJmapUpdates(
+      accountId,
+      {
+        openEvents: (id, signal) => this.openAccountEventSource(id, signal),
+        sync: (id, state) => this.runSubscriptionSync(id, state),
+      },
+      callback
+    );
+  }
 
-    const stopPolling = () => {
-      isActive = false;
-      if (intervalId) {
-        clearInterval(intervalId);
-        intervalId = null;
-      }
-    };
+  /**
+   * Reads the negotiated capabilities of an account.
+   *
+   * Args:
+   *   accountId: Account to inspect.
+   *
+   * Returns:
+   *   Limits and extension availability of the selected account.
+   */
+  async getCapabilities(accountId: string): Promise<NegotiatedJmapCapabilities> {
+    const client = await this.getClient(accountId);
+    const session = await client.getSession();
+    const actualAccountId = resolveActualAccountId(session, accountId);
+    return resolveJmapCapabilities(session, actualAccountId);
+  }
 
-    const poll = async () => {
-      if (!isActive || isPollRunning) return;
-      isPollRunning = true;
+  /**
+   * Reads the submission restrictions of an account.
+   *
+   * Args:
+   *   accountId: Account to inspect.
+   *
+   * Returns:
+   *   The account's submission extensions and maximum delayed send.
+   */
+  async getSubmissionCapabilities(accountId: string): Promise<JmapSubmissionCapabilities> {
+    return (await this.getCapabilities(accountId)).submission;
+  }
 
-      try {
-        const result = await this.syncMessages(accountId, memState);
-
-        // Update in-memory state for next poll
-        memState = {
-          mailboxState: result.newMailboxState,
-          emailObjectState: result.newEmailObjectState,
-        };
-
-        if (result.needsFullRefresh) {
-          if (result.mailboxCountsChanged) {
-            callback({ type: 'mailbox.counts', data: {} });
-          }
-          callback({ type: 'message.updated', data: {} });
-          return;
-        }
-
-        if (result.mailboxCountsChanged) {
-          callback({ type: 'mailbox.counts', data: {} });
-        }
-
-        if (result.created.length > 0) {
-          try {
-            const client = await this.getClient(accountId);
-            const session = await client.getSession();
-            const actualAccountId = resolveActualAccountId(session, accountId);
-            const newEmails = await client.getEmails(result.created, {
-              accountId: actualAccountId,
-              properties: ['id', 'mailboxIds'],
-            });
-            for (const email of newEmails) {
-              const mailboxId = Object.keys((email as any).mailboxIds || {})[0] || '';
-              callback({
-                type: 'message.new',
-                data: { messageId: email.id, id: email.id, folderId: mailboxId, mailboxId },
-              });
-            }
-          } catch (error) {
-            if (error instanceof OAuthReauthorizationRequiredError) {
-              throw error;
-            }
-            callback({ type: 'message.updated', data: {} });
-          }
-        }
-
-        if (result.updated.length > 0 || result.destroyed.length > 0) {
-          callback({ type: 'message.updated', data: {} });
-        }
-      } catch (error) {
-        if (error instanceof OAuthReauthorizationRequiredError) {
-          stopPolling();
-          callback({
-            type: 'oauth.reauthorization_required',
-            data: { accountId, requiresOAuth: true },
-          });
-          return;
-        }
-        logger.error('[stalwart-provider] Error in subscribeToUpdates poll:', error);
-      } finally {
-        isPollRunning = false;
-      }
-    };
-
-    intervalId = setInterval(poll, 15000);
-    poll();
-
-    return () => {
-      stopPolling();
-    };
+  /**
+   * Checks a delayed submission against an account's capabilities.
+   *
+   * Args:
+   *   accountId: Account to inspect.
+   *   delaySeconds: Requested delay in seconds.
+   *
+   * Returns:
+   *   Whether the delay is supported and the server maximum.
+   */
+  async validateDelayedSubmission(
+    accountId: string,
+    delaySeconds: number
+  ): Promise<DelayedSubmissionCheck> {
+    return checkDelayedSubmission(await this.getCapabilities(accountId), delaySeconds);
   }
 
   // ── Sieve script management (RFC 9661) ────────────────────────────────────
+
+  private assertSieveSupported(session: unknown, accountId: string): void {
+    if (!resolveJmapCapabilities(session, accountId).sieve) {
+      throw new UnsupportedCapabilityError(
+        JMAP_SIEVE_CAPABILITY,
+        'Sieve is not supported by this account'
+      );
+    }
+  }
 
   private async attachSieveScriptContent(
     client: JMAPClient,
@@ -3796,6 +3907,7 @@ export class StalwartJMAPProvider implements MailProvider {
     const client = await this.getClient(accountId);
     const session = await client.getSession();
     const sieveAccountId = resolveActualAccountId(session, accountId);
+    this.assertSieveSupported(session, sieveAccountId);
     const scripts = await client.getSieveScripts(sieveAccountId);
     return this.attachSieveScriptContent(
       client,
@@ -3812,6 +3924,7 @@ export class StalwartJMAPProvider implements MailProvider {
     const client = await this.getClient(accountId);
     const session = await client.getSession();
     const sieveAccountId = resolveActualAccountId(session, accountId);
+    this.assertSieveSupported(session, sieveAccountId);
     const { scripts, state } = await client.getSieveScriptsWithState(sieveAccountId);
     return {
       scripts: await this.attachSieveScriptContent(
@@ -3828,7 +3941,9 @@ export class StalwartJMAPProvider implements MailProvider {
   async getSieveScriptContent(blobId: string, accountId: string): Promise<string> {
     const client = await this.getClient(accountId);
     const session = await client.getSession();
-    return client.getSieveScriptContent(blobId, resolveActualAccountId(session, accountId));
+    const sieveAccountId = resolveActualAccountId(session, accountId);
+    this.assertSieveSupported(session, sieveAccountId);
+    return client.getSieveScriptContent(blobId, sieveAccountId);
   }
 
   async createOrUpdateSieveScript(params: {
@@ -3840,9 +3955,11 @@ export class StalwartJMAPProvider implements MailProvider {
   }): Promise<{ id: string; blobId: string }> {
     const client = await this.getClient(params.accountId);
     const session = await client.getSession();
+    const sieveAccountId = resolveActualAccountId(session, params.accountId);
+    this.assertSieveSupported(session, sieveAccountId);
     return client.setSieveScript({
       ...params,
-      accountId: resolveActualAccountId(session, params.accountId),
+      accountId: sieveAccountId,
     });
   }
 
@@ -3854,6 +3971,7 @@ export class StalwartJMAPProvider implements MailProvider {
     const client = await this.getClient(accountId);
     const session = await client.getSession();
     const actualAccountId = resolveActualAccountId(session, accountId);
+    this.assertSieveSupported(session, actualAccountId);
     return options.state
       ? client.deleteSieveScript(id, actualAccountId, options)
       : client.deleteSieveScript(id, actualAccountId);
@@ -3865,6 +3983,8 @@ export class StalwartJMAPProvider implements MailProvider {
   ): Promise<{ valid: boolean; error?: string }> {
     const client = await this.getClient(accountId);
     const session = await client.getSession();
-    return client.validateSieveScript(content, resolveActualAccountId(session, accountId));
+    const sieveAccountId = resolveActualAccountId(session, accountId);
+    this.assertSieveSupported(session, sieveAccountId);
+    return client.validateSieveScript(content, sieveAccountId);
   }
 }

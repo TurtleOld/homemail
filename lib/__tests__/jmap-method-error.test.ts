@@ -2,6 +2,26 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { JMAPClient } from '@/providers/stalwart-jmap/jmap-client';
 import { SendUnknownError } from '@/providers/mail-provider';
 
+const SUBMISSION_SESSION = {
+  apiUrl: 'https://stalwart.example.test/jmap',
+  downloadUrl: 'https://stalwart.example.test/jmap/download/{accountId}/{blobId}/{name}',
+  uploadUrl: 'https://stalwart.example.test/jmap/upload/{accountId}/',
+  capabilities: {
+    'urn:ietf:params:jmap:mail': {},
+    'urn:ietf:params:jmap:submission': {},
+  },
+  accounts: {
+    'account-1': {
+      id: 'account-1',
+      accountCapabilities: {
+        'urn:ietf:params:jmap:mail': {},
+        'urn:ietf:params:jmap:submission': {},
+      },
+    },
+  },
+  primaryAccounts: { 'urn:ietf:params:jmap:mail': 'account-1' },
+};
+
 function clientWithMockedFetch(methodResponse: [string, any, string]) {
   const client = new JMAPClient(
     'https://stalwart.example.test',
@@ -11,10 +31,6 @@ function clientWithMockedFetch(methodResponse: [string, any, string]) {
   vi.spyOn(client, 'getSession').mockResolvedValue({
     apiUrl: 'https://stalwart.example.test/jmap',
   } as any);
-  vi.spyOn(
-    client as unknown as { resolveUrlToIp: (url: string) => Promise<string> },
-    'resolveUrlToIp'
-  ).mockResolvedValue('https://stalwart.example.test/jmap');
   vi.stubGlobal(
     'fetch',
     vi
@@ -75,6 +91,7 @@ describe('JMAPClient method errors', () => {
       'token',
       'account-1'
     );
+    vi.spyOn(client, 'getSession').mockResolvedValue(SUBMISSION_SESSION as never);
     vi.spyOn(client, 'getIdentities').mockResolvedValue([
       { id: 'identity-1', email: 'user@example.test' },
     ]);
@@ -89,6 +106,7 @@ describe('JMAPClient method errors', () => {
       'token',
       'account-1'
     );
+    vi.spyOn(client, 'getSession').mockResolvedValue(SUBMISSION_SESSION as never);
     vi.spyOn(client, 'getIdentities').mockResolvedValue([
       { id: 'identity-1', email: 'user@example.test' },
     ]);
@@ -103,6 +121,7 @@ describe('JMAPClient method errors', () => {
       'token',
       'account-1'
     );
+    vi.spyOn(client, 'getSession').mockResolvedValue(SUBMISSION_SESSION as never);
     vi.spyOn(client, 'getIdentities').mockResolvedValue([
       { id: 'identity-1', email: 'user@example.test' },
     ]);

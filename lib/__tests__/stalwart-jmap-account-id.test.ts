@@ -39,15 +39,41 @@ function providerWithClient(client: unknown) {
 /** JMAP answers `primaryAccounts` keyed by capability, not by the name `mail`. */
 const RFC_SESSION = {
   primaryAccounts: { 'urn:ietf:params:jmap:mail': 'jmap-account' },
-  accounts: { 'login@example.test': {} },
+  capabilities: {
+    'urn:ietf:params:jmap:mail': {},
+    'urn:ietf:params:jmap:sieve': { implementation: 'test' },
+  },
+  accounts: {
+    'jmap-account': {
+      accountCapabilities: {
+        'urn:ietf:params:jmap:mail': {},
+        'urn:ietf:params:jmap:sieve': { maxSizeScriptName: 512 },
+      },
+    },
+  },
 };
 
 /** A session that lists a shared account before the primary one. */
 const SHARED_FIRST_SESSION = {
   primaryAccounts: { 'urn:ietf:params:jmap:mail': 'main-account' },
+  capabilities: {
+    'urn:ietf:params:jmap:mail': {},
+    'urn:ietf:params:jmap:sieve': { implementation: 'test' },
+  },
   accounts: {
-    'shared-account': { id: 'shared-account', name: 'shared@example.test' },
-    'main-account': { id: 'main-account', name: 'user@example.test' },
+    'shared-account': {
+      id: 'shared-account',
+      name: 'shared@example.test',
+      accountCapabilities: { 'urn:ietf:params:jmap:mail': {} },
+    },
+    'main-account': {
+      id: 'main-account',
+      name: 'user@example.test',
+      accountCapabilities: {
+        'urn:ietf:params:jmap:mail': {},
+        'urn:ietf:params:jmap:sieve': { maxSizeScriptName: 512 },
+      },
+    },
   },
 };
 

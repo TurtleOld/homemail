@@ -1,8 +1,17 @@
 import { describe, expect, it, vi } from 'vitest';
 import { JMAPClient } from '@/providers/stalwart-jmap/jmap-client';
 
-function clientWithMockedRequest(methodResponse: [string, any, string]) {
+function clientWithMockedRequest(
+  methodResponse: [string, any, string],
+  maxObjectsInSet = 200
+) {
   const client = new JMAPClient('https://stalwart.example.test', 'token', 'account-1');
+  vi.spyOn(client, 'getSession').mockResolvedValue({
+    apiUrl: 'https://stalwart.example.test/jmap',
+    capabilities: {
+      'urn:ietf:params:jmap:core': { maxObjectsInSet },
+    },
+  } as never);
   (client as unknown as { request: (...args: any[]) => Promise<any> }).request = vi
     .fn()
     .mockResolvedValue({ methodResponses: [methodResponse] });
@@ -72,5 +81,56 @@ describe('JMAPClient Email/set notDestroyed handling', () => {
     ]);
 
     await expect(client.destroyEmails(['message-1'])).resolves.toBeUndefined();
+  });
+});
+
+describe('JMAPClient Email/set batching', () => {
+  it('splits updates and destroys by the session maxObjectsInSet', async () => {
+    const client = clientWithMockedRequest(['Email/set', { updated: {}, destroyed: [] }, '0'], 2);
+    const request = (client as unknown as {
+      request: {
+        mockClear: () => void;
+        mockImplementation: (
+          fn: (methodCalls: Array<[string, Record<string, any>, string]>) => Promise<unknown>
+        ) => void;
+        mock: { calls: Array<[Array<[string, Record<string, any>, string]>]> };
+      };
+    }).request;
+    request.mockImplementation(async (methodCalls) => {
+      const args = methodCalls[0]?.[1] ?? {};
+      return {
+        methodResponses: [
+          [
+            'Email/set',
+            {
+              updated: Object.fromEntries(
+                Object.keys(args.update ?? {}).map((id) => [id, null])
+              ),
+              destroyed: args.destroy ?? [],
+            },
+            '0',
+          ],
+        ],
+      };
+    });
+
+    await client.bulkSetEmails({
+      'message-1': { 'keywords/$seen': true },
+      'message-2': { 'keywords/$seen': true },
+      'message-3': { 'keywords/$seen': true },
+    });
+
+    expect(request.mock.calls.map(([calls]) => Object.keys(calls[0][1].update))).toEqual([
+      ['message-1', 'message-2'],
+      ['message-3'],
+    ]);
+
+    request.mockClear();
+    await client.destroyEmails(['message-1', 'message-2', 'message-3']);
+
+    expect(request.mock.calls.map(([calls]) => calls[0][1].destroy)).toEqual([
+      ['message-1', 'message-2'],
+      ['message-3'],
+    ]);
   });
 });

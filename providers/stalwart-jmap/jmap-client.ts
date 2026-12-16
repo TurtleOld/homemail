@@ -1,14 +1,19 @@
-import * as dns from 'node:dns';
-import { promisify } from 'node:util';
 import { logger } from '@/lib/logger';
 import { resolveActualAccountId } from '@/lib/jmap-account-id';
 import type { JMAPFilter } from '@/lib/filter-to-jmap';
 import { SendUnknownError } from '../mail-provider';
+import {
+  JMAP_SIEVE_CAPABILITY,
+  JMAP_SUBMISSION_CAPABILITY,
+  UnsupportedCapabilityError,
+  checkDelayedSubmission,
+  resolveJmapCapabilities,
+  type DelayedSubmissionCheck,
+  type JmapSubmissionCapabilities,
+  type NegotiatedJmapCapabilities,
+} from './jmap-capabilities';
 
-const lookup = promisify(dns.lookup);
-const resolve4 = promisify(dns.resolve4);
-
-const DEFAULT_MAX_OBJECTS_IN_GET = 200;
+export { UnsupportedCapabilityError } from './jmap-capabilities';
 
 const DEFAULT_EMAIL_PROPERTIES = [
   'id',
@@ -44,13 +49,58 @@ export class UnsupportedFilterError extends Error {
   }
 }
 
-// Module-level DNS resolution cache (TTL: 60 seconds)
-const dnsCache = new Map<string, { ip: string; expiresAt: number }>();
-const DNS_CACHE_TTL_MS = 60_000;
-
 // An upstream that stops answering must not hold a worker, an SSE poller or a
 // draft lock for the lifetime of the process.
 const JMAP_REQUEST_TIMEOUT_MS = 30_000;
+const MAX_TRUSTED_REDIRECTS = 5;
+export const SSE_OPEN_TIMEOUT_MS = 10_000;
+const DEFAULT_EVENT_SOURCE_PING_SECONDS = 10;
+
+/** Raised when a session or redirect names an origin outside the trusted set. */
+export class UntrustedOriginError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'UntrustedOriginError';
+  }
+}
+
+export interface EventSourceTemplateOptions {
+  types?: string[];
+  closeafter?: 'no' | 'state';
+  ping?: number;
+}
+
+/**
+ * Expands the URI template of the session eventSourceUrl.
+ *
+ * RFC 8620 (section 7.3) requires the template to carry types, closeafter and
+ * ping variables; variables the template does not mention are left out.
+ *
+ * Args:
+ *   template: eventSourceUrl value reported by the session.
+ *   options: Push event types, connection mode and ping interval.
+ *
+ * Returns:
+ *   The event source URL with template variables substituted.
+ */
+export function expandEventSourceUrl(
+  template: string,
+  options: EventSourceTemplateOptions = {}
+): string {
+  const variables: Record<string, string> = {
+    types: (options.types ?? ['Email', 'EmailDelivery', 'Mailbox']).join(','),
+    closeafter: options.closeafter ?? 'no',
+    ping: String(options.ping ?? DEFAULT_EVENT_SOURCE_PING_SECONDS),
+  };
+
+  return template.replace(/\{(\w+)\}|%7B(\w+)%7D/gi, (match, plain: string, encoded: string) => {
+    const variable = plain ?? encoded;
+    if (!Object.prototype.hasOwnProperty.call(variables, variable)) {
+      return match;
+    }
+    return encodeURIComponent(variables[variable]);
+  });
+}
 
 interface JMAPSession {
   apiUrl: string;
@@ -60,18 +110,10 @@ interface JMAPSession {
   accounts: Record<string, JMAPAccount>;
   primaryAccounts?: {
     mail?: string;
-    'urn:ietf:params:jmap:mail'?: string;
+    [capability: string]: string | undefined;
   };
-  capabilities: {
-    'urn:ietf:params:jmap:mail'?: {
-      maxMailboxesPerEmail?: number;
-      maxMailboxDepth?: number;
-    };
-    'urn:ietf:params:jmap:core'?: {
-      maxObjectsInGet?: number;
-      maxObjectsInSet?: number;
-    };
-  };
+  capabilities: Record<string, any>;
+  coreLimits?: Record<string, any>;
 }
 
 interface JMAPAccount {
@@ -310,179 +352,337 @@ export class JMAPClient {
     this.authHeader = `Bearer ${accessToken}`;
   }
 
-  private isDockerInternalIp(ip: string): boolean {
-    return (
-      ip.startsWith('172.') ||
-      ip.startsWith('10.') ||
-      ip.startsWith('192.168.') ||
-      ip.startsWith('169.254.')
-    );
-  }
-
-  private isLoopbackIp(ip: string): boolean {
-    return ip === '127.0.0.1' || ip === '::1';
-  }
-
-  private isAllowedHostIp(ip: string): boolean {
-    const allowedNetworks = process.env.ALLOWED_DOCKER_NETWORKS
-      ? process.env.ALLOWED_DOCKER_NETWORKS.split(',').map((n) => n.trim())
-      : [];
-
-    if (allowedNetworks.length === 0) {
-      return false;
-    }
-
-    for (const network of allowedNetworks) {
-      if (network.includes('/')) {
-        const [networkIp, prefix] = network.split('/');
-        const prefixLength = Number.parseInt(prefix, 10);
-        const networkNum = this.ipToNumber(networkIp);
-        const mask = (0xffffffff << (32 - prefixLength)) >>> 0;
-        const ipNum = this.ipToNumber(ip);
-
-        if ((networkNum & mask) === (ipNum & mask)) {
-          return true;
-        }
-      } else if (ip.startsWith(network)) {
-        return true;
-      }
-    }
-
-    return false;
-  }
-
-  private ipToNumber(ip: string): number {
-    const parts = ip.split('.').map(Number);
-    return parts[0] * 256 ** 3 + parts[1] * 256 ** 2 + parts[2] * 256 + parts[3];
-  }
-
-  private async resolveHostnameToIp(hostname: string): Promise<string | null> {
+  /**
+   * Origins that may receive the client's bearer token.
+   *
+   * The configured base origin is always trusted; ALLOWED_STALWART_ORIGINS
+   * permits explicitly configured external origins such as a blob host.
+   *
+   * Returns:
+   *   The set of trusted origins.
+   */
+  private trustedOrigins(): Set<string> {
+    const origins = new Set<string>();
     try {
-      const ips = await resolve4(hostname);
-      for (const ip of ips) {
-        if (this.isDockerInternalIp(ip) || this.isAllowedHostIp(ip)) return ip;
-      }
+      origins.add(new URL(this.baseUrl).origin);
     } catch {
-      // resolve4 failed, try lookup
+      throw new UntrustedOriginError(`Configured Stalwart base URL is invalid: ${this.baseUrl}`);
     }
 
-    try {
-      const addresses = await lookup(hostname, { family: 4, all: true });
-      for (const addr of addresses) {
-        if (this.isDockerInternalIp(addr.address) || this.isAllowedHostIp(addr.address))
-          return addr.address;
+    const configured = process.env.ALLOWED_STALWART_ORIGINS;
+    if (configured) {
+      for (const entry of configured.split(',')) {
+        const trimmed = entry.trim();
+        if (!trimmed) continue;
+        try {
+          origins.add(new URL(trimmed).origin);
+        } catch {
+          logger.warn(`[JMAPClient] Ignoring invalid ALLOWED_STALWART_ORIGINS entry: ${trimmed}`);
+        }
       }
-    } catch (lookupError) {
-      logger.debug(`[JMAPClient] DNS lookup failed for ${hostname}:`, lookupError);
     }
 
-    logger.debug(`[JMAPClient] Failed to resolve ${hostname} to internal IP`);
-    return null;
+    return origins;
   }
 
-  private async resolveUrlToIp(url: string): Promise<string> {
+  /**
+   * Parses a URL and verifies that its origin may receive the bearer token.
+   *
+   * Args:
+   *   rawUrl: Absolute URL or path relative to the configured base URL.
+   *   context: Field or step naming the URL in errors.
+   *
+   * Returns:
+   *   The parsed URL.
+   *
+   * Raises:
+   *   UntrustedOriginError: The URL is invalid or points outside trusted origins.
+   */
+  private resolveTrustedUrl(rawUrl: string, context: string): URL {
+    let parsed: URL;
     try {
-      const urlObj = new URL(url);
-      const hostname = urlObj.hostname;
-
-      if (
-        hostname === 'localhost' ||
-        hostname === '127.0.0.1' ||
-        /^\d+\.\d+\.\d+\.\d+$/.test(hostname)
-      ) {
-        if (
-          /^\d+\.\d+\.\d+\.\d+$/.test(hostname) &&
-          !this.isDockerInternalIp(hostname) &&
-          !this.isAllowedHostIp(hostname) &&
-          !this.isLoopbackIp(hostname)
-        ) {
-          throw new Error(
-            `URL contains external IP address ${hostname}. This will not work for Docker container communication. Please use container hostname, internal IP, or add IP to ALLOWED_DOCKER_NETWORKS.`
-          );
-        }
-        return url;
-      }
-
-      const isContainerName =
-        !hostname.includes('.') ||
-        hostname === 'stalwart' ||
-        hostname === 'homemail-stalwart' ||
-        hostname.startsWith('homemail-');
-
-      // Keyed by hostname, never by URL: one server serves every blob, mailbox
-      // and script, and a per-URL key would keep one entry per downloaded file
-      // for the life of the process.
-      const cached = dnsCache.get(hostname);
-      const cacheHit = cached !== undefined && cached.expiresAt > Date.now();
-      const ip = cacheHit ? cached.ip : await this.resolveHostnameToIp(hostname);
-
-      if (ip && (this.isDockerInternalIp(ip) || this.isAllowedHostIp(ip))) {
-        // The TTL counts from the DNS query, not from the last hit: a hit must
-        // not push expiry forward, or a container that changed address keeps
-        // answering with the old one for as long as traffic keeps coming.
-        if (!cacheHit) {
-          dnsCache.set(hostname, { ip, expiresAt: Date.now() + DNS_CACHE_TTL_MS });
-        }
-        urlObj.hostname = ip;
-        return urlObj.toString();
-      }
-
-      if (isContainerName) {
-        logger.error(
-          `[JMAPClient] ✗ CRITICAL: Container name ${hostname} resolved to external IP or failed`
-        );
-        logger.error(`[JMAPClient] ✗ This means Docker DNS is not working - fetch will also fail`);
-        logger.error(`[JMAPClient] ✗ Solutions:`);
-        throw new Error(
-          `Container name ${hostname} cannot be resolved to internal IP. Check Docker network configuration.`
-        );
-      }
-
-      throw new Error(
-        `Failed to resolve ${hostname} to Docker internal or allowed host IP. DNS is resolving to external IP (${ip || 'unknown'}), which indicates Docker DNS is not working or IP is not in ALLOWED_DOCKER_NETWORKS. Please use container name (e.g., 'stalwart' or 'homemail-stalwart') in STALWART_BASE_URL instead of domain name, or add IP to ALLOWED_DOCKER_NETWORKS.`
+      parsed = new URL(rawUrl, this.baseUrl);
+    } catch {
+      throw new UntrustedOriginError(`JMAP ${context} is not a valid URL: ${rawUrl}`);
+    }
+    if (!this.trustedOrigins().has(parsed.origin)) {
+      throw new UntrustedOriginError(
+        `JMAP ${context} origin ${parsed.origin} is not allowed; configure ALLOWED_STALWART_ORIGINS to trust it`
       );
-    } catch (error) {
-      logger.error(`[JMAPClient] Error resolving URL ${url}:`, error);
-      throw error;
     }
+    return parsed;
   }
 
-  private normalizeSessionUrls(session: JMAPSession): JMAPSession {
-    const baseUrlObj = new URL(this.baseUrl);
-    const baseHostname = baseUrlObj.hostname;
-
-    const rewrite = (raw?: string): string | undefined => {
-      if (!raw) return raw;
-      try {
-        const u = new URL(raw);
-        const urlHostname = u.hostname;
-        const baseProtocol = baseUrlObj.protocol;
-
-        if (u.protocol !== baseProtocol) {
-          u.protocol = baseProtocol;
-        }
-
-        if (urlHostname === 'localhost' || urlHostname === '127.0.0.1') {
-          u.hostname = baseHostname;
-          u.port = baseUrlObj.port || u.port;
-        } else if (urlHostname.includes('.') && urlHostname !== baseHostname) {
-          u.hostname = baseHostname;
-          u.port = baseUrlObj.port || u.port;
-        }
-
-        return u.toString().replace(/\/$/, '');
-      } catch {
-        return raw;
-      }
+  private bindSessionUrls(session: JMAPSession): JMAPSession {
+    const bind = (
+      raw: string | undefined,
+      context: string,
+      trimTrailingSlash = false
+    ): string | undefined => {
+      if (typeof raw !== 'string' || raw.length === 0) return raw;
+      const bound = this.resolveTrustedUrl(raw, context).toString();
+      return trimTrailingSlash ? bound.replace(/\/$/, '') : bound;
     };
 
     return {
       ...session,
-      apiUrl: rewrite(session.apiUrl) || session.apiUrl,
-      downloadUrl: rewrite(session.downloadUrl) || session.downloadUrl,
-      uploadUrl: rewrite(session.uploadUrl) || session.uploadUrl,
-      eventSourceUrl: rewrite(session.eventSourceUrl),
+      apiUrl: bind(session.apiUrl, 'apiUrl', true) ?? session.apiUrl,
+      downloadUrl: bind(session.downloadUrl, 'downloadUrl') ?? session.downloadUrl,
+      uploadUrl: bind(session.uploadUrl, 'uploadUrl') ?? session.uploadUrl,
+      eventSourceUrl: bind(session.eventSourceUrl, 'eventSourceUrl'),
     };
+  }
+
+  /**
+   * Fetches a URL with manual redirects restricted to trusted origins.
+   *
+   * Bearer credentials and request bodies must never reach a host outside the
+   * allowlist, so no redirect is followed automatically.
+   *
+   * Args:
+   *   url: Initial request URL.
+   *   context: Step name used in errors and logs.
+   *   init: Fetch options for the initial request.
+   *
+   * Returns:
+   *   The final non-redirect response.
+   *
+   * Raises:
+   *   UntrustedOriginError: A redirect points outside the trusted origins.
+   */
+  private async fetchWithTrustedRedirects(
+    url: string,
+    context: string,
+    init: RequestInit
+  ): Promise<Response> {
+    let current = url;
+    let currentInit: RequestInit = { ...init, redirect: 'manual' };
+
+    for (let redirects = 0; redirects <= MAX_TRUSTED_REDIRECTS; redirects += 1) {
+      const trustedUrl = this.resolveTrustedUrl(current, context).toString();
+      const response = await fetch(trustedUrl, currentInit);
+
+      if (![301, 302, 303, 307, 308].includes(response.status)) {
+        return response;
+      }
+
+      const location = response.headers.get('location');
+      await response.body?.cancel().catch(() => {});
+      if (!location) {
+        throw new Error(`JMAP ${context} redirect is missing a Location header`);
+      }
+
+      const next = new URL(location, trustedUrl).toString();
+      this.resolveTrustedUrl(next, `${context} redirect`);
+
+      const method = (currentInit.method ?? 'GET').toUpperCase();
+      if (
+        response.status === 303 ||
+        ((response.status === 301 || response.status === 302) && method === 'POST')
+      ) {
+        const headers = currentInit.headers
+          ? new Headers(currentInit.headers)
+          : undefined;
+        headers?.delete('Content-Type');
+        headers?.delete('Content-Length');
+        currentInit = {
+          ...currentInit,
+          method: 'GET',
+          body: undefined,
+          headers,
+        };
+      }
+
+      logger.debug(`[JMAPClient] Following ${context} redirect to ${next}`);
+      current = next;
+    }
+
+    throw new Error(`JMAP ${context} exceeded ${MAX_TRUSTED_REDIRECTS} redirects`);
+  }
+
+  /**
+   * Fetches a session document following only trusted redirects.
+   *
+   * Args:
+   *   url: Initial session URL.
+   *   context: Step name used in errors and logs.
+   *
+   * Returns:
+   *   The final non-redirect response.
+   *
+   * Raises:
+   *   UntrustedOriginError: A redirect points outside the trusted origins.
+   */
+  private async fetchSessionDocument(url: string, context: string): Promise<Response> {
+    return this.fetchWithTrustedRedirects(url, context, {
+      headers: {
+        Accept: 'application/json',
+        Authorization: this.authHeader,
+      },
+      signal: AbortSignal.timeout(JMAP_REQUEST_TIMEOUT_MS),
+    });
+  }
+
+  /**
+   * Reads how many objects one get call may carry.
+   *
+   * Returns:
+   *   The negotiated limit, or the fallback when the session publishes none.
+   */
+  private async maxObjectsInGet(): Promise<number> {
+    try {
+      const session = await this.getSession();
+      return resolveJmapCapabilities(session, this.accountId).core.maxObjectsInGet;
+    } catch {}
+    return resolveJmapCapabilities(null).core.maxObjectsInGet;
+  }
+
+  /**
+   * Reads how many objects one set call may carry.
+   *
+   * Returns:
+   *   The negotiated limit, or the fallback when the session publishes none.
+   */
+  async maxObjectsInSet(): Promise<number> {
+    try {
+      const session = await this.getSession();
+      return resolveJmapCapabilities(session, this.accountId).core.maxObjectsInSet;
+    } catch {}
+    return resolveJmapCapabilities(null).core.maxObjectsInSet;
+  }
+
+  /**
+   * Reads the negotiated capabilities of the session and selected account.
+   *
+   * Args:
+   *   accountId: Account to inspect; defaults to the client account.
+   *
+   * Returns:
+   *   Limits and extension availability of that account.
+   */
+  async getCapabilities(accountId?: string): Promise<NegotiatedJmapCapabilities> {
+    const session = await this.getSession();
+    return resolveJmapCapabilities(session, accountId || this.accountId);
+  }
+
+  /**
+   * Reads the submission restrictions of the selected account.
+   *
+   * Args:
+   *   accountId: Account to inspect; defaults to the client account.
+   *
+   * Returns:
+   *   The account's submission extensions and maximum delayed send.
+   */
+  async getSubmissionCapabilities(accountId?: string): Promise<JmapSubmissionCapabilities> {
+    return (await this.getCapabilities(accountId)).submission;
+  }
+
+  /**
+   * Checks a delayed submission against the selected account's capabilities.
+   *
+   * Args:
+   *   delaySeconds: Requested delay in seconds.
+   *   accountId: Account to inspect; defaults to the client account.
+   *
+   * Returns:
+   *   Whether the delay is supported and the server maximum.
+   */
+  async validateDelayedSubmission(
+    delaySeconds: number,
+    accountId?: string
+  ): Promise<DelayedSubmissionCheck> {
+    return checkDelayedSubmission(await this.getCapabilities(accountId), delaySeconds);
+  }
+
+  /**
+   * Builds the authenticated event source URL of the session.
+   *
+   * Args:
+   *   eventSourceUrl: eventSourceUrl template reported by the session.
+   *   options: Push event types, connection mode and ping interval.
+   *
+   * Returns:
+   *   The trusted, fully expanded event source URL.
+   */
+  buildEventSourceUrl(eventSourceUrl: string, options: EventSourceTemplateOptions = {}): string {
+    const expanded = expandEventSourceUrl(eventSourceUrl, options);
+    return this.resolveTrustedUrl(expanded, 'eventSourceUrl').toString();
+  }
+
+  /**
+   * Opens the session event source stream.
+   *
+   * Args:
+   *   options: Push event types, connection mode and ping interval.
+   *
+   * Returns:
+   *   The streaming response, or null when the session advertises no event
+   *   source URL.
+   */
+  async openEventSource(
+    options: EventSourceTemplateOptions & { signal?: AbortSignal } = {}
+  ): Promise<Response | null> {
+    const session = await this.getSession();
+    if (!session.eventSourceUrl) {
+      return null;
+    }
+
+    const url = this.buildEventSourceUrl(session.eventSourceUrl, options);
+    const controller = new AbortController();
+    const externalSignal = options.signal;
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        controller.abort(externalSignal.reason);
+      } else {
+        externalSignal.addEventListener('abort', () => controller.abort(externalSignal.reason), {
+          once: true,
+        });
+      }
+    }
+
+    let timedOut = false;
+    const openTimeout = setTimeout(() => {
+      timedOut = true;
+      controller.abort(new Error('Event source connection timed out'));
+    }, SSE_OPEN_TIMEOUT_MS);
+
+    let response: Response;
+    try {
+      response = await fetch(url, {
+        method: 'GET',
+        headers: {
+          Accept: 'text/event-stream',
+          'Cache-Control': 'no-cache',
+          Authorization: this.authHeader,
+        },
+        redirect: 'manual',
+        signal: controller.signal,
+      });
+    } catch (error) {
+      if (timedOut) {
+        throw new Error(`Event source connection timed out after ${SSE_OPEN_TIMEOUT_MS}ms`);
+      }
+      throw error;
+    } finally {
+      clearTimeout(openTimeout);
+    }
+
+    if (!response.ok) {
+      throw new Error(describeHttpFailure('Event source failed', response));
+    }
+    return response;
+  }
+
+  private async requireCapability(capability: string, accountId?: string): Promise<void> {
+    const session = await this.getSession();
+    const capabilities = resolveJmapCapabilities(session, accountId || this.accountId);
+    if (
+      !capabilities.hasSessionCapability(capability) ||
+      !capabilities.hasAccountCapability(capability)
+    ) {
+      throw new UnsupportedCapabilityError(capability);
+    }
   }
 
   async getSession(): Promise<JMAPSession> {
@@ -501,20 +701,11 @@ export class JMAPClient {
 
     const directSessionUrl = `${this.baseUrl}/jmap/session`;
 
-    const resolvedDirectUrl = await this.resolveUrlToIp(directSessionUrl);
-
     try {
-      const directRes = await fetch(resolvedDirectUrl, {
-        headers: {
-          Accept: 'application/json',
-          Authorization: this.authHeader,
-        },
-        redirect: 'follow',
-        signal: AbortSignal.timeout(JMAP_REQUEST_TIMEOUT_MS),
-      });
+      const directRes = await this.fetchSessionDocument(directSessionUrl, 'direct session');
 
       if (directRes.ok) {
-        const directSession = this.normalizeSessionUrls((await directRes.json()) as JMAPSession);
+        const directSession = this.bindSessionUrls((await directRes.json()) as JMAPSession);
         if (directSession.accounts && Object.keys(directSession.accounts).length > 0) {
           sessionCache.set(cacheKey, {
             session: directSession,
@@ -530,10 +721,10 @@ export class JMAPClient {
         `[JMAPClient] Direct session endpoint failed: ${directRes.status} ${directRes.statusText}, response: ${directErrorText.substring(0, 200)}`
       );
     } catch (error) {
-      logger.error(
-        `[JMAPClient] Connection error to ${resolvedDirectUrl} (original: ${directSessionUrl}):`,
-        error
-      );
+      if (error instanceof UntrustedOriginError) {
+        throw error;
+      }
+      logger.error(`[JMAPClient] Connection error to ${directSessionUrl}:`, error);
       if (error instanceof TypeError && error.message.includes('fetch failed')) {
         const cause = (error as any).cause;
         if (cause) {
@@ -551,17 +742,8 @@ export class JMAPClient {
     const discoveryUrl = `${this.baseUrl}/.well-known/jmap`;
     logger.debug(`[JMAPClient] Attempting discovery at: ${discoveryUrl}`);
 
-    const resolvedDiscoveryUrl = await this.resolveUrlToIp(discoveryUrl);
-
     try {
-      const discoveryRes = await fetch(resolvedDiscoveryUrl, {
-        headers: {
-          Accept: 'application/json',
-          Authorization: this.authHeader,
-        },
-        redirect: 'follow',
-        signal: AbortSignal.timeout(JMAP_REQUEST_TIMEOUT_MS),
-      });
+      const discoveryRes = await this.fetchSessionDocument(discoveryUrl, 'discovery');
 
       if (!discoveryRes.ok) {
         const errorText = await discoveryRes.text().catch(() => '');
@@ -573,13 +755,14 @@ export class JMAPClient {
 
       // RFC 8620 (section 2.2): the well-known endpoint answers with the
       // Session object itself, so no second request is made for it.
-      let session: JMAPSession;
+      let parsedSession: JMAPSession;
       try {
-        session = this.normalizeSessionUrls((await discoveryRes.json()) as JMAPSession);
+        parsedSession = (await discoveryRes.json()) as JMAPSession;
       } catch (e) {
         logger.error('[JMAPClient] Discovery response is not a JMAP session:', e);
         throw new Error('JMAP discovery returned an unreadable session');
       }
+      const session = this.bindSessionUrls(parsedSession);
 
       if (!session.accounts || Object.keys(session.accounts).length === 0) {
         throw new Error('No accounts found in JMAP session. User may need mail access configured.');
@@ -593,6 +776,9 @@ export class JMAPClient {
 
       return session;
     } catch (error) {
+      if (error instanceof UntrustedOriginError) {
+        throw error;
+      }
       logger.error(`[JMAPClient] Error in getSession for baseUrl ${this.baseUrl}:`, error);
 
       if (error instanceof TypeError && error.message.includes('fetch failed')) {
@@ -615,7 +801,7 @@ export class JMAPClient {
 
           if (cause.code === 'ENOTFOUND' || cause.code === 'EAI_AGAIN') {
             throw new Error(
-              `DNS resolution failed for ${this.baseUrl}. Hostname ${new URL(this.baseUrl).hostname} could not be resolved. Please check network configuration and ensure containers are in the same Docker network.`
+              `DNS resolution failed for ${this.baseUrl}. Hostname ${new URL(this.baseUrl).hostname} could not be resolved. Please check network configuration.`
             );
           }
         }
@@ -637,8 +823,7 @@ export class JMAPClient {
       methodCalls,
     };
 
-    const resolvedApiUrl = await this.resolveUrlToIp(apiUrl);
-    const response = await fetch(resolvedApiUrl, {
+    const response = await this.fetchWithTrustedRedirects(apiUrl, 'apiUrl', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -674,8 +859,7 @@ export class JMAPClient {
 
     const requestBody = JSON.stringify(request);
 
-    const resolvedApiUrl = await this.resolveUrlToIp(apiUrl);
-    const response = await fetch(resolvedApiUrl, {
+    const response = await this.fetchWithTrustedRedirects(apiUrl, 'apiUrl', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -690,7 +874,7 @@ export class JMAPClient {
       logger.error('[JMAPClient] Request failed:', {
         status: response.status,
         statusText: response.statusText,
-        url: resolvedApiUrl,
+        url: apiUrl,
         methodCalls: methodCalls.map((m) => m[0]),
         errorBody: errorText,
       });
@@ -757,7 +941,7 @@ export class JMAPClient {
   async getEmailChanges(
     sinceState: string,
     accountId?: string,
-    maxChanges = 500
+    maxChanges?: number
   ): Promise<
     | {
         created: string[];
@@ -769,8 +953,9 @@ export class JMAPClient {
     | { cannotCalculateChanges: true }
   > {
     const targetAccountId = accountId || this.accountId;
+    const effectiveMaxChanges = maxChanges ?? (await this.maxObjectsInGet());
     const response = await this.request(
-      [['Email/changes', { accountId: targetAccountId, sinceState, maxChanges }, '0']],
+      [['Email/changes', { accountId: targetAccountId, sinceState, maxChanges: effectiveMaxChanges }, '0']],
       { allowMethodError: true }
     );
 
@@ -1011,27 +1196,6 @@ export class JMAPClient {
       limit: options.limit || 50,
       ...(options.calculateTotal ? { calculateTotal: true } : {}),
     };
-  }
-
-  /**
-   * Reads how many ids one `Email/get` call may carry.
-   *
-   * RFC 8620 (section 5.1) lets the server reject a get that names more objects
-   * than the session limit allows, so batching and combined requests keep under
-   * the advertised bound.
-   *
-   * Returns:
-   *   The session limit, or the default when the session does not publish one.
-   */
-  private async maxObjectsInGet(): Promise<number> {
-    try {
-      const session = await this.getSession();
-      const configured = session?.capabilities?.['urn:ietf:params:jmap:core']?.maxObjectsInGet;
-      if (typeof configured === 'number' && Number.isFinite(configured) && configured > 0) {
-        return Math.floor(configured);
-      }
-    } catch {}
-    return DEFAULT_MAX_OBJECTS_IN_GET;
   }
 
   /**
@@ -1350,44 +1514,55 @@ export class JMAPClient {
     accountId?: string
   ): Promise<void> {
     const targetAccountId = accountId || this.accountId;
-    const response = await this.request([
-      [
-        'Email/set',
-        {
-          accountId: targetAccountId,
-          update: updates,
-        },
-        '0',
-      ],
-    ]);
+    const entries = Object.entries(updates);
+    if (entries.length === 0) return;
+    const batchSize = await this.maxObjectsInSet();
 
-    const setResponse = response.methodResponses[0];
-    if (setResponse[0] !== 'Email/set') {
-      throw new Error('Invalid email set response');
+    for (let i = 0; i < entries.length; i += batchSize) {
+      const response = await this.request([
+        [
+          'Email/set',
+          {
+            accountId: targetAccountId,
+            update: Object.fromEntries(entries.slice(i, i + batchSize)),
+          },
+          '0',
+        ],
+      ]);
+
+      const setResponse = response.methodResponses[0];
+      if (setResponse[0] !== 'Email/set') {
+        throw new Error('Invalid email set response');
+      }
+
+      throwIfEmailsRejected(setResponse[1], 'notUpdated');
     }
-
-    throwIfEmailsRejected(setResponse[1], 'notUpdated');
   }
 
   async destroyEmails(emailIds: string[], accountId?: string): Promise<void> {
     const targetAccountId = accountId || this.accountId;
-    const response = await this.request([
-      [
-        'Email/set',
-        {
-          accountId: targetAccountId,
-          destroy: emailIds,
-        },
-        '0',
-      ],
-    ]);
+    if (emailIds.length === 0) return;
+    const batchSize = await this.maxObjectsInSet();
 
-    const setResponse = response.methodResponses[0];
-    if (setResponse[0] !== 'Email/set') {
-      throw new Error('Invalid email destroy response');
+    for (let i = 0; i < emailIds.length; i += batchSize) {
+      const response = await this.request([
+        [
+          'Email/set',
+          {
+            accountId: targetAccountId,
+            destroy: emailIds.slice(i, i + batchSize),
+          },
+          '0',
+        ],
+      ]);
+
+      const setResponse = response.methodResponses[0];
+      if (setResponse[0] !== 'Email/set') {
+        throw new Error('Invalid email destroy response');
+      }
+
+      throwIfEmailsRejected(setResponse[1], 'notDestroyed');
     }
-
-    throwIfEmailsRejected(setResponse[1], 'notDestroyed');
   }
 
   /**
@@ -1422,7 +1597,7 @@ export class JMAPClient {
     // and RFC 8620 (section 6.2) leaves the encoding of the values to the client.
     // One pass over the template: a substituted value that looks like a variable
     // (a file named report-{type}.pdf) must never be substituted again.
-    return downloadUrl.replace(
+    const url = downloadUrl.replace(
       /\{(\w+)\}|%7B(\w+)%7D/gi,
       (match, plain: string, encoded: string) => {
         const variable = plain ?? encoded;
@@ -1432,14 +1607,12 @@ export class JMAPClient {
         return encodeURIComponent(variables[variable]);
       }
     );
+    this.resolveTrustedUrl(url, 'downloadUrl');
+    return url;
   }
 
   /**
    * Downloads a blob through the session download endpoint.
-   *
-   * The URL goes through the same address resolution as every other request:
-   * the session may name the server by a container name this process cannot
-   * reach directly.
    *
    * Args:
    *   blobId: Blob to download.
@@ -1455,8 +1628,7 @@ export class JMAPClient {
     options?: { name?: string; type?: string }
   ): Promise<Response> {
     const url = await this.getBlobDownloadUrl(blobId, accountId, options?.name, options?.type);
-    const resolvedUrl = await this.resolveUrlToIp(url);
-    return fetch(resolvedUrl, {
+    return this.fetchWithTrustedRedirects(url, 'downloadUrl', {
       headers: { Authorization: this.authHeader },
       signal: AbortSignal.timeout(JMAP_REQUEST_TIMEOUT_MS),
     });
@@ -1466,10 +1638,13 @@ export class JMAPClient {
     const targetAccountId = accountId || this.accountId;
     const session = await this.getSession();
     const rawUploadUrl = session.uploadUrl || `${this.baseUrl}/jmap/upload/{accountId}/`;
-    // Stalwart may return URL-encoded placeholders (%7BaccountId%7D) — decode before replacing
-    const resolvedUploadUrl = rawUploadUrl
-      .replace(/%7BaccountId%7D/gi, targetAccountId)
-      .replace('{accountId}', targetAccountId);
+    const encodedAccountId = encodeURIComponent(targetAccountId);
+    // Stalwart may return URL-encoded placeholders (%7BaccountId%7D), so one
+    // pass replaces both spellings without altering the account id's encoding.
+    const resolvedUploadUrl = rawUploadUrl.replace(
+      /\{accountId\}|%7BaccountId%7D/gi,
+      encodedAccountId
+    );
 
     logger.debug('[JMAPClient] uploadBlob:', {
       rawUploadUrl,
@@ -1479,7 +1654,6 @@ export class JMAPClient {
       size: blob.length,
     });
 
-    const resolvedUrl = await this.resolveUrlToIp(resolvedUploadUrl);
     const headers: Record<string, string> = {
       Authorization: this.authHeader,
     };
@@ -1490,19 +1664,23 @@ export class JMAPClient {
       headers['Content-Type'] = 'application/octet-stream';
     }
 
-    const response = await fetch(resolvedUrl, {
-      method: 'POST',
-      headers,
-      body: new Uint8Array(blob),
-      signal: AbortSignal.timeout(JMAP_REQUEST_TIMEOUT_MS),
-    });
+    const response = await this.fetchWithTrustedRedirects(
+      resolvedUploadUrl,
+      'uploadUrl',
+      {
+        method: 'POST',
+        headers,
+        body: new Uint8Array(blob),
+        signal: AbortSignal.timeout(JMAP_REQUEST_TIMEOUT_MS),
+      }
+    );
 
     if (!response.ok) {
       const errorText = await response.text().catch(() => '');
       logger.error('[JMAPClient] uploadBlob failed:', {
         status: response.status,
         statusText: response.statusText,
-        url: resolvedUrl,
+        url: resolvedUploadUrl,
         errorText,
       });
       throw new Error(`${describeHttpFailure('Blob upload failed', response)} - ${errorText}`);
@@ -1589,6 +1767,7 @@ export class JMAPClient {
     options?: { fromEmail?: string; sentMailboxId?: string }
   ): Promise<string> {
     const targetAccountId = accountId || this.accountId;
+    await this.requireCapability(JMAP_SUBMISSION_CAPABILITY, targetAccountId);
 
     const actualIdentityId =
       identityId ?? (await this.resolveIdentityId(targetAccountId, options?.fromEmail));
@@ -1688,6 +1867,7 @@ export class JMAPClient {
     onSentFolderMoveFailed?: () => void;
   }): Promise<string> {
     const targetAccountId = params.accountId || this.accountId;
+    await this.requireCapability(JMAP_SUBMISSION_CAPABILITY, targetAccountId);
     const identityId =
       params.identityId ?? (await this.resolveIdentityId(targetAccountId, params.fromEmail));
 
@@ -1872,6 +2052,7 @@ export class JMAPClient {
     state?: string;
   }> {
     const targetAccountId = accountId || this.accountId;
+    await this.requireCapability(JMAP_SIEVE_CAPABILITY, targetAccountId);
     const response = await this.requestWithUsing(
       [['SieveScript/get', { accountId: targetAccountId, ids: null }, '0']],
       this.SIEVE_USING
@@ -1889,6 +2070,7 @@ export class JMAPClient {
 
   async getSieveScriptContent(blobId: string, accountId?: string): Promise<string> {
     const targetAccountId = accountId || this.accountId;
+    await this.requireCapability(JMAP_SIEVE_CAPABILITY, targetAccountId);
     const res = await this.downloadBlob(blobId, targetAccountId, {
       name: 'script.sieve',
       type: 'application/sieve',
@@ -1907,6 +2089,7 @@ export class JMAPClient {
     activate?: boolean;
   }): Promise<{ id: string; blobId: string }> {
     const targetAccountId = params.accountId || this.accountId;
+    await this.requireCapability(JMAP_SIEVE_CAPABILITY, targetAccountId);
 
     // RFC 9661: blobId is mandatory — upload content as blob first
     const blobId = await this.uploadBlob(
@@ -1975,6 +2158,7 @@ export class JMAPClient {
     options: { state?: string } = {}
   ): Promise<void> {
     const targetAccountId = accountId || this.accountId;
+    await this.requireCapability(JMAP_SIEVE_CAPABILITY, targetAccountId);
 
     // RFC 9661: an active script must be deactivated before it can be destroyed,
     // but deactivating when the target is inactive would silently disable the
@@ -2053,6 +2237,7 @@ export class JMAPClient {
     accountId?: string
   ): Promise<{ valid: boolean; error?: string }> {
     const targetAccountId = accountId || this.accountId;
+    await this.requireCapability(JMAP_SIEVE_CAPABILITY, targetAccountId);
 
     // Upload as blob first (validate endpoint requires blobId too)
     const blobId = await this.uploadBlob(

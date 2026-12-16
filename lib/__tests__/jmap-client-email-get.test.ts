@@ -2,13 +2,13 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { JMAPClient } from '@/providers/stalwart-jmap/jmap-client';
 
 /**
- * Builds a client that reaches `fetch` without resolving real DNS.
+ * Builds a client whose session is stubbed.
  *
  * Args:
  *   apiUrl: JMAP API endpoint the session reports.
  *
  * Returns:
- *   A client whose session and URL resolution are stubbed.
+ *   A client that never contacts a server for its session.
  */
 function createClient(apiUrl = 'http://stalwart:8080/jmap', maxObjectsInGet?: number) {
   const client = new JMAPClient('http://stalwart:8080', 'secret', 'account');
@@ -17,9 +17,6 @@ function createClient(apiUrl = 'http://stalwart:8080/jmap', maxObjectsInGet?: nu
     session.capabilities = { 'urn:ietf:params:jmap:core': { maxObjectsInGet } };
   }
   vi.spyOn(client, 'getSession').mockResolvedValue(session as never);
-  (client as unknown as { resolveUrlToIp: (url: string) => Promise<string> }).resolveUrlToIp = (
-    url: string
-  ) => Promise.resolve(url);
   return client;
 }
 

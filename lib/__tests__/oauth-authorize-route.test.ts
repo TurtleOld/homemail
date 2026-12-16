@@ -9,6 +9,9 @@ const mocks = vi.hoisted(() => ({
     resetAt: Date.now() + 60_000,
     blockedUntil: undefined as number | undefined,
   })),
+  discovery: {
+    scopes_supported: undefined as string[] | undefined,
+  },
 }));
 
 const jar = vi.hoisted(() => ({
@@ -42,6 +45,9 @@ vi.mock('@/lib/oauth-discovery', async (importOriginal) => {
           issuer: 'https://mail.example.test',
           authorization_endpoint: 'https://mail.example.test/oauth/authorize',
           token_endpoint: 'https://mail.example.test/oauth/token',
+          ...(mocks.discovery.scopes_supported
+            ? { scopes_supported: mocks.discovery.scopes_supported }
+            : {}),
         };
       }
     },
@@ -94,6 +100,7 @@ describe('GET /api/auth/oauth/authorize', () => {
     });
     jar.values.clear();
     jar.options.clear();
+    mocks.discovery.scopes_supported = undefined;
     delete process.env.USE_HTTPS;
   });
 
@@ -131,6 +138,50 @@ describe('GET /api/auth/oauth/authorize', () => {
 
     const scope = new URL(response.headers.get('location') as string).searchParams.get('scope');
     expect(scope).toBe('openid offline_access urn:ietf:params:oauth:scope:mail');
+  });
+
+  it('uses the mail scope and scopes_supported reported by discovery', async () => {
+    mocks.discovery.scopes_supported = [
+      'openid',
+      'offline_access',
+      'mail',
+      'urn:ietf:params:oauth:scope:calendar',
+    ];
+
+    const response = await GET(authorizeRequest());
+
+    const scope = new URL(response.headers.get('location') as string).searchParams.get('scope');
+    expect(scope).toBe('openid offline_access mail');
+  });
+
+  it('drops a scope the server does not advertise', async () => {
+    mocks.discovery.scopes_supported = [
+      'openid',
+      'urn:ietf:params:oauth:scope:mail',
+    ];
+
+    const response = await GET(authorizeRequest());
+
+    const scope = new URL(response.headers.get('location') as string).searchParams.get('scope');
+    expect(scope).toBe('openid urn:ietf:params:oauth:scope:mail');
+  });
+
+  it.each([
+    ['only identity scopes', ['openid', 'offline_access']],
+    ['an empty list', []],
+  ])('refuses to start sign-in when scopes_supported has %s without a mail scope', async (_label, scopes) => {
+    mocks.discovery.scopes_supported = scopes;
+
+    const response = await GET(authorizeRequest());
+
+    expect(response.status).toBe(503);
+    expect(response.headers.get('location')).toBeNull();
+    expect(await response.json()).toEqual({
+      error: 'OAuth server does not advertise a mail scope',
+      unavailable: true,
+    });
+    expect(mocks.storeOAuthState).not.toHaveBeenCalled();
+    expect(jar.values.size).toBe(0);
   });
 
   it('records the page the user was on so sign-in can return them there', async () => {
