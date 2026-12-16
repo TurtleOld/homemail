@@ -92,19 +92,36 @@ async function processAccount(accountId: string, provider: any): Promise<void> {
       try {
         // Use getMessages (compatible with both old listMessages and new provider API)
         const getMessagesFn = provider.getMessages || provider.listMessages;
-        const result = await getMessagesFn.call(provider, accountId, folder.id, {
-          limit: 2000,
-          sortOrder: 'desc',
-        });
-
-        const messages: MessageListItem[] = Array.isArray(result)
-          ? result
-          : result?.messages ?? [];
-
-        logger.info(`[auto-sort] Found ${messages.length} messages in folder ${folder.name}`);
 
         let processedCount = 0;
         let matchedCount = 0;
+        let cursor: string | undefined;
+        const seenCursors = new Set<string>();
+        const messages: MessageListItem[] = [];
+
+        // Collect all pages before any action mutates the folder, so moving
+        // messages from a first page cannot shift the numeric cursor and skip
+        // messages on the next page.
+        do {
+          const result = await getMessagesFn.call(provider, accountId, folder.id, {
+            limit: 2000,
+            sortOrder: 'desc',
+            ...(cursor ? { cursor } : {}),
+          });
+
+          const pageMessages: MessageListItem[] = Array.isArray(result)
+            ? result
+            : result?.messages ?? [];
+          messages.push(...pageMessages);
+          cursor = Array.isArray(result) ? undefined : result?.nextCursor;
+          if (cursor && seenCursors.has(cursor)) {
+            cursor = undefined;
+          } else if (cursor) {
+            seenCursors.add(cursor);
+          }
+
+          logger.info(`[auto-sort] Found ${pageMessages.length} messages in folder ${folder.name}`);
+        } while (cursor);
 
         for (const message of messages) {
           // Skip if already processed by this script
@@ -116,6 +133,7 @@ async function processAccount(accountId: string, provider: any): Promise<void> {
 
           try {
             let applied = false;
+            let deferred = false;
             // Check each rule in order; stop at first match
             for (const rule of rules) {
               try {
@@ -129,7 +147,8 @@ async function processAccount(accountId: string, provider: any): Promise<void> {
 
                 if (matches) {
                   logger.info(`[auto-sort] Message ${message.id} matches rule "${rule.name}"`);
-                  await applyRuleActions(message.id, rule, provider, accountId);
+                  const outcome = await applyRuleActions(message.id, rule, provider, accountId);
+                  deferred = outcome.deferred;
                   matchedCount++;
                   applied = true;
                   break;
@@ -142,11 +161,14 @@ async function processAccount(accountId: string, provider: any): Promise<void> {
               }
             }
 
-            // Mark as processed in memory (NOT on disk — we flush once per folder)
-            const now = Date.now();
-            processedThisRun[message.id] = now;
-            processedSet.add(message.id);
-            dirtyCount++;
+            // A deferred age action must stay out of the cache so a later
+            // sweep sees the message again once it is old enough.
+            if (!deferred) {
+              const now = Date.now();
+              processedThisRun[message.id] = now;
+              processedSet.add(message.id);
+              dirtyCount++;
+            }
           } catch (messageError) {
             if (messageError instanceof OAuthReauthorizationRequiredError) {
               // Let the folder handler pause and stop the sweep; the final

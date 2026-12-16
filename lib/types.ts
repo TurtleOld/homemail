@@ -94,6 +94,7 @@ export type MessageDetail = {
   body: { html?: string; text?: string };
   attachments: Attachment[];
   flags: MessageFlags;
+  size?: number;
   labels?: string[];
   replyTo?: Array<{ email: string; name?: string }>;
   inReplyTo?: string;

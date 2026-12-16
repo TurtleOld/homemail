@@ -122,6 +122,15 @@ export function SubscriptionManager() {
     }
   };
 
+  const handleOpenUnsubscribe = (sub: EmailSubscription) => {
+    if (sub.unsubscribeUrl) {
+      window.open(sub.unsubscribeUrl, '_blank', 'noopener,noreferrer');
+    }
+    // Mark the subscription unsubscribed on the server as well, so the list
+    // reflects the state the user just acted on.
+    unsubscribeMutation.mutate([sub.id]);
+  };
+
   const handleDetectFromMessages = async () => {
     const res = await fetch('/api/mail/messages?folderId=inbox&limit=100');
     if (!res.ok) {
@@ -249,7 +258,7 @@ export function SubscriptionManager() {
                       <Button
                         variant="outline"
                         size="sm"
-                        onClick={() => window.open(sub.unsubscribeUrl, '_blank', 'noopener,noreferrer')}
+                        onClick={() => handleOpenUnsubscribe(sub)}
                       >
                         {t('unsubscribe')}
                       </Button>

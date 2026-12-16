@@ -61,8 +61,8 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { toast } from 'sonner';
-import { useDebounce } from '@/lib/hooks';
 import { FilterQueryParser } from '@/lib/filter-parser';
+import { useMailSearchUrl } from '@/lib/use-mail-search-url';
 import { useSwipeable } from 'react-swipeable';
 import { useHotkeys } from 'react-hotkeys-hook';
 import {
@@ -78,6 +78,7 @@ import { saveResponseBody } from '@/lib/save-response';
 import { cn, parseEmailList } from '@/lib/utils';
 import type { MinimizedDraft, SavedDraftTab } from '@/components/compose';
 import {
+  appendMessageSearchParams,
   buildMailListHref,
   buildMailMessageHref,
   parseMailListUrlState,
@@ -162,7 +163,6 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
   } | null>(null);
   const [forwardFrom, setForwardFrom] = useState<{ subject: string; body: string } | null>(null);
   const [composerMode, setComposerMode] = useState<'floating' | 'inline'>('floating');
-  const [searchQuery, setSearchQuery] = useState(() => initialUrlState.search);
   const [quickFilter, setQuickFilter] = useState<QuickFilterType | undefined>(
     () => initialUrlState.quickFilter
   );
@@ -180,7 +180,19 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
   const [conversationView, setConversationView] = useState(
     () => initialUrlState.presentation === 'conversation'
   );
-  const debouncedSearch = useDebounce(searchQuery, 400);
+  const searchListState = useMemo(() => ({
+    folderId: selectedFolderId || undefined,
+    quickFilter,
+    presentation: conversationView ? ('conversation' as const) : ('flat' as const),
+  }), [selectedFolderId, quickFilter, conversationView]);
+  const { searchQuery, setSearchQuery, debouncedSearch } = useMailSearchUrl({
+    searchParamsValue,
+    initialSearch: initialUrlState.search,
+    listState: searchListState,
+    locale,
+    selectedMessageId,
+    router,
+  });
   const queryClient = useQueryClient();
 
   useEffect(() => {
@@ -190,7 +202,6 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
   useEffect(() => {
     const next = parseMailListUrlState(new URLSearchParams(searchParamsValue));
     setSelectedFolderId(next.folderId || 'inbox');
-    setSearchQuery(next.search);
     setQuickFilter(next.quickFilter);
     setConversationView(next.presentation === 'conversation');
   }, [searchParamsValue]);
@@ -360,13 +371,7 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
       if (uiSettings?.messagesPerPage) {
         params.set('limit', uiSettings.messagesPerPage.toString());
       }
-      if (debouncedSearch) {
-        params.set('q', debouncedSearch);
-      }
-      if (quickFilter || filterGroup) {
-        const messageFilter = { quickFilter, filterGroup };
-        params.set('messageFilter', JSON.stringify(messageFilter));
-      }
+      appendMessageSearchParams(params, debouncedSearch, quickFilter, filterGroup);
       const res = await fetch(`/api/mail/messages?${params}`);
       if (res.status === 401) {
         router.push(`/${locale}/login?redirect=/${locale}/mail`);
@@ -460,22 +465,6 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
     setSelectedMessageId(messageId);
     router.push(buildMailMessageHref(locale, messageId, currentMailUrlState));
   }, [currentMailUrlState, locale, router]);
-
-  useEffect(() => {
-    if (debouncedSearch === initialUrlState.search) return;
-    const nextState = { ...currentMailUrlState, search: debouncedSearch };
-    const href = selectedMessageId
-      ? buildMailMessageHref(locale, selectedMessageId, nextState)
-      : buildMailListHref(locale, nextState);
-    router.replace(href, { scroll: false });
-  }, [
-    currentMailUrlState,
-    debouncedSearch,
-    initialUrlState.search,
-    locale,
-    router,
-    selectedMessageId,
-  ]);
 
   useEffect(() => {
     setSelectedIds(new Set());
@@ -895,13 +884,7 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
       const params = new URLSearchParams();
       params.set('folderId', selectedFolderId);
 
-      if (debouncedSearch) {
-        params.set('q', debouncedSearch);
-      }
-
-      if (quickFilter || filterGroup) {
-        params.set('messageFilter', JSON.stringify({ quickFilter, filterGroup }));
-      }
+      appendMessageSearchParams(params, debouncedSearch, quickFilter, filterGroup);
 
       const res = await fetch(`/api/mail/messages/selection?${params.toString()}`);
       if (!res.ok) {
@@ -1136,19 +1119,12 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
 
   const handleSearchChange = useCallback((query: string) => {
     setSearchQuery(query);
-    const hasStructuredSyntax =
-      /(?:^|\s)(?:from|to|cc|bcc|subject|body|date|folder|tag|tags|size|attachment|attachments|filename|after|before|is|has|message-id|messageid|id):/i.test(
-        query
-      );
-    if (hasStructuredSyntax) {
-      const parsed = FilterQueryParser.parse(query);
-      setQuickFilter(parsed.quickFilter);
-      setFilterGroup(parsed.filterGroup);
+    if (FilterQueryParser.isStructured(query)) {
+      setFilterGroup(FilterQueryParser.parse(query).filterGroup);
     } else {
-      setQuickFilter(undefined);
       setFilterGroup(undefined);
     }
-  }, []);
+  }, [setSearchQuery]);
 
   const handlePresentationChange = () => {
     const nextConversationView = !conversationView;
@@ -1656,10 +1632,8 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
               <SearchBar
                 value={searchQuery}
                 onChange={handleSearchChange}
-                onFilterChange={(nextQuickFilter, nextFilterGroup) => {
-                  setQuickFilter(nextQuickFilter);
+                onFilterChange={(_nextQuickFilter, nextFilterGroup) => {
                   setFilterGroup(nextFilterGroup);
-                  navigateToList({ ...currentMailUrlState, quickFilter: nextQuickFilter });
                 }}
                 placeholder={t('searchPlaceholder')}
                 className="mx-auto w-full max-w-2xl"

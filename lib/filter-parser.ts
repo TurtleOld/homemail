@@ -28,8 +28,8 @@ const QUICK_FILTER_PREDICATES: Record<QuickFilterType, FilterCondition> = {
  * Clients send structured expressions such as `from:a OR from:b` in the same
  * field as plain words, and the server never parses `after:`-style text: only a
  * query with typed predicates becomes a filter, everything else keeps searching
- * every field. A group already present in the request wins over a parsed one,
- * because two groups cannot be combined without inventing a precedence.
+ * every field. A structured query becomes a filter joined with the one already
+ * in the request, and its raw text is never sent as a text search as well.
  *
  * Args:
  *   query: Raw query from the request.
@@ -51,42 +51,62 @@ export function resolveQuerySearch(
     return { q: query, messageFilter };
   }
 
-  if (messageFilter?.filterGroup && parsed.filterGroup) {
-    return { q: query, messageFilter };
+  const sidebarQuickFilter = messageFilter?.quickFilter;
+  let filterGroup = parsed.filterGroup ?? messageFilter?.filterGroup;
+
+  if (
+    messageFilter?.filterGroup &&
+    parsed.filterGroup &&
+    !areFilterGroupsEqual(messageFilter.filterGroup, parsed.filterGroup)
+  ) {
+    filterGroup = {
+      logic: 'AND',
+      conditions: [],
+      groups: [messageFilter.filterGroup, parsed.filterGroup],
+    };
   }
 
-  const sidebarQuickFilter = messageFilter?.quickFilter;
+  let quickFilter = parsed.quickFilter ?? messageFilter?.quickFilter;
 
   // The sidebar slot holds one quick filter, so a different predicate typed into
   // the query would replace the one the user picked. Both become conditions of
   // the same AND group instead, and the group already in the request keeps its
   // own logic as a nested group.
   if (sidebarQuickFilter && parsed.quickFilter && sidebarQuickFilter !== parsed.quickFilter) {
-    const existingGroup = parsed.filterGroup ?? messageFilter?.filterGroup;
-
-    return {
-      messageFilter: {
-        ...messageFilter,
-        quickFilter: undefined,
-        filterGroup: {
-          logic: 'AND',
-          conditions: [
-            QUICK_FILTER_PREDICATES[sidebarQuickFilter],
-            QUICK_FILTER_PREDICATES[parsed.quickFilter],
-          ],
-          ...(existingGroup ? { groups: [existingGroup] } : {}),
-        },
-      },
+    filterGroup = {
+      logic: 'AND',
+      conditions: [
+        QUICK_FILTER_PREDICATES[sidebarQuickFilter],
+        QUICK_FILTER_PREDICATES[parsed.quickFilter],
+      ],
+      ...(filterGroup ? { groups: [filterGroup] } : {}),
     };
+    quickFilter = undefined;
   }
 
+  // The structured query is already represented by the filter, so its raw text
+  // must never reach the provider as a text search too.
   return {
     messageFilter: {
       ...messageFilter,
-      filterGroup: parsed.filterGroup ?? messageFilter?.filterGroup,
-      quickFilter: parsed.quickFilter ?? messageFilter?.quickFilter,
+      filterGroup,
+      quickFilter,
     },
   };
+}
+
+/**
+ * Tells whether two filter groups describe the same filter.
+ *
+ * Args:
+ *   left: First group.
+ *   right: Second group.
+ *
+ * Returns:
+ *   True when both serialize to the same tree.
+ */
+function areFilterGroupsEqual(left: FilterGroup, right: FilterGroup): boolean {
+  return JSON.stringify(left) === JSON.stringify(right);
 }
 
 export class FilterQueryParser {
@@ -105,9 +125,6 @@ export class FilterQueryParser {
     'message-id': 'messageId',
     'messageid': 'messageId',
     'id': 'messageId',
-    'attachment': 'attachment',
-    'attachments': 'attachment',
-    'filename': 'filename',
   };
 
   private static readonly QUICK_FILTERS: Record<string, QuickFilterType> = {
@@ -189,7 +206,8 @@ export class FilterQueryParser {
       const upper = token.toUpperCase();
       if (upper === 'AND' || upper === 'OR') return true;
 
-      const fieldMatch = token.match(/^([a-z-]+):/i);
+      const normalized = token.replace(/^[!-]/, '');
+      const fieldMatch = normalized.match(/^([a-z-]+):/i);
       if (!fieldMatch) return false;
 
       const field = fieldMatch[1].toLowerCase();
@@ -197,7 +215,7 @@ export class FilterQueryParser {
         Boolean(this.FIELD_PREFIXES[field]) ||
         field === 'after' ||
         field === 'before' ||
-        token.toLowerCase() in this.QUICK_FILTER_CONDITIONS
+        normalized.toLowerCase() in this.QUICK_FILTER_CONDITIONS
       );
     });
   }
@@ -406,7 +424,7 @@ export class FilterQueryParser {
       }
 
       if (char === ':' && !inField && current.trim()) {
-        const fieldName = current.trim().toLowerCase();
+        const fieldName = current.trim().toLowerCase().replace(/^[!-]/, '');
         if (this.FIELD_PREFIXES[fieldName] || fieldName === 'after' || fieldName === 'before') {
           current += ':';
           inField = true;
@@ -464,7 +482,11 @@ export class FilterQueryParser {
       return null;
     }
 
-    const token = tokens[i];
+    let token = tokens[i];
+    if ((token.startsWith('-') || token.startsWith('!')) && token.length > 1) {
+      negate = true;
+      token = token.slice(1);
+    }
 
     const quickFilterCondition = this.QUICK_FILTER_CONDITIONS[token.toLowerCase()];
     if (quickFilterCondition) {
@@ -504,7 +526,7 @@ export class FilterQueryParser {
         if (value.startsWith('has:')) {
           cleanValue = value.substring(4);
         }
-        const detectedOperator = field === 'folder' ? 'equals' : this.detectOperator(cleanValue);
+        const detectedOperator = field === 'folder' ? 'equals' : this.detectOperator(field, cleanValue);
         const operator = negate ? this.negateOperator(detectedOperator) : detectedOperator;
         const condition: FilterCondition = {
           field,
@@ -541,7 +563,14 @@ export class FilterQueryParser {
     };
   }
 
-  private static detectOperator(value: string): FilterOperator {
+  private static detectOperator(field: FilterField, value: string): FilterOperator {
+    if (field === 'size') {
+      if (value.startsWith('>=')) return 'gte';
+      if (value.startsWith('>')) return 'gt';
+      if (value.startsWith('<=')) return 'lte';
+      if (value.startsWith('<')) return 'lt';
+      return 'equals';
+    }
     if (value.startsWith('"') && value.endsWith('"')) {
       return 'equals';
     }

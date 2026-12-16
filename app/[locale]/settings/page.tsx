@@ -14,7 +14,6 @@ import { ArrowLeft, Mail, FolderPlus, Trash2, Sun, Moon, Filter, Plus, Edit2, Us
 import type { Folder, SavedFilter, AutoSortRule, SieveScript } from '@/lib/types';
 import { getLocalizedFolderName } from '@/lib/folder-name';
 import type { FilterJob } from '@/lib/filter-job-queue';
-import { getCsrfHeader } from '@/lib/csrf-client';
 import { AutoSortRuleEditor } from '@/components/auto-sort-rule-editor';
 import { SieveScriptEditor } from '@/components/sieve-script-editor';
 import { ContactsManager } from '@/components/contacts-manager';
@@ -1073,8 +1072,6 @@ function FiltersTab() {
                     <h3 className="font-semibold mb-2">{t('syntax.attachments')}</h3>
                     <ul className="list-disc pl-5 space-y-1 text-muted-foreground">
                       <li><code className="bg-muted px-1 rounded">has:attachment</code>: {t('syntax.hasAttachments')}</li>
-                      <li><code className="bg-muted px-1 rounded">has:image</code>: {t('syntax.hasImages')}</li>
-                      <li><code className="bg-muted px-1 rounded">has:document</code>: {t('syntax.hasDocuments')}</li>
                     </ul>
                   </div>
 
@@ -1292,16 +1289,6 @@ function FiltersTab() {
 
             if (rule.applyToExisting) {
               toast.success(t('ruleSavedBackground'));
-              // Fire-and-forget: don't await so the UI is never blocked
-              fetch('/api/mail/filters/rules/apply', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json', ...getCsrfHeader() },
-                body: JSON.stringify({ ruleId: rule.id }),
-              }).catch(() => {
-                // If this request itself fails (network error, CSRF rejection, etc.)
-                // no job was ever queued — there is nothing for the daemon to retry.
-                // The rule list's job-status display will simply show no apply job.
-              });
             } else {
               toast.success(t('ruleSavedSieve'));
             }

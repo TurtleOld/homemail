@@ -10,12 +10,14 @@ function isValidFilterGroup(group: FilterGroup | undefined | null): group is Fil
   return hasConditions || hasGroups;
 }
 
-function hasBodyCondition(group: FilterGroup): boolean {
-  if (group.conditions?.some((c) => c.field === 'body')) {
+const DETAIL_CONDITION_FIELDS = new Set(['body', 'cc', 'bcc']);
+
+function needsMessageDetail(group: FilterGroup): boolean {
+  if (group.conditions?.some((c) => DETAIL_CONDITION_FIELDS.has(c.field))) {
     return true;
   }
   if (group.groups) {
-    return group.groups.some((g) => hasBodyCondition(g));
+    return group.groups.some((g) => needsMessageDetail(g));
   }
   return false;
 }
@@ -38,7 +40,7 @@ export async function checkMessageMatchesRule(
 
   let messageToCheck: MessageListItem | MessageDetail = message;
 
-  if (!('body' in message) && hasBodyCondition(rule.conditions)) {
+  if (!('body' in message) && needsMessageDetail(rule.conditions)) {
     let fullMessage: MessageDetail | null = null;
     const maxRetries = 3;
 
@@ -49,7 +51,11 @@ export async function checkMessageMatchesRule(
 
         fullMessage = await provider.getMessage(accountId, message.id);
         if (fullMessage) {
-          messageToCheck = fullMessage;
+          const listSize = 'size' in message ? message.size : undefined;
+          messageToCheck =
+            fullMessage.size === undefined && listSize !== undefined
+              ? { ...fullMessage, size: listSize }
+              : fullMessage;
         }
       } catch (error) {
         if (error instanceof OAuthReauthorizationRequiredError) {
@@ -125,6 +131,18 @@ async function checkMessageMatchesCondition(
         );
       }
       return false;
+    case 'cc':
+    case 'bcc': {
+      const addresses = field === 'cc'
+        ? ('cc' in message ? message.cc : undefined)
+        : ('bcc' in message ? message.bcc : undefined);
+      if (!addresses) return false;
+      return addresses.some(
+        (recipient) =>
+          checkStringMatch(recipient.email, operator, value as string) ||
+          checkStringMatch(recipient.name || '', operator, value as string)
+      );
+    }
     case 'subject':
       return checkStringMatch(message.subject, operator, value as string);
     case 'body':
@@ -161,13 +179,15 @@ async function checkMessageMatchesCondition(
       return false;
     }
     case 'size':
-      if ('size' in message) {
+      if ('size' in message && message.size !== undefined) {
         const messageSize = message.size;
+        const filterSize = typeof value === 'number' ? value : parseInt(String(value), 10);
+        if (operator === 'equals') {
+          return messageSize === filterSize;
+        }
         if (operator === 'gt' || operator === 'gte') {
-          const filterSize = typeof value === 'number' ? value : parseInt(String(value), 10);
           return operator === 'gte' ? messageSize >= filterSize : messageSize > filterSize;
         } else if (operator === 'lt' || operator === 'lte') {
-          const filterSize = typeof value === 'number' ? value : parseInt(String(value), 10);
           return operator === 'lte' ? messageSize <= filterSize : messageSize < filterSize;
         }
       }
@@ -312,7 +332,8 @@ export async function applyRuleActions(
   provider: MailProvider,
   accountId: string,
   sourceFolderId?: string
-): Promise<void> {
+): Promise<{ deferred: boolean }> {
+  let deferred = false;
   for (let i = 0; i < rule.actions.length; i++) {
     const action = rule.actions[i];
     try {
@@ -348,7 +369,7 @@ export async function applyRuleActions(
           await provider.updateMessageFlags(accountId, messageId, { unread: false });
           break;
         case 'markImportant':
-          await provider.updateMessageFlags(accountId, messageId, { starred: true });
+          await provider.updateMessageFlags(accountId, messageId, { important: true });
           break;
         case 'label':
           break;
@@ -357,7 +378,8 @@ export async function applyRuleActions(
           if (message) {
             const messageDate = new Date(message.date);
             const daysSinceMessage = Math.floor((Date.now() - messageDate.getTime()) / (1000 * 60 * 60 * 24));
-            if (action.payload?.days && daysSinceMessage >= action.payload.days) {
+            const days = action.payload?.days;
+            if (days && daysSinceMessage >= days) {
               const folders = await provider.getFolders(accountId);
               const archiveFolder = findArchiveFolder(folders);
               if (archiveFolder && !message.folderIds?.includes(archiveFolder.id)) {
@@ -372,6 +394,8 @@ export async function applyRuleActions(
                   },
                 });
               }
+            } else if (days) {
+              deferred = true;
             }
           }
           break;
@@ -381,11 +405,14 @@ export async function applyRuleActions(
           if (message) {
             const messageDate = new Date(message.date);
             const daysSinceMessage = Math.floor((Date.now() - messageDate.getTime()) / (1000 * 60 * 60 * 24));
-            if (action.payload?.days && daysSinceMessage >= action.payload.days) {
+            const days = action.payload?.days;
+            if (days && daysSinceMessage >= days) {
               await provider.bulkUpdateMessages(accountId, {
                 ids: [messageId],
                 action: 'delete',
               });
+            } else if (days) {
+              deferred = true;
             }
           }
           break;
@@ -403,4 +430,6 @@ export async function applyRuleActions(
       }
     }
   }
+
+  return { deferred };
 }

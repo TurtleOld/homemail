@@ -4,7 +4,7 @@ import { useState, useRef, useEffect } from 'react';
 import { useTranslations } from 'next-intl';
 import { Input } from '@/components/ui/input';
 import { Button } from '@/components/ui/button';
-import { Search, X, HelpCircle, Bookmark, BookmarkCheck } from 'lucide-react';
+import { Search, X, HelpCircle, Bookmark, BookmarkCheck, Trash2 } from 'lucide-react';
 import { FilterQueryParser } from '@/lib/filter-parser';
 import type { QuickFilterType, FilterGroup, SavedFilter } from '@/lib/types';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
@@ -35,6 +35,15 @@ async function saveSearchQuery(name: string, query: string): Promise<SavedFilter
   return res.json();
 }
 
+async function deleteSearchQuery(id: string): Promise<void> {
+  const res = await fetch(`/api/mail/filters?id=${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+  if (!res.ok) {
+    throw new Error('Failed to delete search');
+  }
+}
+
 interface SearchBarProps {
   value: string;
   onChange: (value: string) => void;
@@ -55,6 +64,9 @@ export function SearchBar({
   const [showSaveDialog, setShowSaveDialog] = useState(false);
   const [saveName, setSaveName] = useState('');
   const inputRef = useRef<HTMLInputElement>(null);
+  const onFilterChangeRef = useRef(onFilterChange);
+  onFilterChangeRef.current = onFilterChange;
+  const mountedRef = useRef(false);
   const queryClient = useQueryClient();
 
   const { data: savedFilters = [] } = useQuery({
@@ -76,22 +88,33 @@ export function SearchBar({
     },
   });
 
+  const deleteMutation = useMutation({
+    mutationFn: deleteSearchQuery,
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['saved-filters'] });
+    },
+  });
+
   const matchedFilter = savedFilters.find((f) => f.query === value);
 
   useEffect(() => {
-    if (value && onFilterChange) {
-      const hasStructuredSyntax =
-        /(?:^|\s)(?:from|to|cc|bcc|subject|body|date|folder|tag|tags|size|attachment|attachments|filename|after|before|is|has|message-id|messageid|id):/i.test(
-          value
-        );
-      if (hasStructuredSyntax) {
-        const parsed = FilterQueryParser.parse(value);
-        onFilterChange(parsed.quickFilter, parsed.filterGroup);
-      } else {
-        onFilterChange(undefined, undefined);
-      }
+    const callback = onFilterChangeRef.current;
+    if (!callback) return;
+    if (!mountedRef.current) {
+      mountedRef.current = true;
+      if (!value) return;
     }
-  }, [value, onFilterChange]);
+    if (!value) {
+      callback(undefined, undefined);
+      return;
+    }
+    if (!FilterQueryParser.isStructured(value)) {
+      callback(undefined, undefined);
+      return;
+    }
+    const parsed = FilterQueryParser.parse(value);
+    callback(parsed.quickFilter, parsed.filterGroup);
+  }, [value]);
 
   const handleChange = (newValue: string) => {
     onChange(newValue);
@@ -177,17 +200,31 @@ export function SearchBar({
                   {t('savedSearches')}
                 </div>
                 {savedFilters.map((filter) => (
-                  <DropdownMenuItem
-                    key={filter.id}
-                    onClick={() => {
-                      onChange(filter.query);
-                      setShowHelp(false);
-                    }}
-                    className="cursor-pointer rounded-lg px-3 py-2 text-foreground focus:bg-[hsl(var(--surface-selected))]"
-                  >
-                    <BookmarkCheck className="h-4 w-4 mr-2" />
-                    <span className="truncate">{filter.name}</span>
-                  </DropdownMenuItem>
+                  <div key={filter.id} className="flex items-center">
+                    <DropdownMenuItem
+                      onClick={() => {
+                        onChange(filter.query);
+                        setShowHelp(false);
+                      }}
+                      className="flex-1 cursor-pointer rounded-lg px-3 py-2 text-foreground focus:bg-[hsl(var(--surface-selected))]"
+                    >
+                      <BookmarkCheck className="h-4 w-4 mr-2" />
+                      <span className="truncate">{filter.name}</span>
+                    </DropdownMenuItem>
+                    <button
+                      type="button"
+                      title={t('deleteSavedSearch')}
+                      aria-label={t('deleteSavedSearch')}
+                      onClick={(event) => {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        deleteMutation.mutate(filter.id);
+                      }}
+                      className="rounded-lg p-2 text-muted-foreground hover:text-destructive"
+                    >
+                      <Trash2 className="h-4 w-4" />
+                    </button>
+                  </div>
                 ))}
                 <div className="my-1 border-t border-border/70" />
               </>
@@ -237,6 +274,16 @@ export function SearchBar({
                   {t('help.subjectField')}
                 </li>
                 <li>
+                  <code>body:&quot;{t('help.subjectExampleValue')}&quot;</code> -{' '}
+                  {t('help.bodyField')}
+                </li>
+                <li>
+                  <code>size:&gt;1MB</code> - {t('help.sizeField')}
+                </li>
+                <li>
+                  <code>-from:spam@example.com</code> - {t('help.excludeSender')}
+                </li>
+                <li>
                   <code>after:2026-01-01</code> - {t('help.afterDate')}
                 </li>
                 <li>
@@ -264,7 +311,13 @@ export function SearchBar({
                   <code>filename:&quot;invoice&quot;</code> - {t('help.exampleInvoice')}
                 </li>
                 <li>
+                  <code>body:&quot;invoice&quot;</code> - {t('help.exampleBody')}
+                </li>
+                <li>
                   <code>-folder:spam</code> - {t('help.exampleExcludeFolder')}
+                </li>
+                <li>
+                  <code>-from:spam@example.com</code> - {t('help.excludeSender')}
                 </li>
               </ul>
             </div>

@@ -315,6 +315,7 @@
   "searchBar": {
     "placeholder": "Search...",
     "saveSearch": "Save search",
+    "deleteSavedSearch": "Delete saved search",
     "helpAndSaved": "Saved searches and help",
     "helpTitle": "Search help",
     "savedSearches": "Saved searches",
@@ -338,12 +339,16 @@
       "fromField": "from",
       "subjectField": "subject",
       "subjectExampleValue": "text",
+      "bodyField": "search message text",
+      "sizeField": "messages larger than the given size",
+      "excludeSender": "exclude a sender",
       "afterDate": "after date",
       "beforeDate": "before date",
       "filenameField": "search by attachment filename",
       "attachmentField": "search attachment contents",
       "attachmentExampleValue": "text",
       "exampleInvoice": "messages with files containing \"invoice\"",
+      "exampleBody": "messages containing invoice",
       "exampleExcludeFolder": "exclude a folder"
     }
   },

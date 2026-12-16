@@ -101,4 +101,44 @@ describe('/api/mail/filters/rules storage', () => {
     expect(await route.DELETE(remove('missing'))).toHaveProperty('status', 404);
     await expect(fs.readFile(rulesFile, 'utf-8')).rejects.toThrow(/ENOENT/);
   });
+
+  it('rejects a rule with a malformed condition', async () => {
+    const route = await import('@/app/api/mail/filters/rules/route');
+
+    const response = await route.POST(
+      post({
+        ...rule('Broken'),
+        conditions: {
+          logic: 'AND',
+          conditions: [{ field: 'not-a-field', operator: 'contains', value: 'x' }],
+        },
+      })
+    );
+
+    expect(response.status).toBe(400);
+    expect(mocks.addJob).not.toHaveBeenCalled();
+    await expect(fs.readFile(rulesFile, 'utf-8')).rejects.toThrow(/ENOENT/);
+  });
+
+  it('rejects a rule with an unknown action type', async () => {
+    const route = await import('@/app/api/mail/filters/rules/route');
+
+    const response = await route.POST(
+      post({ ...rule('Broken'), actions: [{ type: 'not-an-action' }] })
+    );
+
+    expect(response.status).toBe(400);
+    expect(mocks.addJob).not.toHaveBeenCalled();
+  });
+
+  it('queues one background job when saving a rule applied to existing messages', async () => {
+    const route = await import('@/app/api/mail/filters/rules/route');
+
+    const response = await route.POST(post({ ...rule('Existing'), applyToExisting: true }));
+    const saved = await response.json();
+
+    expect(response.status).toBe(200);
+    expect(mocks.addJob).toHaveBeenCalledTimes(1);
+    expect(mocks.addJob).toHaveBeenCalledWith(ACCOUNT_ID, saved.id);
+  });
 });

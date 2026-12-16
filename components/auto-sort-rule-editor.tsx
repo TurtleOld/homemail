@@ -382,6 +382,7 @@ export function AutoSortRuleEditor({
                   <option value="autoArchive">{t('autoArchive')}</option>
                   <option value="autoDelete">{t('autoDelete')}</option>
                   <option value="forward">{t('forward')}</option>
+                  <option value="delete">{common('delete')}</option>
                 </select>
 
                 {action.type === 'moveToFolder' && (

@@ -34,7 +34,12 @@ async function doSync(accountId: string): Promise<{ success: boolean; ruleCount?
   ]);
 
   const folderMap = new Map(folders.map((f) => [f.id, f.name]));
-  const script = convertRulesToSieve(rules, (id) => folderMap.get(id));
+  const trashFolderName = folders.find((folder) => folder.role === 'trash')?.name;
+  const script = convertRulesToSieve(
+    rules,
+    (id) => folderMap.get(id),
+    trashFolderName
+  );
 
   const existingScripts = await sieveProvider.getSieveScripts(accountId);
   const existing = existingScripts.find((s) => s.name === SIEVE_SCRIPT_NAME);

@@ -26,6 +26,7 @@ vi.mock('@/lib/get-provider', () => ({
 
 import { POST as unsubscribe, GET as listSubscriptions } from '@/app/api/subscriptions/route';
 import { POST as detect } from '@/app/api/subscriptions/detect/route';
+import { OAuthReauthorizationRequiredError } from '@/lib/oauth-errors';
 
 const subscription = {
   id: 'sub-1',
@@ -47,7 +48,7 @@ function post(path: string, body: Record<string, unknown>): NextRequest {
   });
 }
 
-function message(unsubscribeHeader: string): MessageDetail {
+function message(unsubscribeHeader?: string): MessageDetail {
   return {
     id: 'message-1',
     from: { email: 'news@example.test', name: 'News' },
@@ -57,7 +58,7 @@ function message(unsubscribeHeader: string): MessageDetail {
     body: { text: 'hello' },
     attachments: [],
     flags: { unread: true, starred: false, important: false, hasAttachments: false },
-    headers: { 'list-unsubscribe': unsubscribeHeader },
+    headers: unsubscribeHeader === undefined ? {} : { 'list-unsubscribe': unsubscribeHeader },
   } as unknown as MessageDetail;
 }
 
@@ -186,5 +187,44 @@ describe('subscription detect route', () => {
 
     const stored = mocks.writeStorage.mock.calls[0][1] as Array<{ unsubscribeUrl?: string }>;
     expect(stored[0].unsubscribeUrl).toBe('https://example.test/Unsubscribe?id=1');
+  });
+
+  it('ignores senders whose message carries no List-Unsubscribe header', async () => {
+    mocks.getMessage.mockResolvedValue(message());
+
+    const response = await detect(post('/api/subscriptions/detect', { messageIds: ['message-1'] }));
+
+    expect(await response.json()).toMatchObject({ detected: 0, total: 0 });
+    expect(mocks.writeStorage.mock.calls[0][1]).toEqual([]);
+  });
+
+  it('does not recount a message that was already processed', async () => {
+    const stored: Record<string, unknown> = {};
+    mocks.readStorage.mockImplementation(async (key: string, fallback: unknown) =>
+      key in stored ? structuredClone(stored[key]) : fallback
+    );
+    mocks.writeStorage.mockImplementation(async (key: string, value: unknown) => {
+      stored[key] = structuredClone(value);
+    });
+    mocks.getMessage.mockResolvedValue(message('<https://example.test/unsubscribe?id=1>'));
+
+    await detect(post('/api/subscriptions/detect', { messageIds: ['message-1'] }));
+    const second = await detect(post('/api/subscriptions/detect', { messageIds: ['message-1'] }));
+
+    expect(await second.json()).toMatchObject({ detected: 0, total: 1 });
+    const saved = stored['subscriptions:owner@example.test'] as Array<{ messageCount: number }>;
+    expect(saved[0].messageCount).toBe(1);
+  });
+
+  it('answers with 401 requiresOAuth when the token expired', async () => {
+    mocks.getMessage.mockRejectedValue(new OAuthReauthorizationRequiredError());
+
+    const response = await detect(post('/api/subscriptions/detect', { messageIds: ['message-1'] }));
+
+    expect(response.status).toBe(401);
+    expect(await response.json()).toEqual({
+      error: 'OAuth authorization required',
+      requiresOAuth: true,
+    });
   });
 });

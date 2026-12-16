@@ -1,4 +1,5 @@
-import type { QuickFilterType } from '@/lib/types';
+import { FilterQueryParser, resolveQuerySearch } from '@/lib/filter-parser';
+import type { FilterGroup, QuickFilterType } from '@/lib/types';
 
 export type MailPresentation = 'conversation' | 'flat';
 
@@ -58,4 +59,37 @@ export function buildMailMessageHref(
   const query = serializeMailListUrlState(state).toString();
   const path = `/${locale}/mail/messages/${encodeURIComponent(messageId)}`;
   return `${path}${query ? `?${query}` : ''}`;
+}
+
+/**
+ * Adds the search part of a mail list request to the query string.
+ *
+ * A structured query is parsed once into a message filter, kept without raw
+ * `q`, and combined with the sidebar quick filter so neither condition is lost.
+ *
+ * Args:
+ *   params: Query parameters of the request.
+ *   search: Raw search input.
+ *   quickFilter: Active sidebar quick filter.
+ *   filterGroup: Parsed structured filter of the input.
+ */
+export function appendMessageSearchParams(
+  params: URLSearchParams,
+  search: string,
+  quickFilter?: QuickFilterType,
+  filterGroup?: FilterGroup
+): void {
+  const messageFilter =
+    quickFilter || filterGroup
+      ? {
+          ...(quickFilter ? { quickFilter } : {}),
+          ...(filterGroup ? { filterGroup } : {}),
+        }
+      : undefined;
+  const resolved = resolveQuerySearch(search || undefined, messageFilter);
+
+  if (resolved.q) params.set('q', resolved.q);
+  if (resolved.messageFilter) {
+    params.set('messageFilter', JSON.stringify(resolved.messageFilter));
+  }
 }

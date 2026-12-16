@@ -3,9 +3,64 @@ import { getSession } from '@/lib/session';
 import { getMailProviderForAccount } from '@/lib/get-provider';
 import { readStorage, writeStorage, withStorageLock } from '@/lib/storage';
 import { normalizeHttpsUrl } from '@/lib/url-validator';
+import { oauthReauthorizationResponse } from '@/lib/mail-route-errors';
+import { OAuthReauthorizationRequiredError } from '@/lib/oauth-errors';
 import type { EmailSubscription, MessageDetail } from '@/lib/types';
 
 const MAX_MESSAGE_IDS = 200;
+const PROCESSED_MESSAGES_KEY_PREFIX = 'subscriptionsProcessed';
+const MAX_PROCESSED_MESSAGES = 10_000;
+
+/**
+ * Builds the storage key holding the message ids already analyzed.
+ *
+ * Args:
+ *   accountId: Account the ids belong to.
+ *
+ * Returns:
+ *   Storage key of the account's processed message ids.
+ */
+function processedMessagesKey(accountId: string): string {
+  return `${PROCESSED_MESSAGES_KEY_PREFIX}:${accountId}`;
+}
+
+/**
+ * Reads a stored processed-message map.
+ *
+ * Args:
+ *   raw: Value read from storage.
+ *
+ * Returns:
+ *   Message id to the time it was processed, with malformed entries dropped.
+ */
+function readProcessedIds(raw: unknown): Record<string, number> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return {};
+  }
+
+  const result: Record<string, number> = {};
+  for (const [messageId, processedAt] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof processedAt === 'number') {
+      result[messageId] = processedAt;
+    }
+  }
+  return result;
+}
+
+/**
+ * Tells whether a message carries a real List-Unsubscribe header.
+ *
+ * Args:
+ *   message: Message to inspect.
+ *
+ * Returns:
+ *   True when the header is present and not blank.
+ */
+function hasListUnsubscribe(message: MessageDetail): boolean {
+  const headers = message.headers || {};
+  const header = headers['list-unsubscribe'] ?? headers['List-Unsubscribe'];
+  return typeof header === 'string' && header.trim().length > 0;
+}
 
 export async function POST(request: NextRequest) {
   try {
@@ -32,19 +87,25 @@ export async function POST(request: NextRequest) {
     // outside the lock; only the read-modify-write of the subscription list
     // needs to be serialized.
     const messages: MessageDetail[] = [];
+    const requestedIds = new Set<string>();
     for (const messageId of messageIds) {
+      if (requestedIds.has(messageId)) continue;
+      requestedIds.add(messageId);
       try {
         const message = await provider.getMessage(session.accountId, messageId);
         if (message) messages.push(message);
       } catch (error) {
+        if (error instanceof OAuthReauthorizationRequiredError) throw error;
         console.error(`Error processing message ${messageId}:`, error);
       }
     }
 
     const storageKey = `subscriptions:${session.accountId}`;
+    const processedKey = processedMessagesKey(session.accountId);
 
-    return await withStorageLock(storageKey, async () => {
+    return await withStorageLock([storageKey, processedKey], async () => {
       const subscriptions = await readStorage<EmailSubscription[]>(storageKey, []);
+      const processedIds = readProcessedIds(await readStorage(processedKey, {}));
 
       const subscriptionMap = new Map<string, EmailSubscription>();
       subscriptions.forEach((sub) => {
@@ -54,6 +115,10 @@ export async function POST(request: NextRequest) {
       const detected: EmailSubscription[] = [];
 
       for (const message of messages) {
+        if (!hasListUnsubscribe(message) || processedIds[message.id]) {
+          continue;
+        }
+
         const senderEmail = message.from.email.toLowerCase();
         const existing = subscriptionMap.get(senderEmail);
 
@@ -89,10 +154,17 @@ export async function POST(request: NextRequest) {
           subscriptionMap.set(senderEmail, newSubscription);
           detected.push(newSubscription);
         }
+
+        processedIds[message.id] = Date.now();
       }
 
       const updatedSubscriptions = Array.from(subscriptionMap.values());
       await writeStorage(storageKey, updatedSubscriptions);
+
+      const cappedProcessed = Object.entries(processedIds)
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, MAX_PROCESSED_MESSAGES);
+      await writeStorage(processedKey, Object.fromEntries(cappedProcessed));
 
       return NextResponse.json({
         success: true,
@@ -101,6 +173,11 @@ export async function POST(request: NextRequest) {
       });
     });
   } catch (error) {
+    const reauthorization = oauthReauthorizationResponse(error);
+    if (reauthorization) {
+      return reauthorization;
+    }
+
     console.error('Error detecting subscriptions:', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
