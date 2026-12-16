@@ -1,7 +1,7 @@
 import { fireEvent, render, screen } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import userEvent from '@testing-library/user-event';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Sidebar } from '../sidebar';
 import { SearchBar } from '../search-bar';
 import { AccountMenu } from '../account-menu';
@@ -49,6 +49,10 @@ describe('Workspace shell', () => {
       'fetch',
       vi.fn(async () => ({ ok: true, json: async () => ({ accounts: [] }) }))
     );
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
   });
 
   it('uses server folders as the only sidebar message navigation', () => {
@@ -162,5 +166,52 @@ describe('Workspace shell', () => {
 
     expect(toastError).not.toHaveBeenCalled();
     expect(push).toHaveBeenCalledWith('/en/login');
+  });
+
+  it('clears Service Worker caches on successful sign-out', async () => {
+    const user = userEvent.setup();
+    const deleteCache = vi.fn().mockResolvedValue(true);
+    vi.stubGlobal('caches', {
+      keys: vi.fn().mockResolvedValue(['mail-client-v2', 'other-cache']),
+      delete: deleteCache,
+    });
+
+    renderWithQueryClient(
+      <AccountMenu
+        account={{ id: 'account-1', email: 'alexander@example.com', displayName: 'Alexander' }}
+      />
+    );
+
+    await user.click(screen.getByRole('button', { name: 'Account menu' }));
+    await user.click(await screen.findByRole('menuitem', { name: 'Sign out' }));
+
+    expect(deleteCache).toHaveBeenCalledWith('mail-client-v2');
+    expect(deleteCache).toHaveBeenCalledWith('other-cache');
+    expect(push).toHaveBeenCalledWith('/en/login');
+  });
+
+  it('keeps Service Worker caches when sign-out fails', async () => {
+    const user = userEvent.setup();
+    const deleteCache = vi.fn();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => ({ ok: false, status: 503 }))
+    );
+    vi.stubGlobal('caches', {
+      keys: vi.fn().mockResolvedValue(['mail-client-v2']),
+      delete: deleteCache,
+    });
+
+    renderWithQueryClient(
+      <AccountMenu
+        account={{ id: 'account-1', email: 'alexander@example.com', displayName: 'Alexander' }}
+      />
+    );
+
+    await user.click(screen.getByRole('button', { name: 'Account menu' }));
+    await user.click(await screen.findByRole('menuitem', { name: 'Sign out' }));
+
+    expect(deleteCache).not.toHaveBeenCalled();
+    expect(push).not.toHaveBeenCalled();
   });
 });

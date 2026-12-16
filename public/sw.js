@@ -1,4 +1,6 @@
-const CACHE_NAME = 'mail-client-v2';
+const CACHE_NAME = 'mail-client-v3';
+// Authorized pages hold mailbox data and must not be restored from cache after sign-out.
+const PROTECTED_SECTION_PATTERN = /^\/(ru|en)\/(mail|settings|contacts)(\/|$)/;
 
 self.addEventListener('install', (event) => {
   self.skipWaiting();
@@ -23,7 +25,8 @@ self.addEventListener('fetch', (event) => {
   if (event.request.method !== 'GET' ||
       url.pathname.startsWith('/api/') ||
       url.pathname.startsWith('/login') ||
-      url.pathname.match(/^\/(ru|en)\/login/)) {
+      url.pathname.match(/^\/(ru|en)\/login/) ||
+      PROTECTED_SECTION_PATTERN.test(url.pathname)) {
     return;
   }
 

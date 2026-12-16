@@ -1,6 +1,8 @@
 import { NextResponse } from 'next/server';
 import type { NextRequest } from 'next/server';
+import { buildContentSecurityPolicy } from '@/lib/csp-policy';
 import { buildPublicUrl } from '@/lib/public-url';
+import { firstHeaderValue, isTrustProxyEnabled } from '@/lib/proxy-headers';
 import { isSafeRedirectPath } from '@/lib/safe-redirect';
 import { validateCsrf } from '@/lib/csrf';
 import createMiddleware from 'next-intl/middleware';
@@ -21,7 +23,9 @@ function ensureCsrfCookie(request: NextRequest, response: NextResponse): NextRes
     return response;
   }
   const token = generateToken();
-  const forwardedProto = request.headers.get('x-forwarded-proto')?.split(',')[0]?.trim();
+  const forwardedProto = isTrustProxyEnabled()
+    ? firstHeaderValue(request.headers.get('x-forwarded-proto'))
+    : undefined;
   const secureCookie =
     process.env.NODE_ENV === 'production' ||
     process.env.USE_HTTPS === 'true' ||
@@ -65,7 +69,7 @@ function loginUrlFor(request: NextRequest, pathname: string, locale: string): UR
   return loginUrl;
 }
 
-export async function middleware(request: NextRequest) {
+async function handleRequest(request: NextRequest) {
   const { pathname } = request.nextUrl;
 
   // API routes: auth is handled separately (no locale prefix)
@@ -112,23 +116,13 @@ export async function middleware(request: NextRequest) {
     return new NextResponse('Not Found', { status: 404 });
   }
 
-  // Routes under /[locale]/mail require auth
-  if (pathname.match(/^\/(ru|en)\/mail/)) {
+  // Routes under /[locale]/(mail|settings|contacts) require auth
+  if (pathname.match(/^\/(ru|en)\/(mail|settings|contacts)(\/|$)/)) {
     const sessionCookie = request.cookies.get('mail_session');
     if (!sessionCookie) {
       return NextResponse.redirect(loginUrlFor(request, pathname, locale));
     }
     // Apply next-intl middleware then add CSRF cookie
-    const intlResponse = intlMiddleware(request);
-    return ensureCsrfCookie(request, intlResponse ?? NextResponse.next());
-  }
-
-  // Routes under /[locale]/settings require auth
-  if (pathname.match(/^\/(ru|en)\/settings/)) {
-    const sessionCookie = request.cookies.get('mail_session');
-    if (!sessionCookie) {
-      return NextResponse.redirect(loginUrlFor(request, pathname, locale));
-    }
     const intlResponse = intlMiddleware(request);
     return ensureCsrfCookie(request, intlResponse ?? NextResponse.next());
   }
@@ -143,6 +137,25 @@ export async function middleware(request: NextRequest) {
 
   // For all other page routes, run next-intl middleware (locale detection & routing)
   return intlMiddleware(request);
+}
+
+export async function middleware(request: NextRequest) {
+  const response = await handleRequest(request);
+  if (!response || process.env.NODE_ENV !== 'production') {
+    return response;
+  }
+
+  // next.config.js headers are fixed at build time, so USE_HTTPS from the
+  // runtime environment has to be applied per request here.
+  const useHttps = process.env.USE_HTTPS === 'true';
+  response.headers.set('Content-Security-Policy', buildContentSecurityPolicy({ useHttps }));
+  if (useHttps) {
+    response.headers.set(
+      'Strict-Transport-Security',
+      'max-age=31536000; includeSubDomains; preload'
+    );
+  }
+  return response;
 }
 
 export const config = {
