@@ -13,9 +13,6 @@ export async function POST() {
     return NextResponse.json(result);
   } catch (error) {
     console.error('[sync-sieve] Error syncing rules to Sieve:', error);
-    return NextResponse.json(
-      { error: 'Failed to sync rules to Sieve', message: error instanceof Error ? error.message : 'Unknown error' },
-      { status: 500 }
-    );
+    return NextResponse.json({ error: 'Failed to sync rules to Sieve' }, { status: 500 });
   }
 }

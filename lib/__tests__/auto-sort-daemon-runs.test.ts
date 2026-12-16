@@ -209,6 +209,29 @@ describe('auto-sort daemon periodic runs', () => {
     expect(mocks.resetStuckProcessingJobs.mock.calls.length).toBeGreaterThan(atStartup);
   });
 
+  it('records only a safe message when a filter job fails', async () => {
+    mocks.claimNextPendingJob.mockResolvedValueOnce({
+      id: 'job-fail',
+      accountId: 'acc-1',
+      mode: 'preview',
+      previewConditions: { logic: 'AND', conditions: [] },
+      status: 'processing',
+      createdAt: new Date(0),
+    });
+    mocks.getProviderForAccount.mockReturnValue({
+      subscribeToUpdates: mocks.subscribeToUpdates,
+      getFolders: vi.fn().mockRejectedValue(new Error('connect ECONNREFUSED http://stalwart-internal:8080')),
+      getAccount: mocks.getAccount,
+      getMessage: mocks.getMessage,
+      getMessages: vi.fn(),
+    });
+
+    await startAutoSortDaemon();
+    await vi.advanceTimersByTimeAsync(10);
+
+    expect(mocks.markJobFailed).toHaveBeenCalledWith('job-fail', 'Failed to process filter job');
+  });
+
   it('reloads the folder cache once it expires', async () => {
     await startAutoSortDaemon();
     expect(mocks.getFolders).toHaveBeenCalledTimes(1);

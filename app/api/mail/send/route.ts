@@ -19,6 +19,8 @@ import {
   MAX_ATTACHMENT_TOTAL_BYTES,
 } from '@/lib/mail-request-limits';
 import { SecurityLogger } from '@/lib/security-logger';
+import { checkRateLimit } from '@/lib/rate-limit';
+import { getClientIp } from '@/lib/client-ip';
 import type { DeliveryTracking } from '@/lib/types';
 import type { ScheduledMessage } from '@/lib/scheduled-messages';
 
@@ -157,6 +159,20 @@ export async function POST(request: NextRequest) {
 
   if (!session) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  }
+
+  const clientIp = getClientIp(request);
+  const rateLimit = checkRateLimit(
+    `${session.accountId}:${clientIp}`,
+    'send',
+    request,
+    clientIp
+  );
+  if (!rateLimit.allowed) {
+    return NextResponse.json(
+      { error: 'Too many requests', resetAt: rateLimit.resetAt },
+      { status: 429 }
+    );
   }
 
   try {

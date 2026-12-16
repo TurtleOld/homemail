@@ -60,10 +60,6 @@ export async function POST(request: NextRequest) {
         { status: 409 }
       );
     }
-    const errorMessage = error instanceof Error ? error.message : 'Internal server error';
-    return NextResponse.json(
-      { error: 'Failed to save draft', message: errorMessage },
-      { status: 500 }
-    );
+    return NextResponse.json({ error: 'Failed to save draft' }, { status: 500 });
   }
 }

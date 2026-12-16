@@ -51,7 +51,6 @@ export async function POST(request: NextRequest) {
       return NextResponse.json(
         {
           error: 'Failed to check aliases',
-          message: error instanceof Error ? error.message : 'Unknown error',
           results: aliases.map((alias) => ({
             email: alias.email,
             exists: false,

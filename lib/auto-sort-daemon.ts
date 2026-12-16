@@ -684,9 +684,9 @@ async function processApplyJob(jobId: string, accountId: string, ruleId: string)
     await markJobCompleted(jobId, { processed: totalProcessed, total: totalProcessed });
     logger.debug(`[auto-sort-daemon] Job ${jobId} completed: ${totalApplied} actions applied out of ${totalProcessed} messages`);
   } catch (error) {
-    const errorMessage = error instanceof Error ? error.message : String(error);
-    logger.error(`[auto-sort-daemon] Job ${jobId} failed:`, errorMessage);
-    await markJobFailed(jobId, errorMessage);
+    const errorDetail = error instanceof Error ? error.message : String(error);
+    logger.error(`[auto-sort-daemon] Job ${jobId} failed:`, errorDetail);
+    await markJobFailed(jobId, 'Failed to process filter job');
   }
 }
 
@@ -719,9 +719,9 @@ async function processPreviewJob(jobId: string, accountId: string, conditions: F
     await markJobCompleted(jobId, { processed: totalProcessed, total: totalProcessed }, matchedCount);
     logger.debug(`[auto-sort-daemon] Preview job ${jobId} completed: ${matchedCount} messages matched out of ${totalProcessed}`);
   } catch (error) {
-    const errorMessage = error instanceof Error ? error.message : String(error);
-    logger.error(`[auto-sort-daemon] Preview job ${jobId} failed:`, errorMessage);
-    await markJobFailed(jobId, errorMessage);
+    const errorDetail = error instanceof Error ? error.message : String(error);
+    logger.error(`[auto-sort-daemon] Preview job ${jobId} failed:`, errorDetail);
+    await markJobFailed(jobId, 'Failed to process filter job');
   }
 }
 

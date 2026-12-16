@@ -88,5 +88,7 @@ describe('/api/aliases/check validation and provider call', () => {
     expect(body.results).toEqual([
       { email: 'user@example.test', exists: false, error: 'Failed to check' },
     ]);
+    expect(body.message).toBeUndefined();
+    expect(JSON.stringify(body)).not.toContain('fetch failed');
   });
 });

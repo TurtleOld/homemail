@@ -61,9 +61,6 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: 'Invalid conditions', details: error.issues }, { status: 400 });
     }
     console.error('[filter-rules/preview] Error queueing preview job:', error);
-    return NextResponse.json(
-      { error: 'Failed to queue preview job', message: error instanceof Error ? error.message : 'Unknown error' },
-      { status: 500 }
-    );
+    return NextResponse.json({ error: 'Failed to queue preview job' }, { status: 500 });
   }
 }

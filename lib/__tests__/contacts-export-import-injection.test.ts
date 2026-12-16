@@ -193,6 +193,22 @@ describe('contacts import', () => {
     expect(stored[0]).toMatchObject({ name: original.name, notes: original.notes });
   });
 
+  it('does not expose the internal failure when storage cannot be written', async () => {
+    const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    mocks.writeStorage.mockRejectedValue(new Error('secret path /var/lib/homemail'));
+
+    const response = await POST(importRequest({
+      format: 'csv',
+      content: 'Email\nvalid@example.test\n',
+    }));
+    const body = await response.json();
+
+    expect(response.status).toBe(500);
+    expect(body).toEqual({ error: 'Internal server error' });
+    expect(JSON.stringify(body)).not.toContain('secret path');
+    consoleSpy.mockRestore();
+  });
+
   it('does not cut a card whose note mentions END:VCARD', async () => {
     const content = [
       'BEGIN:VCARD',

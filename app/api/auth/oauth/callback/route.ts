@@ -10,6 +10,8 @@ import { createSession, getSession } from '@/lib/session';
 import { getAccountSettings } from '@/lib/settings-store';
 import { logger } from '@/lib/logger';
 import { SecurityLogger } from '@/lib/security-logger';
+import { checkRateLimit } from '@/lib/rate-limit';
+import { getClientIp } from '@/lib/client-ip';
 import { buildPublicUrl } from '@/lib/public-url';
 import { isSafeRedirectPath } from '@/lib/safe-redirect';
 import { STALWART_OAUTH_SCOPES } from '@/lib/oauth-pkce';
@@ -108,6 +110,15 @@ async function readTokenErrorCode(response: Response): Promise<string> {
  * 6. Backend responds with 302 redirect to /mail
  */
 export async function GET(request: NextRequest) {
+  const ip = getClientIp(request);
+  const rateLimit = checkRateLimit(ip, 'oauth_callback', request);
+  if (!rateLimit.allowed) {
+    return NextResponse.json(
+      { error: 'Too many requests', resetAt: rateLimit.resetAt },
+      { status: 429 }
+    );
+  }
+
   const searchParams = request.nextUrl.searchParams;
 
   try {

@@ -65,19 +65,15 @@ export async function GET() {
       const stalwartUrl = process.env.STALWART_BASE_URL || 'http://stalwart:8080';
       console.error(`[folders] Cannot connect to Stalwart server at ${stalwartUrl}`);
       return NextResponse.json(
-        { 
-          error: 'Mail server unavailable', 
-          message: `Cannot connect to mail server. Please check that Stalwart is running and accessible at ${stalwartUrl}`,
+        {
+          error: 'Mail server unavailable',
           code: 'CONNECTION_ERROR'
         },
         { status: 503 }
       );
     }
 
-    return NextResponse.json(
-      { error: 'Failed to fetch folders', message: error instanceof Error ? error.message : 'Unknown error' },
-      { status: 500 }
-    );
+    return NextResponse.json({ error: 'Failed to fetch folders' }, { status: 500 });
   }
 }
 
@@ -116,10 +112,7 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: 'Invalid input', details: error.issues }, { status: 400 });
     }
     console.error('[folders] Error creating folder:', error);
-    return NextResponse.json(
-      { error: 'Failed to create folder', message: error instanceof Error ? error.message : 'Unknown error' },
-      { status: 500 }
-    );
+    return NextResponse.json({ error: 'Failed to create folder' }, { status: 500 });
   }
 }
 
@@ -150,9 +143,6 @@ export async function DELETE(request: NextRequest) {
     }
 
     console.error('[folders] Error deleting folder:', error);
-    return NextResponse.json(
-      { error: 'Failed to delete folder', message: error instanceof Error ? error.message : 'Unknown error' },
-      { status: 500 }
-    );
+    return NextResponse.json({ error: 'Failed to delete folder' }, { status: 500 });
   }
 }

@@ -161,6 +161,7 @@ describe('mail draft route', () => {
     expect(response.status).toBe(500);
     const body = await response.json();
     expect(body.success).toBeUndefined();
-    expect(body.message).toBe('blob store unavailable');
+    expect(body).toEqual({ error: 'Failed to save draft' });
+    expect(JSON.stringify(body)).not.toContain('blob store unavailable');
   });
 });
