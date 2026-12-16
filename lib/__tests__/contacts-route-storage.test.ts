@@ -16,7 +16,7 @@ function postContact(email: string) {
   });
 }
 
-describe('contacts API against unreadable storage', () => {
+describe('contacts API against storage', () => {
   let dataDir: string;
 
   beforeEach(async () => {
@@ -33,29 +33,40 @@ describe('contacts API against unreadable storage', () => {
     vi.resetAllMocks();
   });
 
-  it('creates the first record when the collection file is absent', async () => {
+  it('creates the first record when the collection is absent', async () => {
     const { POST } = await import('@/app/api/contacts/route');
+    const { readStorage } = await import('@/lib/storage');
 
     const response = await POST(postContact('first@example.test'));
 
     expect(response.status).toBe(200);
-    const stored = JSON.parse(
-      await fs.readFile(path.join(dataDir, 'contacts_account-1.json'), 'utf-8'),
-    );
+    const stored = await readStorage<Array<{ email: string }>>('contacts:account-1', []);
     expect(stored).toHaveLength(1);
     expect(stored[0].email).toBe('first@example.test');
+    const entries = await fs.readdir(dataDir);
+    expect(entries).not.toContain('contacts_account-1.json');
   });
 
   it('reports an operation error and keeps a corrupt collection intact', async () => {
-    const file = path.join(dataDir, 'contacts_account-1.json');
     const corrupt = '[{"id":"existing","email":"keep@example.test"';
-    await fs.writeFile(file, corrupt);
+    const { runStorageWrite } = await import('@/lib/database');
+    await runStorageWrite((db) => {
+      db.prepare(
+        'INSERT INTO storage_slots (key, value, encrypted, updated_at) VALUES (?, ?, 0, ?)',
+      ).run('contacts:account-1', corrupt, Date.now());
+    });
 
     const { POST } = await import('@/app/api/contacts/route');
 
     const response = await POST(postContact('new@example.test'));
 
     expect(response.status).toBe(500);
-    expect(await fs.readFile(file, 'utf-8')).toBe(corrupt);
+    const stored = await runStorageWrite((db) => {
+      const row = db
+        .prepare('SELECT value FROM storage_slots WHERE key = ?')
+        .get('contacts:account-1') as { value: string } | undefined;
+      return row?.value;
+    });
+    expect(stored).toBe(corrupt);
   });
 });

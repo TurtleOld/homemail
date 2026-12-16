@@ -96,10 +96,11 @@ when a message should be re-evaluated.
 
 ## Storage and Logs
 
-Rules are stored in `DATA_DIR/filter-rules.json` (with a one-time migration of
-legacy rules from `./data/filter-rules.json` when `DATA_DIR` differs). Writes
-are serialised with `<name>.json.lock` files, so HomeMail runs as a single
-instance with one shared `DATA_DIR` (see
+Rules are stored in the SQLite database `DATA_DIR/homemail.db` (with a one-time
+automatic migration of legacy `filter-rules.json`, including the copy from
+`./data/filter-rules.json` when `DATA_DIR` differs; the original files are kept
+under `DATA_DIR/legacy-json-backup/`). Writes run in SQLite transactions, so
+HomeMail runs as a single instance with one shared `DATA_DIR` (see
 [DEPLOYMENT.md](../DEPLOYMENT.md#ограничения-хранения)).
 
 Useful log prefixes:

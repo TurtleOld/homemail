@@ -139,8 +139,8 @@ export async function regenerateSession(
 /**
  * Return the session named by the current cookie.
  *
- * sessions.json is the single source of truth: a cookie that decrypts is not
- * a session by itself, because logout removes only the stored record. The
+ * The sessions table is the single source of truth: a cookie that decrypts is
+ * not a session by itself, because logout removes only the stored record. The
  * request argument is kept for API compatibility and is not used.
  *
  * Args:
@@ -157,8 +157,8 @@ export async function getSession(_request?: Request): Promise<SessionData | null
     return null;
   }
 
-  // sessions.json is the only source of truth. A cookie that was removed on
-  // logout must never be resurrected just because it still decrypts.
+  // The sessions table is the only source of truth. A cookie that was removed
+  // on logout must never be resurrected just because it still decrypts.
   const storedSession = await getSessionByCookie(encryptedSession);
 
   if (!storedSession) {

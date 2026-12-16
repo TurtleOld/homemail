@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import Database from 'better-sqlite3';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -36,7 +37,7 @@ async function writeFixture(dataDir: string): Promise<void> {
     'contacts_user.json': 'marker-contacts',
     'contactGroups_user.json': 'marker-groups',
     'emailTemplates_user.json': 'marker-templates',
-    'labels_user.json': 'marker-labels',
+    'labels_user.json': JSON.stringify([{ id: 'marker-label-id', name: 'marker-labels' }]),
     'messageLabels_user.json': 'marker-message-labels',
     'oauth_tokens.enc': 'marker-oauth-tokens',
     'oauth_states.enc': 'marker-oauth-states',
@@ -50,15 +51,26 @@ async function writeFixture(dataDir: string): Promise<void> {
   }
 }
 
+const BACKUP_MAGIC = Buffer.from('HOMEMAIL-BACKUP-V2\n', 'utf8');
+
 /** Decrypts a backup with the same key format the restore script uses. */
 async function decryptBackupFile(filePath: string, key: string): Promise<Buffer> {
   const encrypted = await fs.readFile(filePath);
-  const derived = crypto.scryptSync(key, 'backup-salt', 32);
-  const iv = encrypted.subarray(0, 16);
-  const tag = encrypted.subarray(16, 32);
+  let derived: Buffer;
+  let offset: number;
+  if (encrypted.subarray(0, BACKUP_MAGIC.length).equals(BACKUP_MAGIC)) {
+    const salt = encrypted.subarray(BACKUP_MAGIC.length, BACKUP_MAGIC.length + 16);
+    offset = BACKUP_MAGIC.length + 16;
+    derived = crypto.scryptSync(key, salt, 32);
+  } else {
+    offset = 0;
+    derived = crypto.scryptSync(key, 'backup-salt', 32);
+  }
+  const iv = encrypted.subarray(offset, offset + 16);
+  const tag = encrypted.subarray(offset + 16, offset + 32);
   const decipher = crypto.createDecipheriv('aes-256-gcm', derived, iv);
   decipher.setAuthTag(tag);
-  return Buffer.concat([decipher.update(encrypted.subarray(32)), decipher.final()]);
+  return Buffer.concat([decipher.update(encrypted.subarray(offset + 32)), decipher.final()]);
 }
 
 /** Encrypts an archive in the backup format, for archives this code did not write. */
@@ -81,6 +93,9 @@ describe('CLI backup', () => {
     await fs.writeFile(path.join(dataDir, 'oauth_states.lock'), '');
     await fs.writeFile(path.join(dataDir, 'allScheduledMessages.json.tmp.123.456'), 'partial');
     await fs.writeFile(path.join(dataDir, 'restore-temp.tar.gz'), 'legacy leftover');
+    await fs.writeFile(path.join(dataDir, 'homemail.db-wal'), 'wal sidecar');
+    await fs.writeFile(path.join(dataDir, 'homemail.db-shm'), 'shm sidecar');
+    await fs.writeFile(path.join(dataDir, 'homemail.db-journal'), 'journal sidecar');
 
     const { listBackupEntries } = await import('../backup');
     const entries = await listBackupEntries(dataDir, backupDir);
@@ -145,6 +160,7 @@ describe('CLI backup', () => {
     const { restoreBackup } = await import('../restore');
     await restoreBackup(path.basename(backupPath));
 
+    await expect(fs.access(path.join(restoreDir, 'homemail.db'))).resolves.toBeUndefined();
     const restored = [
       'sessions.json',
       'user_accounts.json',
@@ -161,11 +177,15 @@ describe('CLI backup', () => {
       'oauth_tokens.enc',
       'oauth_states.enc',
       'allScheduledMessages.json',
-      'security-logs/app.log',
     ];
     for (const name of restored) {
-      await expect(fs.readFile(path.join(restoreDir, name), 'utf-8')).resolves.toContain('marker-');
+      await expect(
+        fs.readFile(path.join(restoreDir, 'legacy-json-backup', name), 'utf-8'),
+      ).resolves.toContain('marker-');
     }
+    await expect(
+      fs.readFile(path.join(restoreDir, 'security-logs/app.log'), 'utf-8'),
+    ).resolves.toContain('marker-');
 
     await expect(fs.access(path.join(restoreDir, 'credentials.enc'))).rejects.toThrow();
 
@@ -176,6 +196,158 @@ describe('CLI backup', () => {
 
     const archive = await decryptBackupFile(backupPath, ENCRYPTION_KEY);
     expect(archive.subarray(0, 2)).toEqual(Buffer.from([0x1f, 0x8b]));
+  });
+
+  it('snapshots a live WAL database and restores it into an empty directory', async () => {
+    const dataDir = path.join(workDir, 'data');
+    const backupDir = path.join(dataDir, 'backups');
+    await fs.mkdir(dataDir, { recursive: true });
+    const dbPath = path.join(dataDir, 'homemail.db');
+    const live = new Database(dbPath);
+    live.pragma('journal_mode = WAL');
+    live.pragma('wal_autocheckpoint = 0');
+    live.exec(`
+      CREATE TABLE storage_slots (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        encrypted INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL
+      );
+    `);
+    live
+      .prepare('INSERT INTO storage_slots (key, value, encrypted, updated_at) VALUES (?, ?, 0, ?)')
+      .run('contacts:account-1', JSON.stringify([{ id: 'contact-1' }]), Date.now());
+    // Keep the writer connection open with frames still in the WAL: a plain
+    // file copy would miss or tear them.
+    await fs.writeFile(path.join(dataDir, 'homemail.db-wal.tmp'), 'keep');
+
+    process.env = {
+      ...originalEnv,
+      DATA_DIR: dataDir,
+      BACKUP_DIR: backupDir,
+      BACKUP_ENCRYPTION_KEY: ENCRYPTION_KEY,
+    };
+    vi.resetModules();
+    const { createBackup } = await import('../backup');
+    const backupPath = await createBackup();
+
+    expect(backupPath).not.toBe('');
+    const archive = await decryptBackupFile(backupPath, ENCRYPTION_KEY);
+    expect(archive.subarray(0, 2)).toEqual(Buffer.from([0x1f, 0x8b]));
+    const archivePath = path.join(workDir, 'snapshot.tar.gz');
+    await fs.writeFile(archivePath, archive);
+    const { stdout: archiveListing } = await execFileAsync('tar', ['-tzf', archivePath]);
+    expect(archiveListing).toContain('homemail.db');
+    expect(archiveListing).not.toContain('homemail.db-wal');
+    expect(archiveListing).not.toContain('homemail.db-shm');
+
+    const restoreDir = path.join(workDir, 'restored');
+    process.env.DATA_DIR = restoreDir;
+    vi.resetModules();
+    const { restoreBackup } = await import('../restore');
+    await restoreBackup(path.basename(backupPath));
+
+    const restored = new Database(path.join(restoreDir, 'homemail.db'), { readonly: true });
+    try {
+      const row = restored
+        .prepare('SELECT value FROM storage_slots WHERE key = ?')
+        .get('contacts:account-1') as { value: string } | undefined;
+      expect(row?.value).toBe(JSON.stringify([{ id: 'contact-1' }]));
+    } finally {
+      restored.close();
+    }
+    const liveRow = live
+      .prepare('SELECT value FROM storage_slots WHERE key = ?')
+      .get('contacts:account-1') as { value: string } | undefined;
+    expect(liveRow?.value).toBe(JSON.stringify([{ id: 'contact-1' }]));
+    live.close();
+  });
+
+  it('uses a different key salt for every archive', async () => {
+    const dataDir = path.join(workDir, 'data');
+    const backupDir = path.join(dataDir, 'backups');
+    await writeFixture(dataDir);
+    process.env = {
+      ...originalEnv,
+      DATA_DIR: dataDir,
+      BACKUP_DIR: backupDir,
+      BACKUP_ENCRYPTION_KEY: ENCRYPTION_KEY,
+    };
+    vi.resetModules();
+    const { createBackup } = await import('../backup');
+
+    const first = await fs.readFile(await createBackup());
+    const second = await fs.readFile(await createBackup());
+
+    expect(first.subarray(0, BACKUP_MAGIC.length).equals(BACKUP_MAGIC)).toBe(true);
+    expect(second.subarray(0, BACKUP_MAGIC.length).equals(BACKUP_MAGIC)).toBe(true);
+    const saltOf = (archive: Buffer) =>
+      archive.subarray(BACKUP_MAGIC.length, BACKUP_MAGIC.length + 16);
+    expect(saltOf(first).equals(saltOf(second))).toBe(false);
+  });
+
+  it('restores a snapshot into a database while another connection is open', async () => {
+    const sourceDir = path.join(workDir, 'source');
+    const backupDir = path.join(workDir, 'backups');
+    await fs.mkdir(sourceDir, { recursive: true });
+    const sourceDb = new Database(path.join(sourceDir, 'homemail.db'));
+    sourceDb.exec(`
+      CREATE TABLE storage_slots (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        encrypted INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL
+      );
+    `);
+    sourceDb
+      .prepare('INSERT INTO storage_slots (key, value, encrypted, updated_at) VALUES (?, ?, 0, ?)')
+      .run('labels:account-1', JSON.stringify([{ id: 'restored' }]), Date.now());
+    sourceDb.close();
+
+    process.env = {
+      ...originalEnv,
+      DATA_DIR: sourceDir,
+      BACKUP_DIR: backupDir,
+      BACKUP_ENCRYPTION_KEY: ENCRYPTION_KEY,
+    };
+    vi.resetModules();
+    const { createBackup } = await import('../backup');
+    const backupPath = await createBackup();
+
+    const destinationDir = path.join(workDir, 'destination');
+    await fs.mkdir(destinationDir, { recursive: true });
+    const destinationPath = path.join(destinationDir, 'homemail.db');
+    const liveConnection = new Database(destinationPath);
+    liveConnection.pragma('journal_mode = WAL');
+    liveConnection.exec(`
+      CREATE TABLE storage_slots (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        encrypted INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL
+      );
+    `);
+    liveConnection
+      .prepare('INSERT INTO storage_slots (key, value, encrypted, updated_at) VALUES (?, ?, 0, ?)')
+      .run('labels:account-1', JSON.stringify([{ id: 'old' }]), Date.now());
+
+    process.env = {
+      ...originalEnv,
+      DATA_DIR: destinationDir,
+      BACKUP_DIR: path.join(destinationDir, 'backups'),
+      BACKUP_ENCRYPTION_KEY: ENCRYPTION_KEY,
+    };
+    vi.resetModules();
+    const { restoreBackup } = await import('../restore');
+    await fs.mkdir(path.join(destinationDir, 'backups'), { recursive: true });
+    await fs.copyFile(backupPath, path.join(destinationDir, 'backups', path.basename(backupPath)));
+    await restoreBackup(path.basename(backupPath));
+
+    const row = liveConnection
+      .prepare('SELECT value FROM storage_slots WHERE key = ?')
+      .get('labels:account-1') as { value: string } | undefined;
+    expect(row?.value).toBe(JSON.stringify([{ id: 'restored' }]));
+    liveConnection.close();
   });
 
   it('writes the archive owner-only and leaves no partial file behind', async () => {
@@ -240,7 +412,15 @@ describe('CLI restore permissions', () => {
   it('makes entries an older archive packed world-readable owner-only', async () => {
     const backupDir = path.join(workDir, 'backups');
     await writeLegacyArchive(backupDir, {
-      'sessions.json': '{"session":"marker-legacy"}',
+      'sessions.json': JSON.stringify({
+        session: {
+          sessionId: 'sess-marker',
+          accountId: 'account-marker',
+          email: 'marker@example.test',
+          expiresAt: Date.now() + 3_600_000,
+          cookieValue: 'marker-legacy',
+        },
+      }),
       'security-logs/app.log': 'marker-log',
     });
 
@@ -277,10 +457,11 @@ describe('CLI restore permissions', () => {
     const modeOf = async (name: string): Promise<number> =>
       (await fs.stat(path.join(restoreDir, name))).mode & 0o777;
 
-    await expect(fs.readFile(path.join(restoreDir, 'sessions.json'), 'utf-8')).resolves.toContain(
-      'marker-legacy'
-    );
-    expect(await modeOf('sessions.json')).toBe(0o600);
+    await expect(
+      fs.readFile(path.join(restoreDir, 'legacy-json-backup', 'sessions.json'), 'utf-8'),
+    ).resolves.toContain('marker-legacy');
+    expect(await modeOf('legacy-json-backup')).toBe(0o700);
+    expect(await modeOf('legacy-json-backup/sessions.json')).toBe(0o600);
     expect(await modeOf('security-logs')).toBe(0o700);
     expect(await modeOf('security-logs/app.log')).toBe(0o600);
 
@@ -290,7 +471,7 @@ describe('CLI restore permissions', () => {
 
   it('keeps the live file and no temp file when the cross-device copy fails', async () => {
     const backupDir = path.join(workDir, 'backups');
-    await writeLegacyArchive(backupDir, { 'sessions.json': '{"session":"marker-archive"}' });
+    await writeLegacyArchive(backupDir, { 'restore-note.txt': 'marker-archive' });
 
     const restoreDir = path.join(workDir, 'restored');
     await fs.mkdir(restoreDir, { recursive: true });
@@ -319,6 +500,248 @@ describe('CLI restore permissions', () => {
     await expect(fs.readFile(livePath, 'utf-8')).resolves.toBe('live-sessions');
     expect((await fs.stat(livePath)).mode & 0o777).toBe(0o640);
     expect(await fs.readdir(restoreDir)).toEqual(['sessions.json']);
+  });
+});
+
+describe('CLI backup with the full SQLite schema', () => {
+  it('restores tables and the FTS contact index through the snapshot path', async () => {
+    const { createStorageSchema } = await import('@/lib/database');
+    const sourceDir = path.join(workDir, 'source');
+    const backupDir = path.join(workDir, 'backups');
+    await fs.mkdir(sourceDir, { recursive: true });
+    const sourceDb = new Database(path.join(sourceDir, 'homemail.db'));
+    createStorageSchema(sourceDb);
+    sourceDb
+      .prepare('INSERT INTO contacts (account_id, id, email_lower, name_lower, data, position) VALUES (?, ?, ?, ?, ?, ?)')
+      .run('account-1', 'contact-a', 'alice@example.test', 'alice', JSON.stringify({ id: 'contact-a' }), 0);
+    sourceDb
+      .prepare('INSERT INTO contacts_fts (account_id, id, email, name) VALUES (?, ?, ?, ?)')
+      .run('account-1', 'contact-a', 'alice@example.test', 'Alice');
+    sourceDb
+      .prepare('INSERT INTO storage_locks (key, owner, expires_at) VALUES (?, ?, ?)')
+      .run('oauth-refresh:active', 'snapshot-owner', 1);
+    sourceDb.close();
+
+    process.env = {
+      ...originalEnv,
+      DATA_DIR: sourceDir,
+      BACKUP_DIR: backupDir,
+      BACKUP_ENCRYPTION_KEY: ENCRYPTION_KEY,
+    };
+    vi.resetModules();
+    const { createBackup } = await import('../backup');
+    const backupPath = await createBackup();
+
+    const destinationDir = path.join(workDir, 'destination');
+    await fs.mkdir(destinationDir, { recursive: true });
+    const destinationDb = new Database(path.join(destinationDir, 'homemail.db'));
+    createStorageSchema(destinationDb);
+    destinationDb
+      .prepare('INSERT INTO contacts (account_id, id, email_lower, name_lower, data, position) VALUES (?, ?, ?, ?, ?, ?)')
+      .run('account-1', 'contact-b', 'bob@example.test', 'bob', JSON.stringify({ id: 'contact-b' }), 0);
+    destinationDb
+      .prepare('INSERT INTO contacts_fts (account_id, id, email, name) VALUES (?, ?, ?, ?)')
+      .run('account-1', 'contact-b', 'bob@example.test', 'Bob');
+    destinationDb
+      .prepare('INSERT INTO storage_locks (key, owner, expires_at) VALUES (?, ?, ?)')
+      .run('oauth-refresh:active', 'live-owner', Date.now() + 60_000);
+
+    process.env = {
+      ...originalEnv,
+      DATA_DIR: destinationDir,
+      BACKUP_DIR: path.join(destinationDir, 'backups'),
+      BACKUP_ENCRYPTION_KEY: ENCRYPTION_KEY,
+    };
+    vi.resetModules();
+    const { restoreBackup } = await import('../restore');
+    const restoreBackupDir = path.join(destinationDir, 'backups');
+    await fs.mkdir(restoreBackupDir, { recursive: true });
+    await fs.copyFile(backupPath, path.join(restoreBackupDir, path.basename(backupPath)));
+    await restoreBackup(path.basename(backupPath));
+
+    const found = destinationDb
+      .prepare("SELECT id FROM contacts_fts WHERE contacts_fts MATCH ?")
+      .all('"alice"') as Array<{ id: string }>;
+    expect(found.map((row) => row.id)).toEqual(['contact-a']);
+    const baseContact = destinationDb
+      .prepare('SELECT id FROM contacts WHERE account_id = ?')
+      .all('account-1') as Array<{ id: string }>;
+    expect(baseContact.map((row) => row.id)).toEqual(['contact-a']);
+    const leases = destinationDb
+      .prepare('SELECT key, owner FROM storage_locks')
+      .all() as Array<{ key: string; owner: string }>;
+    expect(leases).toEqual([{ key: 'oauth-refresh:active', owner: 'live-owner' }]);
+    destinationDb.close();
+  });
+});
+
+describe('CLI restore of legacy archives', () => {
+  it('imports a legacy archive without homemail.db into SQLite on a migrated installation', async () => {
+    const backupDir = path.join(workDir, 'backups');
+    await writeLegacyArchive(backupDir, {
+      'labels_account-1.json': JSON.stringify([{ id: 'legacy-label', name: 'Legacy' }]),
+      '.settings.json': JSON.stringify({
+        'account-1': { theme: 'dark', signature: 'legacy-settings' },
+      }),
+      'security-logs/app.log': 'marker-security-log',
+    });
+
+    const restoreDir = path.join(workDir, 'restored');
+    await fs.mkdir(restoreDir, { recursive: true });
+    const existing = new Database(path.join(restoreDir, 'homemail.db'));
+    existing.exec(`
+      CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      INSERT INTO meta VALUES ('legacy-json-migrated', 'previous');
+    `);
+    existing.close();
+
+    process.env = {
+      ...originalEnv,
+      DATA_DIR: restoreDir,
+      BACKUP_DIR: backupDir,
+      BACKUP_ENCRYPTION_KEY: ENCRYPTION_KEY,
+    };
+    vi.resetModules();
+    const { restoreBackup } = await import('../restore');
+    await restoreBackup('backup-legacy.tar.gz');
+
+    const restored = new Database(path.join(restoreDir, 'homemail.db'), { readonly: true });
+    try {
+      const labels = restored
+        .prepare('SELECT value FROM storage_slots WHERE key = ?')
+        .get('labels:account-1') as { value: string } | undefined;
+      expect(JSON.parse(labels?.value ?? 'null')).toEqual([
+        { id: 'legacy-label', name: 'Legacy' },
+      ]);
+      const settings = restored
+        .prepare('SELECT value FROM account_settings WHERE account_id = ?')
+        .get('account-1') as { value: string } | undefined;
+      expect(JSON.parse(settings?.value ?? 'null')).toEqual({
+        theme: 'dark',
+        signature: 'legacy-settings',
+      });
+    } finally {
+      restored.close();
+    }
+
+    await expect(
+      fs.readFile(path.join(restoreDir, 'legacy-json-backup', 'labels_account-1.json'), 'utf-8'),
+    ).resolves.toContain('legacy-label');
+    await expect(
+      fs.readFile(path.join(restoreDir, 'security-logs/app.log'), 'utf-8'),
+    ).resolves.toBe('marker-security-log');
+  });
+
+  it('rejects an empty legacy settings archive without replacing the live database', async () => {
+    const backupDir = path.join(workDir, 'backups');
+    await writeLegacyArchive(backupDir, {
+      '.settings.json': '',
+      'security-logs/app.log': 'marker-log',
+    });
+
+    const restoreDir = path.join(workDir, 'restored');
+    await fs.mkdir(restoreDir, { recursive: true });
+    const existing = new Database(path.join(restoreDir, 'homemail.db'));
+    existing.exec(`
+      CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      INSERT INTO meta VALUES ('live', 'kept');
+    `);
+    existing.close();
+
+    process.env = {
+      ...originalEnv,
+      DATA_DIR: restoreDir,
+      BACKUP_DIR: backupDir,
+      BACKUP_ENCRYPTION_KEY: ENCRYPTION_KEY,
+    };
+    vi.resetModules();
+    const { restoreBackup } = await import('../restore');
+
+    await expect(restoreBackup('backup-legacy.tar.gz')).rejects.toThrow(/no importable data/);
+
+    const db = new Database(path.join(restoreDir, 'homemail.db'), { readonly: true });
+    try {
+      const row = db.prepare('SELECT value FROM meta WHERE key = ?').get('live') as
+        | { value: string }
+        | undefined;
+      expect(row?.value).toBe('kept');
+    } finally {
+      db.close();
+    }
+    await expect(fs.access(path.join(restoreDir, 'security-logs'))).rejects.toThrow();
+  });
+
+  it('validates the database snapshot before moving archive files into place', async () => {
+    const backupDir = path.join(workDir, 'backups');
+    await writeLegacyArchive(backupDir, {
+      'homemail.db': 'not-a-sqlite-database',
+      'security-logs/app.log': 'marker-log',
+    });
+
+    const restoreDir = path.join(workDir, 'restored');
+    await fs.mkdir(restoreDir, { recursive: true });
+    const existing = new Database(path.join(restoreDir, 'homemail.db'));
+    existing.exec(`
+      CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      INSERT INTO meta VALUES ('live', 'kept');
+    `);
+    existing.close();
+
+    process.env = {
+      ...originalEnv,
+      DATA_DIR: restoreDir,
+      BACKUP_DIR: backupDir,
+      BACKUP_ENCRYPTION_KEY: ENCRYPTION_KEY,
+    };
+    vi.resetModules();
+    const { restoreBackup } = await import('../restore');
+
+    await expect(restoreBackup('backup-legacy.tar.gz')).rejects.toThrow();
+
+    await expect(fs.access(path.join(restoreDir, 'security-logs'))).rejects.toThrow();
+    const db = new Database(path.join(restoreDir, 'homemail.db'), { readonly: true });
+    try {
+      const row = db.prepare('SELECT value FROM meta WHERE key = ?').get('live') as
+        | { value: string }
+        | undefined;
+      expect(row?.value).toBe('kept');
+    } finally {
+      db.close();
+    }
+  });
+
+  it('rejects a legacy archive with no importable data and keeps the live database', async () => {
+    const backupDir = path.join(workDir, 'backups');
+    await writeLegacyArchive(backupDir, { 'filters.json': 'not-json' });
+
+    const restoreDir = path.join(workDir, 'restored');
+    await fs.mkdir(restoreDir, { recursive: true });
+    const existing = new Database(path.join(restoreDir, 'homemail.db'));
+    existing.exec(`
+      CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      INSERT INTO meta VALUES ('live', 'kept');
+    `);
+    existing.close();
+
+    process.env = {
+      ...originalEnv,
+      DATA_DIR: restoreDir,
+      BACKUP_DIR: backupDir,
+      BACKUP_ENCRYPTION_KEY: ENCRYPTION_KEY,
+    };
+    vi.resetModules();
+    const { restoreBackup } = await import('../restore');
+
+    await expect(restoreBackup('backup-legacy.tar.gz')).rejects.toThrow(/no importable data/);
+    const db = new Database(path.join(restoreDir, 'homemail.db'), { readonly: true });
+    try {
+      const row = db.prepare('SELECT value FROM meta WHERE key = ?').get('live') as
+        | { value: string }
+        | undefined;
+      expect(row?.value).toBe('kept');
+    } finally {
+      db.close();
+    }
   });
 });
 
@@ -388,7 +811,9 @@ describe('CLI backup encryption key', () => {
     const { restoreBackup } = await import('../restore');
     await restoreBackup(path.basename(backupPath));
 
-    await expect(fs.readFile(path.join(restoreDir, 'sessions.json'), 'utf-8')).resolves.toContain('marker-sessions');
+    await expect(
+      fs.readFile(path.join(restoreDir, 'legacy-json-backup', 'sessions.json'), 'utf-8'),
+    ).resolves.toContain('marker-sessions');
     const archive = await decryptBackupFile(backupPath, ENCRYPTION_KEY);
     expect(archive.subarray(0, 2)).toEqual(Buffer.from([0x1f, 0x8b]));
   });

@@ -2,12 +2,10 @@ import { describe, expect, it, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
-import { once } from 'node:events';
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-describe('storage read-modify-write lock', () => {
+describe('storage read-modify-write transactions', () => {
   let dataDir: string;
 
   beforeEach(async () => {
@@ -63,53 +61,44 @@ describe('storage read-modify-write lock', () => {
     expect(stored).toHaveLength(1);
   });
 
-  it('releases the lock after a failed transaction', async () => {
-    const { withStorageLock } = await import('@/lib/storage');
+  it('rolls the whole transaction back when its body fails', async () => {
+    const { readStorage, writeStorage, withStorageLock } = await import('@/lib/storage');
     const key = 'labels:account-1';
+    await writeStorage(key, [{ id: 'original' }]);
 
     await expect(
       withStorageLock(key, async () => {
+        await writeStorage(key, [{ id: 'half-written' }]);
         throw new Error('boom');
       })
     ).rejects.toThrow('boom');
 
+    await expect(readStorage(key, [])).resolves.toEqual([{ id: 'original' }]);
     await expect(withStorageLock(key, async () => 'next')).resolves.toBe('next');
   });
 
-  it('does not remove an old lock whose owner is still alive', async () => {
+  it('never creates lock files and ignores a stale lock left by an older version', async () => {
     const { withStorageLock } = await import('@/lib/storage');
-    const key = 'contacts:account-1';
-    const lockPath = path.join(dataDir, 'contacts_account-1.json.lock');
-    const ownerToken = `${process.pid}:other-request`;
-    await fs.writeFile(lockPath, ownerToken, 'utf-8');
-    const longAgo = new Date(Date.now() - 60_000);
-    await fs.utimes(lockPath, longAgo, longAgo);
+    const staleLock = path.join(dataDir, 'contacts_account-1.json.lock');
+    await fs.writeFile(staleLock, `${process.pid}:crashed-writer`, 'utf-8');
 
-    const transaction = withStorageLock(key, async () => 'ran');
-    await sleep(150);
+    await expect(withStorageLock('contacts:account-1', async () => 'ran')).resolves.toBe('ran');
 
-    await expect(fs.readFile(lockPath, 'utf-8')).resolves.toBe(ownerToken);
-
-    await fs.unlink(lockPath);
-    await expect(transaction).resolves.toBe('ran');
+    const entries = await fs.readdir(dataDir);
+    expect(entries.filter((entry) => entry.endsWith('.lock'))).toEqual([]);
+    // The stale lock was moved into the migration backup, not deleted blindly.
+    const legacy = await fs.readdir(path.join(dataDir, 'legacy-json-backup'));
+    expect(legacy).toContain('contacts_account-1.json.lock');
   });
 
-  it('keeps a stale lock until an operator removes it', async () => {
-    const { withStorageLock } = await import('@/lib/storage');
-    const key = 'templates:account-1';
-    const lockPath = path.join(dataDir, 'templates_account-1.json.lock');
+  it('leaves no lock file after concurrent writes through separate module instances', async () => {
+    const first = await import('@/lib/storage');
+    await first.writeStorage('contacts:account-1', [{ id: 'one' }]);
+    vi.resetModules();
+    const second = await import('@/lib/storage');
+    await second.writeStorage('contacts:account-1', [{ id: 'two' }]);
 
-    const child = spawn(process.execPath, ['-e', '']);
-    await once(child, 'exit');
-    const ownerToken = `${child.pid}:crashed-writer`;
-    await fs.writeFile(lockPath, ownerToken, 'utf-8');
-
-    const transaction = withStorageLock(key, async () => 'ran');
-    await sleep(150);
-
-    await expect(fs.readFile(lockPath, 'utf-8')).resolves.toBe(ownerToken);
-
-    await fs.unlink(lockPath);
-    await expect(transaction).resolves.toBe('ran');
-  }, 10_000);
+    const entries = await fs.readdir(dataDir);
+    expect(entries.filter((entry) => entry.endsWith('.lock'))).toEqual([]);
+  });
 });

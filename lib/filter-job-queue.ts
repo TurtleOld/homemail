@@ -1,23 +1,7 @@
-import { readFile } from 'node:fs/promises';
-import path from 'node:path';
-import {
-  fileVersion,
-  readStorage,
-  storageFilePath,
-  withStorageLock,
-  writeStorage,
-  StorageReadError,
-} from '@/lib/storage';
+import { readStorage, withStorageLock, writeStorage } from '@/lib/storage';
 import type { FilterGroup } from '@/lib/types';
 
-/** Storage key; resolves to `filter-jobs.json` inside DATA_DIR. */
 const JOBS_STORAGE_KEY = 'filter-jobs';
-
-/** Canonical file the storage slot lives in. */
-const JOBS_FILE = storageFilePath(JOBS_STORAGE_KEY);
-
-/** Location the queue used before it honoured DATA_DIR. */
-const LEGACY_JOBS_FILE = path.join(process.cwd(), 'data', 'filter-jobs.json');
 
 export type FilterJob = {
   id: string;
@@ -43,8 +27,6 @@ export type FilterJob = {
   nextRetryAt?: number;
 };
 
-let legacyMigration: Promise<void> | null = null;
-
 /**
  * How long a `processing` job is trusted without a newer result.
  *
@@ -57,7 +39,7 @@ const PROCESSING_LEASE_MS = 30 * 60 * 1000;
  * Read the job list from the storage slot.
  *
  * Returns:
- *   Queued jobs in file order; empty when nothing has been queued yet.
+ *   Queued jobs in insertion order; empty when nothing has been queued yet.
  *
  * Raises:
  *   StorageReadError: The slot exists but cannot be read or parsed.
@@ -77,96 +59,17 @@ async function saveJobs(jobs: FilterJob[]): Promise<void> {
 }
 
 /**
- * Read a queue file left at the pre-DATA_DIR location.
- *
- * Returns:
- *   The legacy jobs, or null when the file does not exist.
- *
- * Raises:
- *   StorageReadError: The file exists but cannot be read, is not valid JSON,
- *     or is not a job list. Skipping it would let the migration start an empty
- *     queue while the stored jobs sit unread next to it.
- */
-async function readLegacyJobs(): Promise<FilterJob[] | null> {
-  let data: string;
-  try {
-    data = await readFile(LEGACY_JOBS_FILE, 'utf-8');
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === 'ENOENT') return null;
-    throw new StorageReadError('legacy-filter-jobs', code);
-  }
-
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(data);
-  } catch {
-    throw new StorageReadError('legacy-filter-jobs', 'INVALID_JSON');
-  }
-
-  if (!Array.isArray(parsed)) {
-    throw new StorageReadError('legacy-filter-jobs', 'INVALID_FORMAT');
-  }
-
-  return parsed as FilterJob[];
-}
-
-/**
- * Copy a queue left at the pre-DATA_DIR location into the storage slot.
- *
- * Returns without taking the lock when both paths are the same file or the
- * slot already exists; the check is repeated inside the lock, so two
- * processes starting together cannot copy the same legacy jobs twice, and jobs
- * queued meanwhile are not replaced.
- */
-async function migrateLegacyJobs(): Promise<void> {
-  if (path.resolve(LEGACY_JOBS_FILE) === JOBS_FILE) {
-    return;
-  }
-
-  if ((await fileVersion(JOBS_FILE)) !== '') {
-    return;
-  }
-
-  const legacy = await readLegacyJobs();
-  if (!legacy) {
-    return;
-  }
-
-  await withStorageLock(JOBS_STORAGE_KEY, async () => {
-    if ((await fileVersion(JOBS_FILE)) !== '') {
-      return;
-    }
-    await saveJobs(legacy);
-  });
-}
-
-/**
- * Run the legacy copy at most once per process.
- *
- * A failed attempt is retried by the next call instead of being remembered.
- */
-async function ensureLegacyJobsMigrated(): Promise<void> {
-  legacyMigration ??= migrateLegacyJobs().catch((error) => {
-    legacyMigration = null;
-    throw error;
-  });
-  await legacyMigration;
-}
-
-/**
  * Read the queue for a caller outside the storage lock.
  *
  * Returns:
- *   Queued jobs in file order.
+ *   Queued jobs in insertion order.
  */
 async function readJobs(): Promise<FilterJob[]> {
-  await ensureLegacyJobsMigrated();
   return loadJobs();
 }
 
 /**
- * Apply a change to the job list in one locked read-modify-write cycle.
+ * Apply a change to the job list in one transaction.
  *
  * The list is re-read inside the lock: another worker may have queued or
  * updated a job since this process last looked, and writing a stale copy would
@@ -174,14 +77,12 @@ async function readJobs(): Promise<FilterJob[]> {
  *
  * Args:
  *   mutate: Changes the list in place and returns a result, or returns
- *     undefined to leave the file untouched.
+ *     undefined to leave the slot untouched.
  *
  * Returns:
- *   The mutator's result, or undefined when the file was left untouched.
+ *   The mutator's result, or undefined when the slot was left untouched.
  */
 async function mutateJobs<T>(mutate: (jobs: FilterJob[]) => T | undefined): Promise<T | undefined> {
-  await ensureLegacyJobsMigrated();
-
   return withStorageLock(JOBS_STORAGE_KEY, async () => {
     const jobs = await loadJobs();
     const result = mutate(jobs);

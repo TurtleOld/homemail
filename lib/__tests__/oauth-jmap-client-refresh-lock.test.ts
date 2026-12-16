@@ -1,5 +1,4 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -70,29 +69,9 @@ describe('OAuth token refresh across processes', () => {
       );
     }) as unknown as typeof fetch;
 
-    // The second process is known to be waiting for the lock once it has tried
-    // to create the lock file a second time (the first try belongs to the
-    // process that holds it). The account id reaches the file only as a digest.
-    const accountDigest = crypto.createHash('sha256').update(ACCOUNT_ID).digest('hex');
-    const lockPath = path.join(dataDir, `oauth-refresh_${accountDigest}.json.lock`);
-    const realOpen = fs.open.bind(fs);
-    let lockAttempts = 0;
-    let markContended!: () => void;
-    const lockContended = new Promise<void>((resolve) => {
-      markContended = resolve;
-    });
-    vi.spyOn(fs, 'open').mockImplementation(async (...args) => {
-      if (String(args[0]) === lockPath) {
-        lockAttempts += 1;
-        if (lockAttempts >= 2) {
-          markContended();
-        }
-      }
-      return (realOpen as (...params: typeof args) => ReturnType<typeof fs.open>)(...args);
-    });
-
     // Two module instances stand in for two worker processes: each has its own
-    // in-process refresh dedupe, so only the file lock can serialize them.
+    // in-process refresh dedupe and write queue, so only SQLite's write lock can
+    // serialize them.
     const firstProcess = await import('@/lib/oauth-jmap-client');
     vi.resetModules();
     const secondProcess = await import('@/lib/oauth-jmap-client');
@@ -101,9 +80,9 @@ describe('OAuth token refresh across processes', () => {
     await fetchOpened;
     const secondRefresh = new secondProcess.OAuthJMAPClient(config).refreshToken();
 
-    // Release the first request only once the second one has read the stale
-    // token and queued on the shared lock.
-    await lockContended;
+    // Give the second process time to read the stale token and queue on the
+    // SQLite write lock held by the first one, then let the refresh finish.
+    await new Promise((resolve) => setTimeout(resolve, 100));
     releaseFetch();
     await Promise.all([firstRefresh, secondRefresh]);
 
@@ -113,5 +92,49 @@ describe('OAuth token refresh across processes', () => {
       accessToken: 'access-2',
       refreshToken: 'refresh-2',
     });
+  });
+  it('allows database writes while a refresh request is in flight', async () => {
+    const { OAuthTokenStore } = await import('@/lib/oauth-token-store');
+    await new OAuthTokenStore().saveToken(ACCOUNT_ID, {
+      accessToken: 'access-1',
+      tokenType: 'Bearer',
+      expiresAt: Date.now() - 1_000,
+      refreshToken: 'refresh-1',
+    });
+
+    let openFetch!: () => void;
+    let releaseFetch!: () => void;
+    const fetchOpened = new Promise<void>((resolve) => {
+      openFetch = resolve;
+    });
+    const fetchGate = new Promise<void>((resolve) => {
+      releaseFetch = resolve;
+    });
+    globalThis.fetch = vi.fn(async () => {
+      openFetch();
+      await fetchGate;
+      return new Response(
+        JSON.stringify({ access_token: 'access-2', refresh_token: 'refresh-2', expires_in: 3600 }),
+        { status: 200 },
+      );
+    }) as unknown as typeof fetch;
+
+    const { OAuthJMAPClient } = await import('@/lib/oauth-jmap-client');
+    const refresh = new OAuthJMAPClient(config).refreshToken();
+    await fetchOpened;
+
+    const { writeStorage, readStorage } = await import('@/lib/storage');
+    const writeResult = await Promise.race([
+      writeStorage('labels:account-1', [{ id: 'written-during-refresh' }]).then(() => 'written'),
+      new Promise<string>((resolve) => setTimeout(() => resolve('blocked'), 300)),
+    ]);
+
+    releaseFetch();
+    await refresh;
+
+    expect(writeResult).toBe('written');
+    await expect(readStorage('labels:account-1', [])).resolves.toEqual([
+      { id: 'written-during-refresh' },
+    ]);
   });
 });

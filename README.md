@@ -99,7 +99,7 @@ npm run test:e2e:ui
 Все запросы от UI идут только на `/api/*` внутри Next.js. BFF слой отвечает за:
 
 - **Аутентификацию**: OAuth 2.1 + PKCE, HTTPOnly cookie `mail_session` и записи
-  сессий в `DATA_DIR/sessions.json`; сервер сверяет cookie с записью сессии
+  сессий в базе `DATA_DIR/homemail.db`; сервер сверяет cookie с записью сессии
 - **CSRF**: double-submit cookie `csrf_token` (не HttpOnly, доступен JS) + заголовок
   `X-CSRF-Token` и проверка Origin/Referer для изменяющих запросов; исключения
   (`/api/auth/*`, `/api/mobile/*`, `/api/csp-report`) — в
@@ -109,7 +109,7 @@ npm run test:e2e:ui
   авто-сортировки; настраивается через `RATE_LIMIT_*`)
 - **Валидацию**: все входные данные валидируются через Zod
 - **Проксирование**: скрывает OAuth-токены почтового сервера; access- и
-  refresh-токены хранятся только на сервере в `DATA_DIR/oauth_tokens.enc`
+  refresh-токены хранятся только на сервере, зашифрованными в `DATA_DIR/homemail.db`
 - **Нормализацию**: выдает единообразные DTO для фронтенда
 
 HomeMail рассчитан на один экземпляр с одним каталогом `DATA_DIR`; горизонтальное

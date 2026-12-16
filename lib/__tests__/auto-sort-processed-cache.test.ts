@@ -50,10 +50,12 @@ describe('auto-sort processed message cache', () => {
 
     expect(Object.keys((await loadProcessedMessages('account-1')).ids)).toEqual(['msg-1']);
     expect(Object.keys((await loadProcessedMessages('account-2')).ids)).toEqual(['msg-2']);
-    expect((await fs.readdir(dataDir)).sort()).toEqual([
-      'autoSortProcessedMessages_account-1.json',
-      'autoSortProcessedMessages_account-2.json',
-    ]);
+    const { hasStorageSlot } = await import('@/lib/storage');
+    await expect(hasStorageSlot(cacheKey('account-1'))).resolves.toBe(true);
+    await expect(hasStorageSlot(cacheKey('account-2'))).resolves.toBe(true);
+    const entries = await fs.readdir(dataDir);
+    expect(entries).toContain('homemail.db');
+    expect(entries.filter((entry) => entry.endsWith('.json'))).toEqual([]);
   });
 
   it('clears only the cache of the account it is given', async () => {

@@ -31,15 +31,14 @@ function remove(filterId: string) {
 describe('/api/mail/filters storage', () => {
   let root: string;
   let dataDir: string;
-  let filtersFile: string;
   let legacyFiltersFile: string;
 
   beforeEach(async () => {
     root = await fs.mkdtemp(path.join(os.tmpdir(), 'homemail-filters-route-test-'));
     dataDir = path.join(root, 'storage');
-    filtersFile = path.join(dataDir, 'filters.json');
     legacyFiltersFile = path.join(root, 'data', 'filters.json');
     process.env.DATA_DIR = dataDir;
+    process.env.SESSION_SECRET = 'test-session-secret-at-least-32-characters-long';
     vi.spyOn(process, 'cwd').mockReturnValue(root);
     vi.resetModules();
     mocks.getSession.mockResolvedValue({ accountId: ACCOUNT_ID });
@@ -61,8 +60,9 @@ describe('/api/mail/filters storage', () => {
     ]);
 
     expect(responses.map((response) => response.status)).toEqual([200, 200]);
-    const stored = JSON.parse(await fs.readFile(filtersFile, 'utf-8'));
-    expect(stored[ACCOUNT_ID].map((filter: { name: string }) => filter.name).sort()).toEqual([
+    const { readStorage } = await import('@/lib/storage');
+    const stored = await readStorage<Record<string, Array<{ name: string }>>>('filters', {});
+    expect(stored[ACCOUNT_ID].map((filter) => filter.name).sort()).toEqual([
       'First',
       'Second',
     ]);
@@ -70,12 +70,12 @@ describe('/api/mail/filters storage', () => {
 
   it('keeps the filters of other accounts when saving one account', async () => {
     const route = await import('@/app/api/mail/filters/route');
-    const { writeStorage } = await import('@/lib/storage');
+    const { readStorage, writeStorage } = await import('@/lib/storage');
     await writeStorage('filters', { 'account-2': [] });
 
     await route.POST(post({ name: 'Own', query: 'from:own' }));
 
-    const stored = JSON.parse(await fs.readFile(filtersFile, 'utf-8'));
+    const stored = await readStorage<Record<string, unknown>>('filters', {});
     expect(Object.keys(stored).sort()).toEqual([ACCOUNT_ID, 'account-2']);
   });
 
@@ -97,7 +97,8 @@ describe('/api/mail/filters storage', () => {
     const update = await route.POST(post({ id: 'missing', name: 'Nope', query: 'from:nope' }));
     expect(update.status).toBe(404);
     expect(await route.DELETE(remove('missing'))).toHaveProperty('status', 404);
-    await expect(fs.readFile(filtersFile, 'utf-8')).rejects.toThrow(/ENOENT/);
+    const { hasStorageSlot } = await import('@/lib/storage');
+    await expect(hasStorageSlot('filters')).resolves.toBe(false);
   });
 
   it('picks up filters left at the pre-DATA_DIR location', async () => {
@@ -106,33 +107,32 @@ describe('/api/mail/filters storage', () => {
     await fs.writeFile(
       legacyFiltersFile,
       JSON.stringify({ [ACCOUNT_ID]: [legacyFilter] }),
-      'utf-8'
+      'utf-8',
     );
 
     const route = await import('@/app/api/mail/filters/route');
 
     await expect((await route.GET(list())).json()).resolves.toEqual([legacyFilter]);
-    const migrated = JSON.parse(await fs.readFile(filtersFile, 'utf-8'));
-    expect(migrated[ACCOUNT_ID]).toEqual([legacyFilter]);
+    await expect(fs.access(path.join(dataDir, 'filters.json'))).rejects.toThrow();
   });
 
-  it('fails instead of starting empty when the legacy file cannot be read', async () => {
-    // A directory at the legacy path makes the read fail with EISDIR.
+  it('starts empty and keeps an unreadable legacy path instead of crashing', async () => {
+    await fs.mkdir(path.dirname(legacyFiltersFile), { recursive: true });
     await fs.mkdir(legacyFiltersFile, { recursive: true });
 
     const route = await import('@/app/api/mail/filters/route');
 
-    expect((await route.GET(list())).status).toBe(500);
-    await expect(fs.readFile(filtersFile, 'utf-8')).rejects.toThrow(/ENOENT/);
+    expect((await route.GET(list())).status).toBe(200);
+    await expect(route.GET(list()).then((response) => response.json())).resolves.toEqual([]);
   });
 
-  it('fails instead of skipping a legacy file of the wrong shape', async () => {
+  it('keeps a legacy file of the wrong shape in place instead of importing it', async () => {
     await fs.mkdir(path.dirname(legacyFiltersFile), { recursive: true });
     await fs.writeFile(legacyFiltersFile, '[]', 'utf-8');
 
     const route = await import('@/app/api/mail/filters/route');
 
-    expect((await route.GET(list())).status).toBe(500);
-    await expect(fs.readFile(filtersFile, 'utf-8')).rejects.toThrow(/ENOENT/);
+    await expect((await route.GET(list())).json()).resolves.toEqual([]);
+    await expect(fs.readFile(legacyFiltersFile, 'utf-8')).resolves.toBe('[]');
   });
 });

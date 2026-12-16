@@ -6,7 +6,7 @@
  * message id cannot suppress each other's sorting.
  */
 
-import { fileVersion, readStorage, storageFilePath, withStorageLock, writeStorage } from '@/lib/storage';
+import { hasStorageSlot, readStorage, withStorageLock, writeStorage } from '@/lib/storage';
 
 const PROCESSED_MESSAGES_KEY_PREFIX = 'autoSortProcessedMessages';
 const MAX_PROCESSED_MESSAGES = 10_000;
@@ -72,7 +72,7 @@ async function readCacheWithLegacy(accountId: string): Promise<ProcessedMessages
     return stored;
   }
 
-  if ((await fileVersion(storageFilePath(processedMessagesKey(accountId)))) !== '') {
+  if (await hasStorageSlot(processedMessagesKey(accountId))) {
     return stored;
   }
 

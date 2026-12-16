@@ -2,15 +2,19 @@ FROM node:22-alpine AS base
 WORKDIR /app
 RUN apk add --no-cache libc6-compat
 
-COPY package*.json ./
-
-RUN --mount=type=cache,target=/root/.npm \
-    npm ci --prefer-offline --no-audit
-
 FROM base AS builder
 WORKDIR /app
 ENV NODE_ENV=production
 ENV NEXT_TELEMETRY_DISABLED=1
+
+# better-sqlite3 is a native module: keep the toolchain in the builder stage
+# only, so the clean runner image carries just the built addon.
+RUN apk add --no-cache python3 make g++
+
+COPY package*.json ./
+
+RUN --mount=type=cache,target=/root/.npm \
+    npm ci --include=dev --prefer-offline --no-audit
 
 COPY . .
 
@@ -37,9 +41,11 @@ COPY --from=builder --chown=nextjs:nodejs /app/.next/standalone ./
 COPY --from=builder --chown=nextjs:nodejs /app/.next/static ./.next/static
 COPY --from=builder --chown=nextjs:nodejs /app/public ./public
 COPY --from=builder --chown=nextjs:nodejs /app/dist ./dist
+# Next.js file tracing can miss the prebuilt native addon selected at runtime;
+# copy the whole package so both server.js and dist/scripts can load it.
+COPY --from=builder --chown=nextjs:nodejs /app/node_modules/better-sqlite3 ./node_modules/better-sqlite3
 
 RUN mkdir -p /app/data && \
-    touch /app/data/.settings.json && \
     chown -R nextjs:nodejs /app/data
 
 USER nextjs

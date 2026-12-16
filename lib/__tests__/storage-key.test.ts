@@ -32,8 +32,20 @@ describe('storage key validation', () => {
     await writeStorage(key, { msg1: ['important'] });
     const result = await readStorage<Record<string, string[]>>(key, {});
     expect(result).toEqual({ msg1: ['important'] });
-    const expectedPath = path.join(dataDir, 'messageLabels_user+home@example.org.json');
-    await expect(fs.readFile(expectedPath, 'utf-8')).resolves.toContain('important');
+  });
+
+  it('stores slots inside homemail.db and creates no JSON slot files', async () => {
+    const { readStorage, writeStorage } = await import('@/lib/storage');
+
+    await writeStorage('messageLabels:admin@rem.ru', { msg1: ['important'] });
+
+    const entries = await fs.readdir(dataDir);
+    expect(entries).toContain('homemail.db');
+    expect(entries.filter((entry) => entry.endsWith('.json'))).toEqual([]);
+    expect(entries.filter((entry) => entry.endsWith('.lock'))).toEqual([]);
+    await expect(readStorage('messageLabels:admin@rem.ru', null)).resolves.toEqual({
+      msg1: ['important'],
+    });
   });
 
   it('rejects keys containing a path traversal sequence', async () => {
@@ -60,15 +72,5 @@ describe('storage key validation', () => {
     await expect(writeStorage('messageLabels:foo/bar', {})).rejects.toThrow(
       'Invalid storage key'
     );
-  });
-
-  it('preserves the pre-existing filename scheme for keys with only colons', async () => {
-    const { readStorage, writeStorage } = await import('@/lib/storage');
-    await writeStorage('messageLabels:admin@rem.ru', { msg1: ['important'] });
-    const expectedPath = path.join(dataDir, 'messageLabels_admin@rem.ru.json');
-    const raw = await fs.readFile(expectedPath, 'utf-8');
-    expect(JSON.parse(raw)).toEqual({ msg1: ['important'] });
-    const result = await readStorage<Record<string, string[]>>('messageLabels:admin@rem.ru', {});
-    expect(result).toEqual({ msg1: ['important'] });
   });
 });
