@@ -856,7 +856,8 @@
       "topSenders": "Top senders",
       "noData": "No sender data is available.",
       "folders": "Folder statistics",
-      "unreadCount": "{count} unread"
+      "unreadCount": "{count} unread",
+      "totalsTruncated": "Activity totals cover only the newest messages of each folder."
     },
     "stalwart": {
       "heading": "Stalwart connection",

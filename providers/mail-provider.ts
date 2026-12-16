@@ -8,6 +8,7 @@ import type {
   Attachment,
   AttachmentHandle,
   MessageFilter,
+  MessageHeaderSummary,
   MessageSourceHandle,
   OutgoingAttachment,
   SavedDraft,
@@ -68,6 +69,8 @@ export interface MailProvider {
       q?: string;
       filter?: 'unread' | 'starred' | 'attachments';
       messageFilter?: MessageFilter;
+      /** Requests only sender and date, for counters that need nothing else. */
+      lightweight?: boolean;
     }
   ): Promise<{ messages: MessageListItem[]; nextCursor?: string }>;
   getMessage(accountId: string, messageId: string): Promise<MessageDetail | null>;
@@ -85,6 +88,17 @@ export interface MailProvider {
   // reconstructed from MessageDetail; the blob is resolved server-side
   // from the authenticated JMAP account, not accepted from the client.
   getMessageSource(accountId: string, messageId: string): Promise<MessageSourceHandle | null>;
+  /** Sources of several messages resolved together, keyed by message id. */
+  getMessageSources(
+    accountId: string,
+    messageIds: string[]
+  ): Promise<Map<string, MessageSourceHandle>>;
+  /** Selected headers of several messages, read without their bodies. */
+  getMessageHeaders(
+    accountId: string,
+    messageIds: string[],
+    headerNames: string[]
+  ): Promise<MessageHeaderSummary[]>;
   getThread(accountId: string, threadId: string, limit?: number): Promise<MessageThreadDetail | null>;
   updateMessageFlags(
     accountId: string,

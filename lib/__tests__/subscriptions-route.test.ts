@@ -5,13 +5,13 @@
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { NextRequest } from 'next/server';
-import type { MessageDetail } from '@/lib/types';
+import type { MessageHeaderSummary } from '@/lib/types';
 
 const mocks = vi.hoisted(() => ({
   getSession: vi.fn(),
   readStorage: vi.fn(),
   writeStorage: vi.fn(),
-  getMessage: vi.fn(),
+  getMessageHeaders: vi.fn(),
 }));
 
 vi.mock('@/lib/session', () => ({ getSession: mocks.getSession }));
@@ -21,7 +21,7 @@ vi.mock('@/lib/storage', () => ({
   withStorageLock: async (_keys: string | string[], fn: () => Promise<unknown>) => fn(),
 }));
 vi.mock('@/lib/get-provider', () => ({
-  getMailProviderForAccount: () => ({ getMessage: mocks.getMessage }),
+  getMailProviderForAccount: () => ({ getMessageHeaders: mocks.getMessageHeaders }),
 }));
 
 import { POST as unsubscribe, GET as listSubscriptions } from '@/app/api/subscriptions/route';
@@ -48,18 +48,13 @@ function post(path: string, body: Record<string, unknown>): NextRequest {
   });
 }
 
-function message(unsubscribeHeader?: string): MessageDetail {
+function message(unsubscribeHeader?: string, id = 'message-1'): MessageHeaderSummary {
   return {
-    id: 'message-1',
+    id,
     from: { email: 'news@example.test', name: 'News' },
-    to: [{ email: 'member@example.test' }],
-    subject: 'Weekly',
     date: new Date('2026-10-01T10:00:00Z'),
-    body: { text: 'hello' },
-    attachments: [],
-    flags: { unread: true, starred: false, important: false, hasAttachments: false },
     headers: unsubscribeHeader === undefined ? {} : { 'list-unsubscribe': unsubscribeHeader },
-  } as unknown as MessageDetail;
+  };
 }
 
 describe('subscriptions route', () => {
@@ -141,7 +136,7 @@ describe('subscription detect route', () => {
     mocks.getSession.mockResolvedValue({ accountId: 'owner@example.test' });
     mocks.readStorage.mockResolvedValue([]);
     mocks.writeStorage.mockResolvedValue(undefined);
-    mocks.getMessage.mockResolvedValue(message('<https://example.test/unsubscribe?id=1>'));
+    mocks.getMessageHeaders.mockResolvedValue([message('<https://example.test/unsubscribe?id=1>')]);
   });
 
   it('rejects an oversized messageIds batch', async () => {
@@ -150,11 +145,30 @@ describe('subscription detect route', () => {
     }));
 
     expect(response.status).toBe(400);
-    expect(mocks.getMessage).not.toHaveBeenCalled();
+    expect(mocks.getMessageHeaders).not.toHaveBeenCalled();
+  });
+
+  it('reads the unsubscribe headers of the whole batch in one provider call', async () => {
+    mocks.getMessageHeaders.mockResolvedValue([
+      message('<https://example.test/unsubscribe?id=1>', 'message-1'),
+      message(undefined, 'message-2'),
+    ]);
+
+    const response = await detect(post('/api/subscriptions/detect', {
+      messageIds: ['message-1', 'message-2', 'message-1'],
+    }));
+
+    expect(await response.json()).toMatchObject({ success: true, detected: 1, total: 1 });
+    expect(mocks.getMessageHeaders).toHaveBeenCalledTimes(1);
+    expect(mocks.getMessageHeaders).toHaveBeenCalledWith(
+      'owner@example.test',
+      ['message-1', 'message-2'],
+      ['List-Unsubscribe', 'List-Unsubscribe-Post']
+    );
   });
 
   it('drops unsubscribe headers that are not https', async () => {
-    mocks.getMessage.mockResolvedValue(message('<http://stalwart:8080/unsubscribe?id=1>'));
+    mocks.getMessageHeaders.mockResolvedValue([message('<http://stalwart:8080/unsubscribe?id=1>')]);
 
     await detect(post('/api/subscriptions/detect', { messageIds: ['message-1'] }));
 
@@ -181,7 +195,9 @@ describe('subscription detect route', () => {
   });
 
   it('stores a normalized absolute link', async () => {
-    mocks.getMessage.mockResolvedValue(message('<https://Example.TEST/Unsubscribe?id=1>'));
+    mocks.getMessageHeaders.mockResolvedValue([
+      message('<https://Example.TEST/Unsubscribe?id=1>'),
+    ]);
 
     await detect(post('/api/subscriptions/detect', { messageIds: ['message-1'] }));
 
@@ -190,7 +206,7 @@ describe('subscription detect route', () => {
   });
 
   it('ignores senders whose message carries no List-Unsubscribe header', async () => {
-    mocks.getMessage.mockResolvedValue(message());
+    mocks.getMessageHeaders.mockResolvedValue([message()]);
 
     const response = await detect(post('/api/subscriptions/detect', { messageIds: ['message-1'] }));
 
@@ -206,7 +222,7 @@ describe('subscription detect route', () => {
     mocks.writeStorage.mockImplementation(async (key: string, value: unknown) => {
       stored[key] = structuredClone(value);
     });
-    mocks.getMessage.mockResolvedValue(message('<https://example.test/unsubscribe?id=1>'));
+    mocks.getMessageHeaders.mockResolvedValue([message('<https://example.test/unsubscribe?id=1>')]);
 
     await detect(post('/api/subscriptions/detect', { messageIds: ['message-1'] }));
     const second = await detect(post('/api/subscriptions/detect', { messageIds: ['message-1'] }));
@@ -217,7 +233,7 @@ describe('subscription detect route', () => {
   });
 
   it('answers with 401 requiresOAuth when the token expired', async () => {
-    mocks.getMessage.mockRejectedValue(new OAuthReauthorizationRequiredError());
+    mocks.getMessageHeaders.mockRejectedValue(new OAuthReauthorizationRequiredError());
 
     const response = await detect(post('/api/subscriptions/detect', { messageIds: ['message-1'] }));
 

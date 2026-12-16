@@ -183,10 +183,11 @@ export async function POST(request: NextRequest) {
     const data = exportSchema.parse(body);
 
     const provider = getMailProviderForAccount(session.accountId);
+    const sources = await provider.getMessageSources(session.accountId, data.messageIds);
 
     if (data.format === 'eml') {
       const [messageId] = data.messageIds;
-      const source = await provider.getMessageSource(session.accountId, messageId);
+      const source = sources.get(messageId);
 
       if (!source) {
         return NextResponse.json({ error: 'Message not found' }, { status: 404 });
@@ -211,7 +212,7 @@ export async function POST(request: NextRequest) {
     const entries: Array<{ name: string; source: MessageSourceHandle }> = [];
 
     for (const messageId of data.messageIds) {
-      const source = await provider.getMessageSource(session.accountId, messageId);
+      const source = sources.get(messageId);
       if (!source) continue;
       entries.push({ name: exportFileName(source.diagnostics.subject, messageId, names), source });
     }

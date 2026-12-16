@@ -9,6 +9,7 @@
 
 import { describe, expect, it, vi } from 'vitest';
 import { StalwartJMAPProvider } from '@/providers/stalwart-jmap/stalwart-provider';
+import { UnsupportedFilterError } from '@/providers/stalwart-jmap/jmap-client';
 
 const SESSION = {
   primaryAccounts: { mail: 'jmap-account' },
@@ -62,19 +63,17 @@ describe('StalwartJMAPProvider listing with a client-side quick filter', () => {
     const emails = Array.from({ length: 120 }, (_, index) => email(`message-${index + 1}`, index % 2 === 0));
     const unreadIds = emails.filter((item) => item.keywords.$seen !== true).map((item) => item.id);
 
-    const queryEmails = vi.fn().mockImplementation(async (_mailboxId: string, options: any) => {
-      // The server returns nothing for the quick filter, which starts the scan.
-      if (options.filter.notKeyword) {
-        return { ids: [], position: 0, total: 0 };
-      }
-      return { ids: emails.map((item) => item.id), position: 0, total: emails.length };
-    });
+    const listEmails = vi.fn().mockRejectedValue(new UnsupportedFilterError('not supported'));
+    const queryEmails = vi
+      .fn()
+      .mockResolvedValue({ ids: emails.map((item) => item.id), position: 0, total: emails.length });
     const getEmails = vi.fn().mockImplementation(async (ids: string[]) => {
       const byId = new Map(emails.map((item) => [item.id, item]));
       return ids.map((id) => byId.get(id));
     });
     const provider = providerWithClient({
       getSession: vi.fn().mockResolvedValue(SESSION),
+      listEmails,
       queryEmails,
       getEmails,
     });
@@ -83,6 +82,9 @@ describe('StalwartJMAPProvider listing with a client-side quick filter', () => {
       limit: 50,
       filter: 'unread',
     });
+
+    // The server refused the filter, which is what starts the scan.
+    expect(listEmails.mock.calls[0][1].filter).toEqual({ inMailbox: 'inbox-1', notKeyword: '$seen' });
 
     expect(firstPage.messages.map((message) => message.id)).toEqual(unreadIds.slice(0, 50));
     expect(firstPage.nextCursor).toBeDefined();
@@ -99,20 +101,22 @@ describe('StalwartJMAPProvider listing with a client-side quick filter', () => {
     expect(secondPage.nextCursor).toBeUndefined();
 
     // The next page rescans the mailbox instead of trusting the server filter,
-    // which returned nothing at all.
+    // which the server refused.
     const laterFilters = queryEmails.mock.calls
       .slice(serverQueriesAfterFirstPage)
       .map((call) => call[1].filter);
     expect(laterFilters.every((filter) => filter.notKeyword === undefined)).toBe(true);
+    expect(listEmails).toHaveBeenCalledTimes(1);
   });
 
   it('collects exactly the ids the listing pages through', async () => {
     const emails = Array.from({ length: 120 }, (_, index) => email(`message-${index + 1}`, index % 2 === 0));
     const unreadIds = emails.filter((item) => item.keywords.$seen !== true).map((item) => item.id);
 
+    const listEmails = vi.fn().mockRejectedValue(new UnsupportedFilterError('not supported'));
     const queryEmails = vi.fn().mockImplementation(async (_mailboxId: string, options: any) => {
-      if (options.filter.notKeyword) {
-        return { ids: [], position: 0, total: 0 };
+      if (options.filter?.notKeyword) {
+        throw new UnsupportedFilterError('not supported');
       }
       return { ids: emails.map((item) => item.id), position: 0, total: emails.length };
     });
@@ -122,6 +126,7 @@ describe('StalwartJMAPProvider listing with a client-side quick filter', () => {
     });
     const provider = providerWithClient({
       getSession: vi.fn().mockResolvedValue(SESSION),
+      listEmails,
       queryEmails,
       getEmails,
     });
@@ -148,10 +153,11 @@ describe('StalwartJMAPProvider listing with a client-side quick filter', () => {
 
 describe('StalwartJMAPProvider filtering with search text and a quick filter', () => {
   it('keeps the search text next to the quick filter', async () => {
-    const queryEmails = vi.fn().mockResolvedValue({ ids: [], position: 0, total: 0 });
+    const listEmails = vi.fn().mockResolvedValue({ ids: [], position: 0, emails: [] });
     const provider = providerWithClient({
       getSession: vi.fn().mockResolvedValue(SESSION),
-      queryEmails,
+      listEmails,
+      queryEmails: vi.fn(),
       getEmails: vi.fn().mockResolvedValue([]),
     });
 
@@ -160,7 +166,7 @@ describe('StalwartJMAPProvider filtering with search text and a quick filter', (
       messageFilter: { quickFilter: 'unread' },
     });
 
-    expect(queryEmails.mock.calls[0]![1].filter).toEqual({
+    expect(listEmails.mock.calls[0]![1].filter).toEqual({
       operator: 'AND',
       conditions: [
         { inMailbox: 'inbox-1', notKeyword: '$seen' },
@@ -177,13 +183,15 @@ describe('StalwartJMAPProvider filtering with search text and a quick filter', (
     });
 
     // The empty answer is final: widening would hand unrelated messages over.
-    expect(queryEmails).toHaveBeenCalledTimes(1);
+    expect(listEmails).toHaveBeenCalledTimes(1);
   });
 
   it('sends the same filter for the listing and for a select-all', async () => {
+    const listEmails = vi.fn().mockResolvedValue({ ids: [], position: 0, emails: [] });
     const queryEmails = vi.fn().mockResolvedValue({ ids: [], position: 0, total: 0 });
     const provider = providerWithClient({
       getSession: vi.fn().mockResolvedValue(SESSION),
+      listEmails,
       queryEmails,
       getEmails: vi.fn().mockResolvedValue([]),
     });
@@ -196,6 +204,6 @@ describe('StalwartJMAPProvider filtering with search text and a quick filter', (
     await provider.getMessages('account-1', 'inbox-1', options);
     await provider.getMessageIds('account-1', 'inbox-1', options);
 
-    expect(queryEmails.mock.calls[0]![1].filter).toEqual(queryEmails.mock.calls[1]![1].filter);
+    expect(listEmails.mock.calls[0]![1].filter).toEqual(queryEmails.mock.calls[0]![1].filter);
   });
 });

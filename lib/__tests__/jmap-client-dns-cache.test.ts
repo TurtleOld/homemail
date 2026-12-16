@@ -5,7 +5,7 @@
  * entry per downloaded blob for the life of the process.
  */
 
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 const dnsMocks = vi.hoisted(() => ({ resolve4: vi.fn(), lookup: vi.fn() }));
 
@@ -34,6 +34,9 @@ async function resolveUrlToIp(client: JMAPClient, url: string): Promise<string> 
 }
 
 describe('JMAP client DNS cache', () => {
+  afterEach(() => {
+    vi.resetAllMocks();
+  });
   it('resolves a server once, however many files it serves', async () => {
     dnsMocks.resolve4.mockImplementation(
       (_hostname: string, callback: (error: Error | null, addresses: string[]) => void) =>
@@ -69,5 +72,54 @@ describe('JMAP client DNS cache', () => {
     );
     expect(dnsMocks.resolve4).toHaveBeenCalledTimes(1);
     expect(dnsMocks.lookup).not.toHaveBeenCalled();
+  });
+
+  it('discovers a session without a debug DNS lookup', async () => {
+    dnsMocks.resolve4.mockImplementation(
+      (_hostname: string, callback: (error: Error | null, addresses: string[]) => void) =>
+        callback(null, ['172.17.0.5'])
+    );
+    dnsMocks.lookup.mockImplementation(
+      (
+        _hostname: string,
+        _options: unknown,
+        callback: (
+          error: Error | null,
+          addresses: Array<{ address: string; family: number }>
+        ) => void
+      ) => callback(null, [{ address: '172.17.0.5', family: 4 }])
+    );
+    const session = {
+      apiUrl: 'http://stalwart:8080/jmap',
+      downloadUrl: 'http://stalwart:8080/jmap/download/{accountId}/{blobId}/{name}',
+      uploadUrl: 'http://stalwart:8080/jmap/upload/{accountId}/',
+      accounts: {
+        'session-account': {
+          id: 'session-account',
+          name: 'owner@example.test',
+          isPersonal: true,
+          isReadOnly: false,
+          accountCapabilities: {},
+        },
+      },
+      capabilities: {},
+    };
+    const fetchMock = vi.fn(async (url: string | URL) =>
+      String(url).includes('/jmap/session')
+        ? new Response(JSON.stringify(session), { status: 200 })
+        : new Response('', { status: 404 })
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    try {
+      const client = new JMAPClient('http://stalwart:8080', 'token', 'session-account');
+      const discovered = await client.getSession();
+
+      expect(discovered.apiUrl).toBe('http://stalwart:8080/jmap');
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(dnsMocks.lookup).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

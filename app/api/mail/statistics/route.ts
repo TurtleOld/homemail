@@ -1,8 +1,11 @@
-import { NextResponse } from 'next/server';
+import { NextRequest, NextResponse } from 'next/server';
 import { getSession } from '@/lib/session';
 import { getMailProviderForAccount } from '@/lib/get-provider';
 import { readStorage } from '@/lib/storage';
 import { logger } from '@/lib/logger';
+import { checkRateLimit } from '@/lib/rate-limit';
+import { getClientIp } from '@/lib/client-ip';
+import { readStatisticsCache, writeStatisticsCache } from '@/lib/statistics-cache';
 import { oauthReauthorizationResponse } from '@/lib/mail-route-errors';
 import type { MessageFilter, MessageListItem } from '@/lib/types';
 import type { MailProvider } from '@/providers/mail-provider';
@@ -10,7 +13,21 @@ import type { MailProvider } from '@/providers/mail-provider';
 const DAY_MS = 24 * 60 * 60 * 1000;
 const CHART_DAYS = 30;
 const PAGE_SIZE = 500;
-const MAX_PAGES = 40;
+// The chart only needs a sample of the period: four pages bound one folder to
+// two thousand messages instead of walking a busy mailbox page by page.
+const MAX_PAGES = 4;
+
+interface StatisticsBody {
+  totalMessages: number;
+  totalUnread: number;
+  totalSent: number;
+  totalDrafts: number;
+  messagesByDay: Array<{ date: string; incoming: number; outgoing: number }>;
+  topSenders: Array<{ email: string; count: number }>;
+  labelStats: Record<string, number>;
+  truncated: boolean;
+  folderStats: Array<{ id: string; name: string; role: string; unreadCount: number }>;
+}
 
 /**
  * Reads every message matching a filter across all result pages.
@@ -41,6 +58,7 @@ async function collectPeriodMessages(
       limit: PAGE_SIZE,
       cursor,
       messageFilter,
+      lightweight: true,
     });
     messages.push(...result.messages);
 
@@ -60,11 +78,25 @@ async function collectPeriodMessages(
   return { messages, truncated: true };
 }
 
-export async function GET() {
+export async function GET(request: NextRequest) {
   const session = await getSession();
 
   if (!session) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  }
+
+  const clientIp = getClientIp(request);
+  const rateLimit = checkRateLimit(`${session.accountId}:${clientIp}`, 'statistics', request, clientIp);
+  if (!rateLimit.allowed) {
+    return NextResponse.json(
+      { error: 'Too many requests', resetAt: rateLimit.resetAt },
+      { status: 429 }
+    );
+  }
+
+  const cached = readStatisticsCache<StatisticsBody>(session.accountId);
+  if (cached) {
+    return NextResponse.json(cached);
   }
 
   try {
@@ -149,7 +181,7 @@ export async function GET() {
       labelStats[label.id] = Object.values(messageLabels).filter((ids) => ids.includes(label.id)).length;
     });
 
-    return NextResponse.json({
+    const body: StatisticsBody = {
       totalMessages,
       totalUnread,
       totalSent,
@@ -166,7 +198,10 @@ export async function GET() {
         role: f.role,
         unreadCount: f.unreadCount,
       })),
-    });
+    };
+    writeStatisticsCache(session.accountId, body);
+
+    return NextResponse.json(body);
   } catch (error) {
     const reauthorization = oauthReauthorizationResponse(error);
     if (reauthorization) {

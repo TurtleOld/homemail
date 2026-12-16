@@ -3,6 +3,7 @@
 import { useState } from 'react';
 import { useTranslations } from 'next-intl';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
+import { Virtuoso } from 'react-virtuoso';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { toast } from 'sonner';
@@ -513,12 +514,13 @@ export function ContactsManager() {
         {!isLoading && !error && filteredContacts.length === 0 && <SettingsSectionEmpty>{searchQuery ? t('notFound') : t('empty')}</SettingsSectionEmpty>}
 
         {!isLoading && !error && filteredContacts.length > 0 && (
-          <div className="space-y-2">
-            {filteredContacts.map((contact) => (
-              <div
-                key={contact.id}
-                className="flex items-center justify-between rounded-md border bg-card p-3"
-              >
+          <div className="h-[60vh] min-h-[320px]">
+            <Virtuoso
+              style={{ height: '100%' }}
+              data={filteredContacts}
+              computeItemKey={(_index, contact) => contact.id}
+              itemContent={(_index, contact) => (
+              <div className="mb-2 flex items-center justify-between rounded-md border bg-card p-3">
                 <div className="flex-1 min-w-0">
                   <div className="flex items-center gap-2">
                     {contact.name ? (
@@ -583,7 +585,8 @@ export function ContactsManager() {
                   </Button>
                 </div>
               </div>
-            ))}
+              )}
+            />
           </div>
         )}
       </div>

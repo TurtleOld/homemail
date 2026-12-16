@@ -18,15 +18,17 @@ export function useDebounce<T>(value: T, delay: number): T {
   return debouncedValue;
 }
 
-export function useLocaleSettings() {
+export type LocaleSettings = {
+  language?: 'ru' | 'en';
+  dateFormat?: 'DD.MM.YYYY' | 'MM/DD/YYYY' | 'YYYY-MM-DD';
+  timeFormat?: '24h' | '12h';
+  timezone?: string;
+};
+
+export function useLocaleSettings(): LocaleSettings {
   const activeLocale = useLocale();
   const { data: settings } = useQuery<{
-    locale?: {
-      language?: 'ru' | 'en';
-      dateFormat?: 'DD.MM.YYYY' | 'MM/DD/YYYY' | 'YYYY-MM-DD';
-      timeFormat?: '24h' | '12h';
-      timezone?: string;
-    };
+    locale?: LocaleSettings;
   }>({
     queryKey: ['settings'],
     queryFn: async () => {

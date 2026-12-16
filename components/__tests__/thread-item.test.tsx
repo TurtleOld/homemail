@@ -19,9 +19,12 @@ vi.mock('next-intl', () => ({
   },
 }));
 
-vi.mock('@/lib/hooks', () => ({
-  useLocaleSettings: () => ({ language: 'en', dateFormat: 'MM/DD/YYYY', timeFormat: '24h', timezone: 'UTC' }),
-}));
+const localeSettings = {
+  language: 'en' as const,
+  dateFormat: 'MM/DD/YYYY' as const,
+  timeFormat: '24h' as const,
+  timezone: 'UTC',
+};
 
 const latestMessage: MessageListItem = {
   id: 'message-2',
@@ -71,6 +74,8 @@ describe('ThreadItem drag-and-drop', () => {
         onMessageClick={vi.fn()}
         getMessageHref={(message) => `/en/mail/messages/${message.id}?folder=inbox`}
         onDragStart={onDragStart}
+        localeSettings={localeSettings}
+        labels={[]}
       />
     );
 
@@ -96,6 +101,8 @@ describe('ThreadItem drag-and-drop', () => {
         onSelect={vi.fn()}
         onMessageClick={vi.fn()}
         getMessageHref={(message) => `/en/mail/messages/${message.id}`}
+        localeSettings={localeSettings}
+        labels={[]}
       />
     );
 

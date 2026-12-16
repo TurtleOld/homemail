@@ -91,6 +91,28 @@ export function formatExactDateTime(
   return `${part('day')}-${part('month')}-${part('year')} ${part('hour')}:${part('minute')}:${part('second')}`;
 }
 
+/**
+ * Formats a `YYYY-MM-DD` day key as a short localized date.
+ *
+ * The key names a calendar day, not an instant: building the date from its
+ * parts keeps it on that day in time zones west of UTC, where parsing the key
+ * as UTC midnight would format the day before.
+ *
+ * Args:
+ *   dateKey: Calendar day in `YYYY-MM-DD` form.
+ *   locale: Locale to format the day in.
+ *
+ * Returns:
+ *   The localized day and short month.
+ */
+export function formatDayKey(dateKey: string, locale: string): string {
+  const [year, month, day] = dateKey.split('-').map(Number);
+  return new Date(year!, month! - 1, day!).toLocaleDateString(locale, {
+    day: 'numeric',
+    month: 'short',
+  });
+}
+
 export function validateEmail(email: string): boolean {
   const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
   const nameEmailRegex = /^(.+?)\s*<([^\s@]+@[^\s@]+\.[^\s@]+)>$/;

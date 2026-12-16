@@ -10,6 +10,7 @@ import {
   SettingsSectionLoading,
 } from '@/components/settings/settings-section-state';
 import { getLocalizedFolderName } from '@/lib/folder-name';
+import { formatDayKey } from '@/lib/utils';
 import type { FolderRole } from '@/lib/types';
 
 interface StatisticsData {
@@ -67,6 +68,12 @@ export function StatisticsDashboard() {
     <section className="space-y-7">
       <SettingsSectionHeader title={t('heading')} description={t('description')} />
 
+      {data.truncated && (
+        <p className="text-xs text-muted-foreground" role="status">
+          {t('totalsTruncated')}
+        </p>
+      )}
+
       <div className="grid grid-cols-2 border-l border-t border-border max-sm:grid-cols-1">
         {metrics.map(({ label, value, help, icon: Icon }) => (
           <div key={label} className="border-b border-r border-border p-4">
@@ -94,7 +101,7 @@ export function StatisticsDashboard() {
               <tbody>
                 {data.messagesByDay.slice(-7).map((day) => (
                   <tr key={day.date} className="border-t border-border">
-                    <td className="px-3 py-2">{new Date(day.date).toLocaleDateString(locale, { day: 'numeric', month: 'short' })}</td>
+                    <td className="px-3 py-2">{formatDayKey(day.date, locale)}</td>
                     <td className="px-3 py-2 text-right tabular-nums">{day.incoming}</td>
                     <td className="px-3 py-2 text-right tabular-nums">{day.outgoing}</td>
                   </tr>

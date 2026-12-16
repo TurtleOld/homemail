@@ -18,6 +18,7 @@ const mocks = vi.hoisted(() => ({
   getFolders: vi.fn(),
   bulkUpdateMessages: vi.fn(),
   getMessageSource: vi.fn(),
+  getMessageSources: vi.fn(),
   getSieveScripts: vi.fn(),
   saveDraft: vi.fn(),
   updateFolder: vi.fn(),
@@ -114,6 +115,7 @@ describe('mail routes and a grant that needs a new authorization', () => {
       getAccountMessageTotal: vi.fn().mockResolvedValue(0),
       bulkUpdateMessages: mocks.bulkUpdateMessages,
       getMessageSource: mocks.getMessageSource,
+      getMessageSources: mocks.getMessageSources,
       getSieveScripts: mocks.getSieveScripts,
       saveDraft: mocks.saveDraft,
       updateFolder: mocks.updateFolder,
@@ -164,7 +166,7 @@ describe('mail routes and a grant that needs a new authorization', () => {
   it('answers statistics with 401', async () => {
     mocks.getFolders.mockRejectedValue(new OAuthReauthorizationRequiredError());
 
-    const response = await getStatistics();
+    const response = await getStatistics(request('/api/mail/statistics'));
 
     expect(response.status).toBe(401);
     expect(await response.json()).toEqual(REAUTHORIZE);
@@ -173,7 +175,7 @@ describe('mail routes and a grant that needs a new authorization', () => {
   it('keeps answering a statistics failure with 500', async () => {
     mocks.getFolders.mockRejectedValue(new Error('jmap exploded'));
 
-    const response = await getStatistics();
+    const response = await getStatistics(request('/api/mail/statistics'));
 
     expect(response.status).toBe(500);
   });
@@ -200,7 +202,7 @@ describe('mail routes and a grant that needs a new authorization', () => {
   });
 
   it('answers a bulk export with 401', async () => {
-    mocks.getMessageSource.mockRejectedValue(new OAuthReauthorizationRequiredError());
+    mocks.getMessageSources.mockRejectedValue(new OAuthReauthorizationRequiredError());
 
     const response = await bulkExport(
       request('/api/mail/messages/bulk/export', { messageIds: ['message-1'] })
@@ -211,7 +213,7 @@ describe('mail routes and a grant that needs a new authorization', () => {
   });
 
   it('keeps answering a bulk export failure with 500', async () => {
-    mocks.getMessageSource.mockRejectedValue(new Error('jmap exploded'));
+    mocks.getMessageSources.mockRejectedValue(new Error('jmap exploded'));
 
     const response = await bulkExport(
       request('/api/mail/messages/bulk/export', { messageIds: ['message-1'] })

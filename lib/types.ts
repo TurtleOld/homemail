@@ -150,6 +150,14 @@ export type MessageSourceHandle = {
   openStream(): Promise<ReadableStream<Uint8Array>>;
 };
 
+/** Selected headers of one message, read without its body. */
+export type MessageHeaderSummary = {
+  id: string;
+  from: { email: string; name?: string };
+  date: Date;
+  headers: Record<string, string>;
+};
+
 export type Attachment = {
   id: string;
   filename: string;

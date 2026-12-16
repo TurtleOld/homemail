@@ -32,13 +32,13 @@ const FILTER_GROUP = {
 };
 
 /**
- * Builds a provider whose JMAP client records email queries.
+ * Builds a provider whose JMAP client records listing queries.
  *
  * Returns:
- *   The provider plus the mock recording `Email/query` calls.
+ *   The provider plus the mock recording the query-with-get listing calls.
  */
 function providerWithQueryMock() {
-  const queryEmails = vi.fn().mockResolvedValue({ ids: [], position: 0, total: 0 });
+  const listEmails = vi.fn().mockResolvedValue({ ids: [], position: 0, emails: [] });
   const provider = new StalwartJMAPProvider();
   (provider as unknown as { getClient: () => Promise<unknown> }).getClient = vi
     .fn()
@@ -47,10 +47,10 @@ function providerWithQueryMock() {
       getMailboxes: vi.fn().mockResolvedValue([
         { id: 'mailbox-inbox', name: 'Inbox', role: 'inbox' },
       ]),
-      queryEmails,
+      listEmails,
       getEmails: vi.fn().mockResolvedValue([]),
     });
-  return { provider, queryEmails };
+  return { provider, listEmails };
 }
 
 describe('/api/mail/messages structured query', () => {
@@ -61,7 +61,7 @@ describe('/api/mail/messages structured query', () => {
   });
 
   it('sends the body filter without the operator text as a second search', async () => {
-    const { provider, queryEmails } = providerWithQueryMock();
+    const { provider, listEmails } = providerWithQueryMock();
     mocks.getProvider.mockReturnValue(provider);
     const messageFilter = JSON.stringify({ filterGroup: FILTER_GROUP });
 
@@ -74,8 +74,8 @@ describe('/api/mail/messages structured query', () => {
     );
 
     expect(response.status).toBe(200);
-    expect(queryEmails).toHaveBeenCalledTimes(1);
-    expect(queryEmails.mock.calls[0][1].filter).toEqual({
+    expect(listEmails).toHaveBeenCalledTimes(1);
+    expect(listEmails.mock.calls[0][1].filter).toEqual({
       body: 'invoice',
       inMailbox: 'mailbox-inbox',
     });

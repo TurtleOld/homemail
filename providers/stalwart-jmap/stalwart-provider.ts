@@ -17,6 +17,7 @@ import type {
   AttachmentHandle,
   MessageSourceHandle,
   MessageSourceDiagnostics,
+  MessageHeaderSummary,
   SourceAuthResult,
   SourceAuthStatus,
   OutgoingAttachment,
@@ -24,7 +25,12 @@ import type {
 } from '@/lib/types';
 import { draftAttachmentsFromMessage } from '@/lib/draft-attachments';
 import { logger } from '@/lib/logger';
-import { JMAPClient, type JMAPBodyPart, type JMAPEmail } from './jmap-client';
+import {
+  JMAPClient,
+  UnsupportedFilterError,
+  type JMAPBodyPart,
+  type JMAPEmail,
+} from './jmap-client';
 import { resolveActualAccountId } from '@/lib/jmap-account-id';
 import {
   andFilters,
@@ -832,6 +838,78 @@ function listUnsubscribeHeaders(email: Record<string, unknown>): Record<string, 
 }
 
 /**
+ * Builds the source handle of one message from its Email/get object.
+ *
+ * The handle resolves the blob lazily: reading the diagnostics of a selection
+ * must not download the messages themselves.
+ *
+ * Args:
+ *   client: JMAP client of the account.
+ *   actualAccountId: JMAP account that owns the message.
+ *   email: Email object as the server returned it.
+ *   trustedAuthServIds: Hosts allowed to author Authentication-Results.
+ *
+ * Returns:
+ *   The source handle, or null when the server reported no blob for the message.
+ */
+function buildMessageSourceHandle(
+  client: JMAPClient,
+  actualAccountId: string,
+  email: JMAPEmail & Record<string, any>,
+  trustedAuthServIds: string[]
+): MessageSourceHandle | null {
+  // email.blobId (RFC 8621 §4.1.1), not bodyStructure.blobId — a
+  // multipart container has no raw content blob of its own.
+  const blobId: string | undefined = email.blobId;
+  if (!blobId) {
+    return null;
+  }
+
+  const messageId = email.id;
+  const size: number = typeof email.size === 'number' ? email.size : 0;
+  const from = email.from?.[0] || { email: 'unknown' };
+  const rawAuthResultsHeader = topHeaderValue(email['header:Authentication-Results:asText:all']);
+  const authHeaderRejected =
+    rawAuthResultsHeader.length > 0 &&
+    !isTrustedAuthServId(rawAuthResultsHeader, trustedAuthServIds);
+  const authResultsHeader = authHeaderRejected
+    ? ''
+    : trustedAuthResultsHeader(rawAuthResultsHeader, trustedAuthServIds);
+  const receivedSpfHeader = topHeaderValue(email['header:Received-SPF:asText:all']);
+  const dkimSignatureHeader = topHeaderValue(email['header:DKIM-Signature:asText:all']);
+  const messageIdHeader: string | undefined =
+    typeof email['header:Message-ID:asText'] === 'string'
+      ? email['header:Message-ID:asText'].trim() || undefined
+      : undefined;
+
+  const diagnostics: MessageSourceDiagnostics = {
+    from: { email: from.email, name: from.name },
+    to: (email.to || []).map((t: any) => ({ email: t.email, name: t.name })),
+    cc: email.cc?.map((c: any) => ({ email: c.email, name: c.name })),
+    subject: email.subject || '',
+    messageId: messageIdHeader,
+    spf: parseSpfResult(authResultsHeader, receivedSpfHeader, !authHeaderRejected),
+    dkim: parseDkimResult(authResultsHeader, dkimSignatureHeader),
+    dmarc: parseDmarcResult(authResultsHeader),
+  };
+
+  return {
+    size,
+    diagnostics,
+    openStream: async () => {
+      const response = await client.downloadBlob(blobId, actualAccountId, {
+        name: `${messageId}.eml`,
+        type: 'message/rfc822',
+      });
+      if (!response.ok || !response.body) {
+        throw new Error(`Failed to download message source: ${response.statusText}`);
+      }
+      return response.body;
+    },
+  };
+}
+
+/**
  * Raised when the draft a save would replace no longer exists.
  *
  * Another window replaced or deleted it, so storing this save would leave a
@@ -1003,33 +1081,9 @@ function findMailboxForFolder<T extends { id: string; role?: string | null }>(
   );
 }
 
-/**
- * Resolves a system folder role to the mailbox id of the account.
- *
- * Stalwart 0.16 reports opaque mailbox ids, so a request naming a system
- * folder by its role has to be mapped to the real mailbox before any query
- * or update reaches the server.
- *
- * Args:
- *   client: JMAP client of the account.
- *   accountId: JMAP account whose mailboxes are searched.
- *   folderId: Concrete mailbox id or a system folder role.
- *
- * Returns:
- *   The mailbox id of the matching folder, or the input when nothing matches.
- */
-async function resolveMailboxId(
-  client: JMAPClient,
-  accountId: string,
-  folderId: string
-): Promise<string> {
-  if (!SYSTEM_FOLDER_ROLE_IDS.has(folderId)) {
-    return folderId;
-  }
-
-  const mailboxes = await client.getMailboxes(accountId);
-  return findMailboxForFolder(mailboxes, folderId)?.id ?? folderId;
-}
+// A role mapping only changes when a folder is renamed or recreated, so keeping
+// it turns a listing of a system folder into one request instead of two.
+const MAILBOX_ROLE_CACHE_TTL_MS = 5 * 60 * 1000;
 
 const MESSAGE_ID_PAGE_SIZE = 500;
 const MESSAGE_ID_QUERY_LIMIT = 10_000;
@@ -1038,6 +1092,48 @@ const MESSAGE_ID_QUERY_LIMIT = 10_000;
 const MESSAGE_ID_SCAN_LIMIT = 50_000;
 const QUICK_FILTER_SCAN_LIMIT = 1000;
 const QUICK_FILTER_KEYS = new Set(['inMailbox', 'hasKeyword', 'notKeyword', 'hasAttachment']);
+const LISTING_PROPERTIES = [
+  'id',
+  'threadId',
+  'from',
+  'to',
+  'subject',
+  'receivedAt',
+  'preview',
+  'hasAttachment',
+  'size',
+  'keywords',
+  'bodyStructure',
+];
+// A counter needs nothing but who sent a message and when it arrived.
+const COUNTER_PROPERTIES = ['id', 'from', 'receivedAt'];
+
+/**
+ * Tells whether a quick filter alone may be reapplied on the client.
+ *
+ * Only a filter that names nothing but the quick-filter predicates can be
+ * rebuilt here: dropping any other predicate would widen the result to messages
+ * the caller never asked for. A conjunction is checked server-side, and with
+ * search terms present a local scan would return messages they exclude.
+ *
+ * Args:
+ *   cleanFilter: Filter sent to the server.
+ *   quickFilter: Named quick filter of the listing, when there is one.
+ *
+ * Returns:
+ *   True when the whole filter can be evaluated locally.
+ */
+function isQuickFilterOnly(cleanFilter: JMAPFilter, quickFilter?: string): boolean {
+  const conditions = collectFilterConditions(cleanFilter);
+  return (
+    !isFilterOperator(cleanFilter) &&
+    Object.keys(conditions).every((key) => QUICK_FILTER_KEYS.has(key)) &&
+    (conditions.hasAttachment !== undefined ||
+      conditions.hasKeyword !== undefined ||
+      conditions.notKeyword !== undefined ||
+      quickFilter !== undefined)
+  );
+}
 
 /**
  * Builds the JMAP filter for one folder listing.
@@ -1164,6 +1260,8 @@ function withTokenRefreshRetry(oauthClient: OAuthJMAPClient, client: JMAPClient)
 }
 
 export class StalwartJMAPProvider implements MailProvider {
+  private readonly mailboxRoleCache = new Map<string, { mailboxId: string; expiresAt: number }>();
+
   /**
    * Build the OAuth client for an account.
    *
@@ -1395,6 +1493,8 @@ export class StalwartJMAPProvider implements MailProvider {
         return [];
       }
 
+      this.rememberMailboxRoles(actualAccountId, mailboxes);
+
       return mailboxes.map((mb) => {
         let role: Folder['role'] = 'custom';
         if (mb.role) {
@@ -1430,6 +1530,71 @@ export class StalwartJMAPProvider implements MailProvider {
     }
   }
 
+  /**
+   * Remembers the mailbox each system role names.
+   *
+   * The folder list is what a mailbox view loads first, so the mapping it
+   * already carries saves the lookup the first listing would otherwise make.
+   *
+   * Args:
+   *   accountId: JMAP account that owns the mailboxes.
+   *   mailboxes: Mailboxes as the server reported them.
+   */
+  private rememberMailboxRoles(
+    accountId: string,
+    mailboxes: Array<{ id: string; role?: string | null }>
+  ): void {
+    const expiresAt = Date.now() + MAILBOX_ROLE_CACHE_TTL_MS;
+    for (const mailbox of mailboxes) {
+      if (!mailbox.role) continue;
+      // Stalwart names the spam mailbox role "junk"; the app addresses it as
+      // "spam", so both spellings share the entry.
+      const role = mailbox.role === 'junk' ? 'spam' : mailbox.role;
+      if (!SYSTEM_FOLDER_ROLE_IDS.has(role)) continue;
+      this.mailboxRoleCache.set(`${accountId}:${role}`, { mailboxId: mailbox.id, expiresAt });
+    }
+  }
+
+  /**
+   * Resolves a system folder role to its mailbox id, remembering the result.
+   *
+   * Args:
+   *   client: JMAP client of the account.
+   *   accountId: JMAP account whose mailboxes are searched.
+   *   folderId: Concrete mailbox id or a system folder role.
+   *
+   * Returns:
+   *   The mailbox id of the matching folder, or the input when nothing matches.
+   */
+  private async cachedMailboxId(
+    client: JMAPClient,
+    accountId: string,
+    folderId: string,
+    options: { fresh?: boolean } = {}
+  ): Promise<string> {
+    if (!SYSTEM_FOLDER_ROLE_IDS.has(folderId)) {
+      return folderId;
+    }
+
+    const key = `${accountId}:${folderId}`;
+    if (!options.fresh) {
+      const cached = this.mailboxRoleCache.get(key);
+      if (cached && cached.expiresAt > Date.now()) {
+        return cached.mailboxId;
+      }
+    }
+
+    const mailboxes = await client.getMailboxes(accountId);
+    const mailboxId = findMailboxForFolder(mailboxes, folderId)?.id ?? folderId;
+    if (mailboxId !== folderId) {
+      this.mailboxRoleCache.set(key, {
+        mailboxId,
+        expiresAt: Date.now() + MAILBOX_ROLE_CACHE_TTL_MS,
+      });
+    }
+    return mailboxId;
+  }
+
   async getMessages(
     accountId: string,
     folderId: string,
@@ -1439,6 +1604,7 @@ export class StalwartJMAPProvider implements MailProvider {
       q?: string;
       filter?: 'unread' | 'starred' | 'attachments';
       messageFilter?: import('@/lib/types').MessageFilter;
+      lightweight?: boolean;
     }
   ): Promise<{ messages: MessageListItem[]; nextCursor?: string }> {
     try {
@@ -1464,7 +1630,7 @@ export class StalwartJMAPProvider implements MailProvider {
         }
       }
 
-      const resolvedFolderId = await resolveMailboxId(client, actualAccountId, folderId);
+      const resolvedFolderId = await this.cachedMailboxId(client, actualAccountId, folderId);
       const { mailboxId: mailboxIdToQuery, cleanFilter } = buildEmailQueryFilter(resolvedFolderId, options);
       const limit = options.limit || 50;
 
@@ -1488,7 +1654,10 @@ export class StalwartJMAPProvider implements MailProvider {
           : options.messageFilter;
 
       const quickFilter = parsedMessageFilter?.quickFilter;
+      const properties = options.lightweight ? COUNTER_PROPERTIES : LISTING_PROPERTIES;
+      const quickFilterOnly = isQuickFilterOnly(cleanFilter, quickFilter);
       let emailIds: string[];
+      let listedEmails: JMAPEmail[] | undefined;
       let hasMore: boolean;
       let nextClientFilterOffset: number | undefined;
       let nextQueryState = queryState;
@@ -1507,49 +1676,61 @@ export class StalwartJMAPProvider implements MailProvider {
         hasMore = scan.ids.length > clientFilterOffset + limit;
         nextClientFilterOffset = hasMore ? clientFilterOffset + limit : undefined;
       } else {
-        const queryResult = await this.queryEmailIds(
-          client,
-          actualAccountId,
-          mailboxIdToQuery,
-          cleanFilter,
-          { position, limit: limit + 1, quickFilter }
-        );
+        try {
+          const page = await client.listEmails(mailboxIdToQuery, {
+            accountId: actualAccountId,
+            position,
+            limit: limit + 1,
+            filter: cleanFilter,
+            sort: [{ property: 'receivedAt', isAscending: false }],
+            calculateTotal: true,
+            properties,
+          });
 
-        logger.debug('[StalwartProvider] Query result:', {
-          idsCount: queryResult.ids.length,
-          total: queryResult.total,
-          position: queryResult.position,
-          firstFewIds: queryResult.ids.slice(0, 5),
-        });
+          logger.debug('[StalwartProvider] Query result:', {
+            idsCount: page.ids.length,
+            total: page.total,
+            position: page.position,
+            firstFewIds: page.ids.slice(0, 5),
+          });
 
-        emailIds = queryResult.ids.slice(0, limit);
-        // A clamped page reports a total the cursor cannot be derived from, and
-        // the ids it returned say how far the next page starts.
-        hasMore = hasMoreAfterPage(queryResult, position, emailIds.length);
-        nextQueryState = queryResult.queryState;
-        nextClientFilterOffset = queryResult.filteredByClient && hasMore ? limit : undefined;
+          emailIds = page.ids.slice(0, limit);
+          listedEmails = page.emails;
+          // A clamped page reports a total the cursor cannot be derived from, and
+          // the ids it returned say how far the next page starts.
+          hasMore = hasMoreAfterPage(page, position, emailIds.length);
+          nextQueryState = page.queryState;
+        } catch (error) {
+          // An empty page stays authoritative: only a server that says it cannot
+          // evaluate the filter justifies scanning the mailbox locally.
+          if (!(error instanceof UnsupportedFilterError) || !quickFilterOnly || position > 0) {
+            throw error;
+          }
+
+          logger.debug(
+            '[StalwartProvider] Server rejected the quick filter, scanning client-side'
+          );
+
+          const scan = await this.scanQuickFilteredIds(
+            client,
+            actualAccountId,
+            mailboxIdToQuery,
+            cleanFilter,
+            quickFilter
+          );
+          emailIds = scan.ids.slice(0, limit);
+          hasMore = scan.ids.length > limit;
+          nextClientFilterOffset = hasMore ? limit : undefined;
+        }
       }
 
       if (emailIds.length === 0) {
         return { messages: [] };
       }
 
-      const emails = await client.getEmails(emailIds, {
-        accountId: actualAccountId,
-        properties: [
-          'id',
-          'threadId',
-          'from',
-          'to',
-          'subject',
-          'receivedAt',
-          'preview',
-          'hasAttachment',
-          'size',
-          'keywords',
-          'bodyStructure',
-        ],
-      });
+      const emails =
+        listedEmails ??
+        (await client.getEmails(emailIds, { accountId: actualAccountId, properties }));
 
       const emailsById = new Map(emails.map((email) => [email.id, email]));
       const messages: MessageListItem[] = emailIds.flatMap((id) => {
@@ -1651,7 +1832,7 @@ export class StalwartJMAPProvider implements MailProvider {
     const client = await this.getClient(accountId);
     const session = await client.getSession();
     const actualAccountId = resolveActualAccountId(session, accountId);
-    const resolvedFolderId = await resolveMailboxId(client, actualAccountId, folderId);
+    const resolvedFolderId = await this.cachedMailboxId(client, actualAccountId, folderId);
     const { mailboxId, cleanFilter } = buildEmailQueryFilter(resolvedFolderId, options);
 
     const ids = new Set<string>();
@@ -1709,36 +1890,29 @@ export class StalwartJMAPProvider implements MailProvider {
     queryState?: string;
     filteredByClient?: boolean;
   }> {
-    const result = await client.queryEmails(mailboxId, {
-      accountId: actualAccountId,
-      position: options.position,
-      limit: options.limit,
-      filter: cleanFilter,
-      sort: [{ property: 'receivedAt', isAscending: false }],
-      calculateTotal: true,
-    });
+    const quickFilterOnly = isQuickFilterOnly(cleanFilter, options.quickFilter);
+    const mayFallBack = quickFilterOnly && (options.position || 0) === 0;
 
-    // Only a filter made of quick filter predicates alone may be reapplied
-    // here: dropping any other predicate would widen the result to messages
-    // the caller never asked for, and an empty answer stays authoritative. A
-    // conjunction is checked server-side, and with search terms present the
-    // fallback would return messages they exclude.
-    const conditions = collectFilterConditions(cleanFilter);
-    const quickFilterOnly =
-      !isFilterOperator(cleanFilter) &&
-      Object.keys(conditions).every((key) => QUICK_FILTER_KEYS.has(key)) &&
-      (conditions.hasAttachment !== undefined ||
-        conditions.hasKeyword !== undefined ||
-        conditions.notKeyword !== undefined ||
-        options.quickFilter !== undefined);
-
-    if (result.ids.length > 0 || !quickFilterOnly || (options.position || 0) > 0) {
-      return result;
+    try {
+      return await client.queryEmails(mailboxId, {
+        accountId: actualAccountId,
+        position: options.position,
+        limit: options.limit,
+        filter: cleanFilter,
+        sort: [{ property: 'receivedAt', isAscending: false }],
+        calculateTotal: true,
+        allowUnsupportedFilter: mayFallBack,
+      });
+    } catch (error) {
+      // An empty answer stays authoritative: only a filter the server cannot
+      // evaluate is reapplied here, so a legitimately empty quick filter costs
+      // no mailbox scan.
+      if (!(error instanceof UnsupportedFilterError) || !mayFallBack) {
+        throw error;
+      }
     }
 
-    logger.debug(
-      '[StalwartProvider] Server-side quick filter returned 0 results, trying client-side filtering'
-    );
+    logger.debug('[StalwartProvider] Server rejected the quick filter, scanning client-side');
 
     const scan = await this.scanQuickFilteredIds(
       client,
@@ -2054,6 +2228,30 @@ export class StalwartJMAPProvider implements MailProvider {
 
   // openStream is lazy so a diagnostics-only caller never downloads the body.
   async getMessageSource(accountId: string, messageId: string): Promise<MessageSourceHandle | null> {
+    const sources = await this.getMessageSources(accountId, [messageId]);
+    return sources.get(messageId) ?? null;
+  }
+
+  /**
+   * Resolves the source of several messages with one Email/get call.
+   *
+   * The blob streams stay lazy, so exporting a selection costs one request that
+   * names every message, however many of them the selection holds.
+   *
+   * Args:
+   *   accountId: Account to read.
+   *   messageIds: Messages to resolve.
+   *
+   * Returns:
+   *   A handle per message the server still has, keyed by message id.
+   */
+  async getMessageSources(
+    accountId: string,
+    messageIds: string[]
+  ): Promise<Map<string, MessageSourceHandle>> {
+    const handles = new Map<string, MessageSourceHandle>();
+    if (messageIds.length === 0) return handles;
+
     const client = await this.getClient(accountId);
     const session = await client.getSession();
     const actualAccountId = resolveActualAccountId(session, accountId);
@@ -2062,7 +2260,7 @@ export class StalwartJMAPProvider implements MailProvider {
       sessionAccountAddress(session, actualAccountId)
     );
 
-    const emails = await client.getEmails([messageId], {
+    const emails = await client.getEmails(messageIds, {
       accountId: actualAccountId,
       properties: [
         'id',
@@ -2079,61 +2277,77 @@ export class StalwartJMAPProvider implements MailProvider {
       ],
     });
 
-    if (emails.length === 0) {
-      return null;
+    for (const email of emails) {
+      const handle = buildMessageSourceHandle(
+        client,
+        actualAccountId,
+        email as JMAPEmail & Record<string, any>,
+        trustedAuthServIds
+      );
+      if (handle) handles.set(email.id, handle);
     }
 
-    const email = emails[0] as any;
-    // email.blobId (RFC 8621 §4.1.1), not bodyStructure.blobId — a
-    // multipart container has no raw content blob of its own.
-    const blobId: string | undefined = email.blobId;
-    if (!blobId) {
-      return null;
-    }
+    return handles;
+  }
 
-    const size: number = typeof email.size === 'number' ? email.size : 0;
-    const from = email.from?.[0] || { email: 'unknown' };
-    const rawAuthResultsHeader = topHeaderValue(
-      email['header:Authentication-Results:asText:all']
+  /**
+   * Reads selected headers of several messages with one Email/get call.
+   *
+   * Args:
+   *   accountId: Account to read.
+   *   messageIds: Messages to inspect, in the order the caller wants them back.
+   *   headerNames: Header names to read, in their original spelling.
+   *
+   * Returns:
+   *   The summaries of the messages the server still has, in the order given.
+   */
+  async getMessageHeaders(
+    accountId: string,
+    messageIds: string[],
+    headerNames: string[]
+  ): Promise<MessageHeaderSummary[]> {
+    if (messageIds.length === 0) return [];
+
+    const client = await this.getClient(accountId);
+    const session = await client.getSession();
+    const actualAccountId = resolveActualAccountId(session, accountId);
+
+    const emails = await client.getEmails(messageIds, {
+      accountId: actualAccountId,
+      properties: [
+        'id',
+        'from',
+        'receivedAt',
+        ...headerNames.map((name) => `header:${name}:asText`),
+      ],
+    });
+
+    const emailsById = new Map(
+      emails.map((email) => [email.id, email as JMAPEmail & Record<string, unknown>])
     );
-    const authHeaderRejected =
-      rawAuthResultsHeader.length > 0 &&
-      !isTrustedAuthServId(rawAuthResultsHeader, trustedAuthServIds);
-    const authResultsHeader = authHeaderRejected
-      ? ''
-      : trustedAuthResultsHeader(rawAuthResultsHeader, trustedAuthServIds);
-    const receivedSpfHeader = topHeaderValue(email['header:Received-SPF:asText:all']);
-    const dkimSignatureHeader = topHeaderValue(email['header:DKIM-Signature:asText:all']);
-    const messageIdHeader: string | undefined =
-      typeof email['header:Message-ID:asText'] === 'string'
-        ? email['header:Message-ID:asText'].trim() || undefined
-        : undefined;
 
-    const diagnostics: MessageSourceDiagnostics = {
-      from: { email: from.email, name: from.name },
-      to: (email.to || []).map((t: any) => ({ email: t.email, name: t.name })),
-      cc: email.cc?.map((c: any) => ({ email: c.email, name: c.name })),
-      subject: email.subject || '',
-      messageId: messageIdHeader,
-      spf: parseSpfResult(authResultsHeader, receivedSpfHeader, !authHeaderRejected),
-      dkim: parseDkimResult(authResultsHeader, dkimSignatureHeader),
-      dmarc: parseDmarcResult(authResultsHeader),
-    };
+    return messageIds.flatMap((messageId) => {
+      const email = emailsById.get(messageId);
+      if (!email) return [];
 
-    return {
-      size,
-      diagnostics,
-      openStream: async () => {
-        const response = await client.downloadBlob(blobId, actualAccountId, {
-          name: `${messageId}.eml`,
-          type: 'message/rfc822',
-        });
-        if (!response.ok || !response.body) {
-          throw new Error(`Failed to download message source: ${response.statusText}`);
+      const headers: Record<string, string> = {};
+      for (const name of headerNames) {
+        const value = email[`header:${name}:asText`];
+        if (typeof value === 'string' && value.trim()) {
+          headers[name.toLowerCase()] = value.trim();
         }
-        return response.body;
-      },
-    };
+      }
+
+      const from = email.from?.[0] || { email: 'unknown' };
+      return [
+        {
+          id: email.id,
+          from: { email: from.email, name: from.name },
+          date: new Date(email.receivedAt),
+          headers,
+        },
+      ];
+    });
   }
 
   /**
@@ -2387,13 +2601,18 @@ export class StalwartJMAPProvider implements MailProvider {
       }
 
       if (action.action === 'move' && action.payload?.folderId) {
-        const destinationFolderId = await resolveMailboxId(
+        // A write resolves the role fresh: a reassigned role must not send
+        // messages into the mailbox it named when the cache was filled.
+        const destinationFolderId = await this.cachedMailboxId(
           client,
           actualAccountId,
-          action.payload.folderId
+          action.payload.folderId,
+          { fresh: true }
         );
         const sourceFolderId = action.payload.sourceFolderId
-          ? await resolveMailboxId(client, actualAccountId, action.payload.sourceFolderId)
+          ? await this.cachedMailboxId(client, actualAccountId, action.payload.sourceFolderId, {
+              fresh: true,
+            })
           : undefined;
         if (sourceFolderId === destinationFolderId) return;
 
@@ -2702,16 +2921,15 @@ export class StalwartJMAPProvider implements MailProvider {
         throw new Error('Drafts mailbox not found');
       }
 
-      const account = await this.getAccount(accountId);
-      if (!account) {
-        throw new Error('Account not found. Please log in again.');
-      }
+      const sessionAccount = session.accounts[actualAccountId] as
+        | { name?: string; email?: string }
+        | undefined;
       const selectedIdentity = await this.resolveSenderIdentity(
         client,
         actualAccountId,
         draft.identityId
       );
-      const fromEmail = selectedIdentity?.email ?? account.email;
+      const fromEmail = selectedIdentity?.email ?? (sessionAccount?.name || accountId);
       const from = [
         {
           email: fromEmail,
@@ -2831,7 +3049,7 @@ export class StalwartJMAPProvider implements MailProvider {
 
         if (draft.id) {
           try {
-            await this.deleteDraft(accountId, draft.id);
+            await this.destroyDraftEmail(client, actualAccountId, draft.id, draftsMailbox.id);
           } catch (error) {
             // A lost response leaves the outcome unknown: the server may already
             // have removed the original. Dropping the replacement then would lose
@@ -2976,24 +3194,49 @@ export class StalwartJMAPProvider implements MailProvider {
     const client = await this.getClient(accountId);
     const session = await client.getSession();
     const actualAccountId = resolveActualAccountId(session, accountId);
+    const mailboxes = await client.getMailboxes(actualAccountId);
+    const draftsMailbox = mailboxes.find((mailbox) => mailbox.role === 'drafts');
+    await this.destroyDraftEmail(client, actualAccountId, draftId, draftsMailbox?.id);
+  }
+
+  /**
+   * Destroys an email the caller proved to be a draft.
+   *
+   * The check is repeated here even when the caller just made it: the email is
+   * still on the server between the two reads, and a destroy that turned into a
+   * non-draft removal would lose a message.
+   *
+   * Args:
+   *   client: JMAP client of the account.
+   *   accountId: JMAP account holding the email.
+   *   draftId: Email to destroy.
+   *   draftsMailboxId: Mailbox with the drafts role, when the caller knows it.
+   *
+   * Raises:
+   *   Error: The email exists but is not a draft.
+   */
+  private async destroyDraftEmail(
+    client: JMAPClient,
+    accountId: string,
+    draftId: string,
+    draftsMailboxId?: string
+  ): Promise<void> {
     const emails = await client.getEmails([draftId], {
-      accountId: actualAccountId,
+      accountId,
       properties: ['id', 'keywords', 'mailboxIds'],
     });
 
     if (emails.length === 0) return;
 
-    const mailboxes = await client.getMailboxes(actualAccountId);
-    const draftsMailbox = mailboxes.find((mailbox) => mailbox.role === 'drafts');
     const email = emails[0];
     const isDraft = email.keywords?.['$draft'] === true ||
-      (draftsMailbox ? email.mailboxIds?.[draftsMailbox.id] === true : false);
+      (draftsMailboxId ? email.mailboxIds?.[draftsMailboxId] === true : false);
 
     if (!isDraft) {
       throw new Error(`Refusing to destroy non-draft email ${draftId}`);
     }
 
-    await client.destroyEmails([draftId], actualAccountId);
+    await client.destroyEmails([draftId], accountId);
   }
 
   /**
@@ -3474,11 +3717,22 @@ export class StalwartJMAPProvider implements MailProvider {
 
   // ── Sieve script management (RFC 9661) ────────────────────────────────────
 
-  async getSieveScripts(accountId: string): Promise<import('@/lib/types').SieveScript[]> {
+  async getSieveScripts(
+    accountId: string,
+    options: { includeContent?: boolean } = {}
+  ): Promise<import('@/lib/types').SieveScript[]> {
     const client = await this.getClient(accountId);
     const session = await client.getSession();
     const sieveAccountId = resolveActualAccountId(session, accountId);
     const scripts = await client.getSieveScripts(sieveAccountId);
+    if (options.includeContent === false) {
+      return scripts.map((s) => ({
+        id: s.id,
+        name: s.name,
+        blobId: s.blobId,
+        isActive: s.isActive,
+      }));
+    }
     return Promise.all(
       scripts.map(async (s) => {
         let content: string | undefined;

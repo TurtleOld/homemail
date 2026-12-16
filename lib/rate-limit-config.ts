@@ -36,6 +36,10 @@ export const RATE_LIMITS: Record<string, RateLimitConfig> = {
     max: parseInt(process.env.RATE_LIMIT_BACKUP_MAX || '10', 10),
     window: parseInt(process.env.RATE_LIMIT_BACKUP_WINDOW || '60000', 10),
   },
+  statistics: {
+    max: parseInt(process.env.RATE_LIMIT_STATISTICS_MAX || '30', 10),
+    window: parseInt(process.env.RATE_LIMIT_STATISTICS_WINDOW || '60000', 10),
+  },
   image_resource: {
     max: parseInt(process.env.RATE_LIMIT_IMAGE_RESOURCE_MAX || '120', 10),
     window: parseInt(process.env.RATE_LIMIT_IMAGE_RESOURCE_WINDOW || '60000', 10),

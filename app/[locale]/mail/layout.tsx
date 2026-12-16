@@ -91,6 +91,8 @@ import {
   writeMailScrollPosition,
 } from '@/lib/mail-scroll-state';
 
+const SYSTEM_FOLDER_ROLES = new Set(['inbox', 'sent', 'drafts', 'trash', 'spam', 'junk', 'archive']);
+
 interface Signature {
   id: string;
   name: string;
@@ -291,7 +293,7 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
     },
   });
 
-  const { data: folders = [], refetch: refetchFolders } = useQuery<Folder[]>({
+  const { data: folders = [], isPending: isFoldersPending, refetch: refetchFolders } = useQuery<Folder[]>({
     queryKey: ['folders'],
     queryFn: async () => {
       const res = await fetch('/api/mail/folders');
@@ -340,6 +342,20 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
     });
   }, [folders]);
 
+  const selectedFolderIsRole = SYSTEM_FOLDER_ROLES.has(selectedFolderId ?? '');
+  const selectedRoleFolder = selectedFolderIsRole
+    ? folders.find(
+        (folder) =>
+          folder.role === selectedFolderId ||
+          (selectedFolderId === 'junk' && folder.role === 'spam')
+      )
+    : undefined;
+  // The folder list is what maps a role onto a mailbox id; without it the
+  // listing would make the provider resolve the role with an extra request.
+  const messagesFolderId = selectedFolderIsRole
+    ? selectedRoleFolder?.id ?? (isFoldersPending ? undefined : selectedFolderId)
+    : selectedFolderId;
+
   const {
     data: messagesData,
     fetchNextPage,
@@ -355,7 +371,7 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
   }>({
     queryKey: [
       'messages',
-      selectedFolderId,
+      messagesFolderId,
       debouncedSearch,
       quickFilter,
       filterGroup,
@@ -363,7 +379,7 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
     ],
     queryFn: async ({ pageParam }) => {
       const params = new URLSearchParams();
-      params.set('folderId', selectedFolderId || 'inbox');
+      params.set('folderId', messagesFolderId || 'inbox');
       if (pageParam && typeof pageParam === 'string') {
         params.set('cursor', pageParam);
       }
@@ -381,7 +397,7 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
       return res.json();
     },
     getNextPageParam: (lastPage) => lastPage.nextCursor,
-    enabled: !!selectedFolderId,
+    enabled: !!messagesFolderId,
     initialPageParam: undefined,
     refetchInterval: realtimeConnected ? false : 10000,
     refetchOnWindowFocus: !realtimeConnected,
@@ -435,7 +451,7 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
     });
 
     return allMessages;
-  }, [messagesData, quickFilter, uiSettings, locale]);
+  }, [messagesData, uiSettings, locale]);
 
   const listScopeKey = useMemo(
     () =>
