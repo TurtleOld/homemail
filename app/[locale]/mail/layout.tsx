@@ -451,7 +451,7 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
     });
 
     return allMessages;
-  }, [messagesData, quickFilter, uiSettings, locale]);
+  }, [messagesData, uiSettings, locale]);
 
   const listScopeKey = useMemo(
     () =>
