@@ -6,6 +6,8 @@ import type { MessageDetail, Label } from '@/lib/types';
 import { formatDate } from '@/lib/utils';
 import { useLocaleSettings } from '@/lib/hooks';
 import { sanitizeHtml } from '@/lib/sanitize';
+import { buildPrintDocument } from '@/lib/message-print';
+import { htmlToPlainText } from '@/lib/translation';
 import { Button } from '@/components/ui/button';
 import {
   Mail,
@@ -456,7 +458,16 @@ export function MessageViewer({
     if (!message) return;
     const printWindow = window.open('', '_blank');
     if (!printWindow) return;
-    const printContent = `<!DOCTYPE html><html><head><meta charset="utf-8"><title>${message.subject || 'Letter'}</title><style>@media print{@page{margin:2cm}body{margin:0;padding:0}}body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;max-width:800px;margin:0 auto;padding:20px;line-height:1.6}.header{border-bottom:2px solid #e0e0e0;padding-bottom:15px;margin-bottom:20px}.header h1{margin:0 0 10px 0;font-size:20px}.header-info{font-size:12px;color:#666}.header-info div{margin:5px 0}.content{margin-top:20px}</style></head><body><div class="header"><h1>${message.subject || '(no subject)'}</h1><div class="header-info"><div><strong>From:</strong> ${message.from.name ? `${message.from.name} <${message.from.email}>` : message.from.email}</div>${message.to.length > 0 ? `<div><strong>To:</strong> ${message.to.map((r) => (r.name ? `${r.name} <${r.email}>` : r.email)).join(', ')}</div>` : ''}${message.cc && message.cc.length > 0 ? `<div><strong>Cc:</strong> ${message.cc.map((c) => (c.name ? `${c.name} <${c.email}>` : c.email)).join(', ')}</div>` : ''}<div><strong>Date:</strong> ${formatDate(message.date, localeSettings)}</div></div></div><div class="content">${sanitizedHtml}</div></body></html>`;
+    const formatAddress = (address: { name?: string; email: string }) =>
+      address.name ? `${address.name} <${address.email}>` : address.email;
+    const printContent = buildPrintDocument({
+      subject: message.subject || '',
+      from: formatAddress(message.from),
+      to: (message.to || []).map(formatAddress),
+      cc: (message.cc || []).map(formatAddress),
+      date: formatDate(message.date, localeSettings),
+      bodyHtml: sanitizedHtml,
+    });
     printWindow.document.write(printContent);
     printWindow.document.close();
     setTimeout(() => {
@@ -820,7 +831,13 @@ export function MessageViewer({
         {showTranslator && message && message.body && (
           <div className="border-t border-border p-4">
             <MessageTranslator
-              originalText={message.body.text || message.body.html?.replace(/<[^>]*>/g, '') || ''}
+              originalText={
+                message.body.text?.trim()
+                  ? message.body.text
+                  : message.body.html
+                    ? htmlToPlainText(message.body.html)
+                    : ''
+              }
               originalHtml={message.body.html}
             />
           </div>

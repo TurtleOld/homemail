@@ -35,7 +35,8 @@ const ALLOWED_TAGS = [
 // Allow 'style' but restrict it to safe CSS properties via DOMPurify hooks below.
 // This preserves email layout (width, padding, text-align) while blocking
 // dangerous properties (url(), expression(), -moz-binding, etc.).
-const ALLOWED_ATTR = ['href', 'src', 'alt', 'title', 'class', 'target', 'rel', 'style', 'width', 'height', 'align', 'valign', 'cellpadding', 'cellspacing', 'bgcolor', 'colspan', 'rowspan'];
+// No `class`: email utility classes could restyle or overlay the application UI.
+const ALLOWED_ATTR = ['href', 'src', 'alt', 'title', 'target', 'rel', 'style', 'width', 'height', 'align', 'valign', 'cellpadding', 'cellspacing', 'bgcolor', 'colspan', 'rowspan'];
 
 // All event-handler attributes (on*) are forbidden at the DOMPurify level.
 const FORBIDDEN_ATTR = [
