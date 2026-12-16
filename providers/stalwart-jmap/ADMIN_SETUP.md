@@ -1,212 +1,84 @@
-# Создание администратора в Stalwart Mail Server
+# Администратор Stalwart и проверка подключения
 
-> Документ описывает Stalwart **0.15** и его TOML-конфигурацию. На Stalwart 0.16
-> администратор заводится в мастере начальной настройки WebUI, а конфигурация хранится
-> в базе сервера — см. [DEPLOYMENT.md](../../DEPLOYMENT.md).
+HomeMail не администрирует Stalwart: аккаунты, домены, почтовые ящики,
+OAuth-клиенты и настройки сервера создаются напрямую в WebUI Stalwart (ADR 0009).
+Продовая установка работает на Stalwart 0.16, где конфигурация хранится в базе
+сервера, а не в `config.toml`.
 
-## Проблема
+## Первичная настройка
 
-Данные из `config.toml` не подходят для входа, потому что это **пример конфигурации**, который нужно применить на самом сервере Stalwart.
+Порядок первичной настройки Stalwart 0.16 (режим мастера, постоянный
+администратор, WebUI, OAuth-клиент и HTTPS-прокси) описан в
+[DEPLOYMENT.md](../../DEPLOYMENT.md).
 
-## Решение
+Кратко:
 
-### Вариант 1: Через конфигурационный файл (Рекомендуется)
+1. Запустите production-стек и завершите мастер в WebUI Stalwart
+   (`http://127.0.0.1:9080/admin`, затем `https://<домен>/admin`).
+2. Создайте в WebUI OAuth-клиент с redirect URI, равным `OAUTH_REDIRECT_URI`
+   (`https://<домен>/api/auth/oauth/callback`), без секрета (публичный клиент с
+   PKCE).
+3. Заполните `.env.production`: `STALWART_PUBLIC_URL`, `OAUTH_CLIENT_ID`,
+   `OAUTH_REDIRECT_URI`, `SESSION_SECRET`, `NEXT_PUBLIC_APP_URL`, `USE_HTTPS`,
+   `TRUST_PROXY` и при необходимости `ALLOWED_ORIGIN_HOSTS` /
+   `BACKUP_ENCRYPTION_KEY`.
+4. Пересоздайте контейнер `webmail` и проверьте вход через браузер.
 
-#### Шаг 1: Найдите конфигурацию Stalwart на сервере
+Никогда не храните пароли администратора в репозитории и в `config.toml`
+открытым текстом: для локальной разработки на Stalwart 0.15 используйте шаблон
+`config/stalwart/config.toml.example` (в нём намеренно нет секции с паролем) и
+задайте администратора в WebUI либо bcrypt-хешем.
 
-Обычно конфигурация находится в:
-- `/etc/stalwart/config.toml`
-- `/opt/stalwart/config.toml`
-- Или путь, указанный при запуске Stalwart
+## Проверка подключения
 
-#### Шаг 2: Используйте скрипт для создания админа
-
-```bash
-# На сервере Stalwart
-cd /path/to/mailclient
-./providers/stalwart-jmap/create-admin.sh admin@example.com your_secure_password
-```
-
-Скрипт автоматически:
-- Создаст резервную копию конфигурации
-- Сгенерирует bcrypt хеш пароля
-- Добавит администратора в конфигурацию
-- Проверит синтаксис TOML
-
-#### Шаг 3: Перезапустите Stalwart
-
-```bash
-sudo systemctl restart stalwart
-# или
-./stalwart restart
-```
-
-#### Шаг 4: Проверьте подключение
-
-```bash
-./providers/stalwart-jmap/test-connection.sh admin@example.com your_secure_password
-```
-
-### Вариант 2: Ручное редактирование config.toml
-
-1. **Откройте конфигурацию Stalwart:**
-   ```bash
-   sudo nano /etc/stalwart/config.toml
-   ```
-
-2. **Найдите секцию `[directory."local"]`** и добавьте администратора:
-
-   ```toml
-   [[directory."local".users]]
-   name = "admin@example.com"
-   secret = "bcrypt:$2b$12$..."  # Сгенерируйте через скрипт setup-admin.sh
-   type = "individual"
-   superuser = true
-   ```
-
-3. **Сгенерируйте bcrypt хеш:**
-   ```bash
-   ./providers/stalwart-jmap/setup-admin.sh your_secure_password
-   ```
-
-4. **Замените `plain:admin123` на сгенерированный bcrypt хеш**
-
-5. **Перезапустите Stalwart**
-
-### Вариант 3: Через веб-интерфейс Stalwart (если доступен)
-
-1. Откройте `https://example.com` (или ваш домен)
-2. Если есть начальная настройка, создайте первого администратора
-3. Войдите и создайте пользователей через веб-интерфейс
-
-## Проверка работы
-
-### Тест 1: Проверка JMAP Discovery
+JMAP Discovery:
 
 ```bash
 curl -i https://example.com/.well-known/jmap
 ```
 
-На Stalwart 0.16 ответ - редирект `307` на `/jmap/session` (значит, discovery доступен);
-на 0.15 - JSON сессии с `apiUrl`, `downloadUrl` и т.д.
+На Stalwart 0.16 ожидается редирект `307` на `/jmap/session`.
 
-### Тест 2: Проверка JMAP Session
-
-Сессия JMAP отдаётся GET-запросом; метода `Session/get` в JMAP нет. На Stalwart 0.16
-запрос идёт с OAuth-токеном, на 0.15 — с паролем (HTTP Basic):
+Проверка JMAP Session и доступа к папкам с OAuth-токеном:
 
 ```bash
-# Stalwart 0.16: сессия живёт по /jmap/session, /.well-known/jmap отвечает редиректом
-curl -H "Authorization: Bearer $ACCESS_TOKEN" https://example.com/jmap/session
-
-# Stalwart 0.15
-curl -H "Authorization: Basic $(echo -n 'admin@example.com:your_password' | base64)" \
-  https://example.com/jmap/session
-```
-
-Должен вернуть JSON с `accounts` и `primaryAccounts`.
-
-### Тест 3: Использование скрипта
-
-```bash
-# Stalwart 0.16
 STALWART_BASE_URL=https://example.com STALWART_ACCESS_TOKEN="$ACCESS_TOKEN" \
     ./providers/stalwart-jmap/test-connection.sh
-
-# Stalwart 0.15
-./providers/stalwart-jmap/test-connection.sh admin@example.com your_password https://example.com
 ```
 
-## Создание обычных пользователей
+Для JMAP Session вручную:
 
-После входа администратором в веб-интерфейс Stalwart:
-
-1. Войдите с учетными данными администратора
-2. Перейдите в раздел управления пользователями (если доступен)
-3. Или создайте пользователей через конфигурацию:
-
-```toml
-[[directory."local".users]]
-name = "user@example.com"
-secret = "bcrypt:$2b$12$..."  # Сгенерируйте хеш
-type = "individual"
-superuser = false
+```bash
+curl -H "Authorization: Bearer $ACCESS_TOKEN" https://example.com/jmap/session
 ```
 
 ## Troubleshooting
 
-### Ошибка "Invalid credentials"
+### Ошибка "JMAP session failed" или 401
 
-1. **Проверьте, что пользователь существует:**
-   ```bash
-   grep "admin@example.com" /etc/stalwart/config.toml
-   ```
-
-2. **Проверьте формат пароля:**
-   - Для тестирования: `secret = "plain:admin123"`
-   - Для production: `secret = "bcrypt:$2b$12$..."`
-
-3. **Проверьте, что Stalwart перезапущен:**
-   ```bash
-   sudo systemctl status stalwart
-   ```
-
-### Ошибка "JMAP session failed"
-
-1. **Проверьте доступность сервера:**
-   ```bash
-   curl -I https://example.com/.well-known/jmap
-   ```
-
-2. **Проверьте TLS сертификат:**
-   ```bash
-   openssl s_client -connect example.com:443 -servername example.com
-   ```
-
-3. **Проверьте логи Stalwart:**
-   ```bash
-   sudo journalctl -u stalwart -f
-   # или
-   tail -f /var/log/stalwart/stalwart.log
-   ```
-
-### Пользователь не может войти в HomeMail
-
-Вход в HomeMail идёт только через OAuth 2.1 + PKCE на сервере Stalwart, пароль ящика
-приложение не принимает.
-
-1. Убедитесь, что `.env.production` содержит правильные настройки:
-   ```env
-      STALWART_BASE_URL=https://example.com
-      STALWART_PUBLIC_URL=https://example.com
-      OAUTH_CLIENT_ID=mailclient
-      OAUTH_REDIRECT_URI=https://example.com/api/auth/oauth/callback
-   ```
-   OAuth-клиент с этим же redirect URI должен быть заведён в WebUI Stalwart: см.
-   [OAuth-клиент для веб-клиента](../../DEPLOYMENT.md#oauth-клиент-для-веб-клиента).
-
-2. Проверьте логи webmail:
+1. Проверьте, что OAuth-токен не истёк и не отозван: выполните вход в HomeMail
+   заново.
+2. Убедитесь, что OAuth-клиент в Stalwart создан с тем же redirect URI, что и
+   `OAUTH_REDIRECT_URI`.
+3. Проверьте логи Stalwart и webmail:
    ```bash
    docker compose -f docker-compose.production.yml logs webmail
    ```
 
-3. Проверьте JMAP через test-connection.sh (на 0.16 — с `STALWART_ACCESS_TOKEN`)
+### Пользователь не может войти в HomeMail
 
-## Безопасность
+Вход в HomeMail идёт только через OAuth 2.1 + PKCE, пароль ящика приложение не
+принимает.
 
-⚠️ **Важно для production:**
-
-1. **Никогда не используйте `plain:` пароли в production**
-2. **Всегда используйте `bcrypt:` хеши**
-3. **Храните конфигурацию Stalwart в безопасном месте**
-4. **Ограничьте доступ к `/etc/stalwart/config.toml`**
-
-## Быстрая команда
-
-```bash
-# Создать админа и проверить подключение одной командой
-./providers/stalwart-jmap/create-admin.sh admin@example.com secure_password && \
-sudo systemctl restart stalwart && \
-sleep 2 && \
-./providers/stalwart-jmap/test-connection.sh admin@example.com secure_password
-```
+1. Проверьте `.env.production`:
+   ```env
+   STALWART_PUBLIC_URL=https://example.com
+   OAUTH_CLIENT_ID=mailclient
+   OAUTH_REDIRECT_URI=https://example.com/api/auth/oauth/callback
+   ```
+2. Убедитесь, что OAuth-клиент с этим redirect URI заведён в WebUI Stalwart:
+   см. [OAuth-клиент для веб-клиента](../../DEPLOYMENT.md#oauth-клиент-для-веб-клиента).
+3. Проверьте логи webmail:
+   ```bash
+   docker compose -f docker-compose.production.yml logs webmail
+   ```

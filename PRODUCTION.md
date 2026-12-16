@@ -7,7 +7,7 @@
 - Node.js 22 LTS (22.12+) или Docker
 - Nginx (рекомендуется) или другой reverse proxy
 - SSL сертификат (Let's Encrypt)
-- Доступ к Stalwart Mail Server (если используется)
+- Доступ к Stalwart Mail Server 0.16
 
 ## Варианты развертывания
 
@@ -24,7 +24,13 @@
    # Отредактируйте .env.production с вашими настройками
    ```
 
-2. **Сборка и запуск:**
+2. **Первый запуск (только для новой установки):**
+
+   > ⚠️ Если у вас уже работает Stalwart 0.15, сначала выполните
+   > [«Переход с Stalwart 0.15 на 0.16»](./DEPLOYMENT.md#переход-с-stalwart-015-на-016):
+   > первый старт 0.16 поверх базы 0.15 безвозвратно удаляет данные. Обновление
+   > существующей установки — через `./deploy.sh production` и `docker-compose.migrate.yml`
+   > (см. [Обновление](#обновление)).
 
    ```bash
    docker compose -f docker-compose.production.yml up -d
@@ -159,6 +165,22 @@ sudo journalctl -u mailclient -f   # Логи
 
 ## Настройка Nginx
 
+### Docker-развёртывание
+
+В production-стеке Nginx уже входит в `docker-compose.production.yml`: конфигурация
+лежит в `config/nginx/default.conf` и публикуется на `127.0.0.1:1080`. Копировать
+`nginx.conf.example` в этом режиме не нужно.
+
+Снаружи поставьте HTTPS-прокси на хосте и направьте его на `127.0.0.1:1080` для
+`/` и `/api/*`, а `/jmap`, `/.well-known/*` и `/admin` — на Stalwart
+(`https://127.0.0.1:8443`). Маршруты и требования к заголовкам описаны в
+[DEPLOYMENT.md](./DEPLOYMENT.md#порты-и-маршруты): внешний прокси обязан
+перезаписывать `X-Forwarded-For` и `X-Forwarded-Proto`, а не дописывать их.
+
+### PM2 / systemd
+
+Для установки приложения прямо на хост используйте шаблон `nginx.conf.example`:
+
 1. **Установите Nginx:**
 
    ```bash
@@ -203,29 +225,49 @@ sudo journalctl -u mailclient -f   # Логи
 Создайте `.env.production` на основе `.env.production.example`:
 
 ```env
-# Stalwart Configuration
-STALWART_BASE_URL=https://mail.example.com
-STALWART_SMTP_HOST=mail.example.com
-STALWART_SMTP_PORT=465
-STALWART_SMTP_SECURE=true
-STALWART_PUBLIC_URL=https://mail.example.com
+# Stalwart: внутренний адрес для запросов из контейнера webmail
+# (при установке на хост укажите публичный URL Stalwart)
+STALWART_BASE_URL=http://stalwart:8080
+STALWART_PUBLIC_URL=https://example.com
+# Необязательно: нужен, если discovery лежит не по адресу
+# <STALWART_PUBLIC_URL>/.well-known/oauth-authorization-server
+# OAUTH_DISCOVERY_URL=
 
-# OAuth Configuration (обязательна: вход только через OAuth 2.1 + PKCE)
-OAUTH_DISCOVERY_URL=https://mail.example.com/.well-known/oauth-authorization-server
+# OAuth 2.1 + PKCE (обязательно: вход только через OAuth)
 OAUTH_CLIENT_ID=your-oauth-client-id
 OAUTH_REDIRECT_URI=https://your-domain.com/api/auth/oauth/callback
 
-# Application
+# Приложение
 NODE_ENV=production
 PORT=3000
 NEXT_PUBLIC_APP_URL=https://your-domain.com
 
-# Секрет сессий (обязателен): им шифруются файлы данных и бэкапы.
+# Секрет сессий и шифрования файлов данных (обязателен, не короче 32 символов)
 # Сгенерируйте: openssl rand -base64 32
 SESSION_SECRET=
 
+# Ключ шифрования резервных копий (не короче 32 символов). Если не задан,
+# npm run backup и npm run restore используют SESSION_SECRET.
+BACKUP_ENCRYPTION_KEY=
+
+# Публичный HTTPS: включает HSTS и upgrade-insecure-requests в CSP,
+# а также Secure-флаг cookies
+USE_HTTPS=true
+
 # Reverse proxy (nginx/Traefik) выставляет X-Forwarded-*
 TRUST_PROXY=true
+
+# Дополнительные origin-хосты для проверки CSRF/Origin (через запятую)
+ALLOWED_ORIGIN_HOSTS=example.com
+
+# Необязательно: каталог локальных данных (в production по умолчанию /app/data)
+# DATA_DIR=/app/data
+
+# Необязательно: только для TCP-проверки доступности SMTP в /api/mail/status
+# (проверка читает STALWART_SMTP_HOST и STALWART_SMTP_PORT; STALWART_SMTP_SECURE
+# не читается). Отправка писем идёт через JMAP EmailSubmission/set.
+STALWART_SMTP_HOST=stalwart
+STALWART_SMTP_PORT=465
 ```
 
 `TRUST_PROXY=true` нужен, когда перед приложением стоит reverse proxy: только
@@ -235,9 +277,21 @@ TRUST_PROXY=true
 оставить незаданной: заголовки прокси игнорируются, а все запросы попадают в
 одну корзину rate limit с адресом `unknown`.
 
+`USE_HTTPS=true` включает HSTS и `upgrade-insecure-requests` в CSP для
+production-ответов и помечает cookie как Secure. Без него HSTS и
+`upgrade-insecure-requests` не добавляются (например, при работе по HTTP в
+локальной сети).
+
+`ALLOWED_ORIGIN_HOSTS` перечисляет через запятую дополнительные хосты, которым
+разрешено быть источником изменяющих запросов. Основной origin берётся из
+`NEXT_PUBLIC_APP_URL` (или из заголовков доверенного прокси).
+
 `NEXT_PUBLIC_APP_URL` задаёт публичный базовый адрес и имеет приоритет над
 заголовками прокси: без него редиректы после входа могут указывать на
 внутренний адрес контейнера.
+
+`BACKUP_ENCRYPTION_KEY` нужен для `npm run backup` и `npm run restore`; без него
+используется `SESSION_SECRET`. Оба значения должны быть не короче 32 символов.
 
 Вход в приложение идёт только через OAuth 2.1 + PKCE: OAuth-клиент заводится в WebUI
 Stalwart, а `OAUTH_CLIENT_ID` и `OAUTH_REDIRECT_URI` должны совпадать с ним. Порядок
@@ -257,16 +311,28 @@ curl http://127.0.0.1:1080/api/health
 curl https://<домен>/api/health
 ```
 
-Ответ:
+Анонимный запрос (без сессии) возвращает только готовность:
 
 ```json
 {
-  "status": "ok",
-  "timestamp": "2024-01-01T00:00:00.000Z",
-  "uptime": 3600,
-  "environment": "production"
+  "status": "healthy",
+  "timestamp": "2024-01-01T00:00:00.000Z"
 }
 ```
+
+`status` принимает значения `healthy`, `degraded` или `unhealthy`; для `healthy`
+и `degraded` возвращается HTTP `200`, для `unhealthy` — `503`.
+
+С действующей сессией (`mail_session`) в ответ добавляются `checks`
+(`storage`, `mailProvider`, `security`), а также `alerts` при `?alerts=true`.
+Флаг `?detailed=true` добавляет подробные блоки `system`, `security`, `storage`
+и `mailProvider`. Флаг `?mail=false` отключает проверку почтового провайдера,
+только если не запрошены алерты: при `?mail=false&alerts=true` проверка
+почтового провайдера всё равно выполняется, потому что нужна для алертов.
+Подробные данные и алерты доступны только аутентифицированному вызову.
+
+Если внутри health-проверки произошло исключение, ответ `503` содержит
+`status: "unhealthy"`, `timestamp` и `error: "Health check failed"`.
 
 ### Логи
 
@@ -298,28 +364,21 @@ curl https://<домен>/api/health
 
 3. **Резервное копирование:**
    Настройте автоматическое резервное копирование конфигурации и данных.
-   CLI-копия (`npm run backup`) шифрует локальные данные HomeMail из `DATA_DIR`: сессии, учётные записи, настройки, контакты, группы, шаблоны, метки, правила, OAuth-токены и очередь отправки. Письма, Sieve-скрипты и состояние OAuth в Stalwart в неё не входят — их копируйте на почтовом сервере отдельно.
+   CLI-копия (`npm run backup`) шифрует локальные данные HomeMail из `DATA_DIR`: сессии, учётные записи, настройки, контакты, группы, шаблоны, метки, правила, OAuth-токены и очередь отправки. Письма, Sieve-скрипты и состояние OAuth в Stalwart в неё не входят — их копируйте на почтовом сервере отдельно. Для шифрования бэкапов задайте `BACKUP_ENCRYPTION_KEY` (или `SESSION_SECRET`) длиной не менее 32 символов; подробнее см. раздел «Бэкапы» в [DEPLOYMENT.md](./DEPLOYMENT.md#бэкапы).
 
 4. **Rate Limiting:**
    Убедитесь, что rate limiting включен (включен по умолчанию).
 
 ## Масштабирование
 
-### Горизонтальное масштабирование
+HomeMail рассчитан на один экземпляр с одним общим каталогом `DATA_DIR`.
+Сессии, настройки, очередь и файловые блокировки хранятся в этом каталоге, а
+rate limiting ведётся в памяти процесса, поэтому несколько независимых инстансов
+за load balancer не поддерживаются (подробнее — в разделе «Ограничения хранения»
+[DEPLOYMENT.md](./DEPLOYMENT.md#ограничения-хранения)).
 
-Для масштабирования используйте несколько инстансов за load balancer:
-
-1. Запустите несколько инстансов на разных портах
-2. Настройте Nginx для балансировки нагрузки
-3. Используйте Redis для shared session storage (требует доработки)
-
-### Вертикальное масштабирование
-
-Увеличьте ресурсы сервера:
-
-- CPU: минимум 2 ядра
-- RAM: минимум 2GB (рекомендуется 4GB+)
-- Disk: SSD рекомендуется
+Масштабирование — только вертикальное: увеличьте ресурсы сервера (CPU: минимум
+2 ядра, RAM: минимум 2GB, рекомендуется 4GB+, диск: SSD).
 
 ## Troubleshooting
 
@@ -331,8 +390,11 @@ curl https://<домен>/api/health
 
 ### Ошибки подключения к Stalwart
 
-1. Проверьте доступность: `curl https://example.com/.well-known/jmap`
-2. Проверьте учетные данные в Stalwart
+1. Проверьте доступность: `curl -i https://example.com/.well-known/jmap`
+   (на Stalwart 0.16 ожидается редирект `307` на `/jmap/session`)
+2. Проверьте, что в `.env.production` заданы `STALWART_BASE_URL`,
+   `STALWART_PUBLIC_URL`, `OAUTH_CLIENT_ID`, `OAUTH_REDIRECT_URI` и что
+   OAuth-клиент в Stalwart создан с тем же redirect URI
 3. Проверьте firewall правила
 
 ### Проблемы с SSL

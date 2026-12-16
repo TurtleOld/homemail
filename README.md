@@ -1,44 +1,57 @@
 # HomeMail
 
-Современный веб-клиент для домашнего почтового сервера уровня mini-Gmail с полноценным BFF слоем, безопасным рендерингом HTML писем и realtime обновлениями.
+Современный веб-клиент для домашнего почтового сервера уровня mini-Gmail с полноценным BFF-слоем, безопасным рендерингом HTML писем и realtime обновлениями.
 
-## 🚀 Быстрый старт (Production)
+## Развертывание
+
+### Production (Docker)
+
+Образы публикуются в GitHub Container Registry (`ghcr.io/turtleold/homemail:latest`).
+
+> ⚠️ Команда ниже — для **новой установки**. Если у вас уже работает Stalwart 0.15,
+> сначала выполните [«Переход с Stalwart 0.15 на 0.16»](./DEPLOYMENT.md#переход-с-stalwart-015-на-016):
+> первый старт 0.16 поверх базы 0.15 безвозвратно удаляет данные. Обновление
+> существующей установки — через `./deploy.sh production` и `docker-compose.migrate.yml`
+> (см. [PRODUCTION.md](./PRODUCTION.md#обновление)).
 
 ```bash
-# Использование готовых образов из GitHub Container Registry
 docker compose -f docker-compose.production.yml up -d
 ```
 
-Образы доступны на `ghcr.io/turtleold/homemail:latest`
+Прод-стек включает Stalwart 0.16, веб-клиент и внутренний Nginx
+(`config/nginx/default.conf`, опубликован на `127.0.0.1:1080`). Снаружи его
+публикует внешний HTTPS-прокси.
 
-Подробнее в [DEPLOYMENT.md](./DEPLOYMENT.md)
+Перед первым запуском скопируйте `.env.production.example` в `.env.production`,
+заполните переменные и пройдите первичную настройку Stalwart и OAuth-клиента:
+порядок описан в [DEPLOYMENT.md](./DEPLOYMENT.md). Полное руководство по
+развертыванию, обновлению и резервным копиям — в [PRODUCTION.md](./PRODUCTION.md).
 
-## Технологии
+### PM2 и systemd
 
-- **Next.js 16.x** (App Router) + React 19 + TypeScript
-- **Tailwind CSS** + shadcn/ui компоненты
-- **TanStack Query** для кеширования и синхронизации данных
-- **react-virtuoso** для виртуализации списков (поддержка 50k+ писем)
-- **TipTap** для редактирования писем
-- **DOMPurify** для санитизации HTML
-- **Server-Sent Events (SSE)** для realtime обновлений
-- **Vitest** + **Playwright** для тестирования
+Для production без Docker:
 
-## Быстрый старт
+```bash
+npm ci --production=false
+npm run build
+pm2 start npm --name "mailclient" -- start
+```
 
-### Установка
+Systemd-юнит — `mailclient.service`; для развертывания скриптом используйте
+`./deploy.sh production`. Шаблон Nginx для установки на хост (PM2/systemd) —
+`nginx.conf.example`; в Docker конфигурация Nginx уже задана в
+`config/nginx/default.conf`.
+
+### Локальная разработка
 
 ```bash
 npm install
-```
-
-### Разработка
-
-```bash
 npm run dev
 ```
 
-Приложение будет доступно по адресу [http://localhost:3000](http://localhost:3000)
+Приложение будет доступно по адресу [http://localhost:3000](http://localhost:3000).
+Для входа нужен локальный Stalwart с заведённым OAuth-клиентом — см.
+[DEPLOYMENT.md](./DEPLOYMENT.md#локальная-разработка).
 
 ### Сборка
 
@@ -47,20 +60,17 @@ npm run build
 npm start
 ```
 
-## Production Deployment
+## Технологии
 
-Для production развертывания используйте один из вариантов:
-
-1. **Docker** (рекомендуется) - см. [PRODUCTION.md](./PRODUCTION.md)
-2. **PM2** - для Node.js окружения
-3. **Systemd** - для Linux сервисов
-
-Быстрый старт:
-```bash
-./deploy.sh production
-```
-
-Подробная документация: [PRODUCTION.md](./PRODUCTION.md)
+- **Next.js 16.x** (App Router) + React 19 + TypeScript
+- **Stalwart Mail Server 0.16** через JMAP (вход через OAuth 2.1 + PKCE)
+- **Tailwind CSS** + shadcn/ui компоненты
+- **TanStack Query** для кеширования и синхронизации данных
+- **react-virtuoso** для виртуализации списков (поддержка 50k+ писем)
+- **TipTap** для редактирования писем
+- **DOMPurify** для санитизации HTML
+- **Server-Sent Events (SSE)** для realtime обновлений
+- **Vitest** + **Playwright** для тестирования
 
 ## Тестирование
 
@@ -88,17 +98,29 @@ npm run test:e2e:ui
 
 Все запросы от UI идут только на `/api/*` внутри Next.js. BFF слой отвечает за:
 
-- **Аутентификацию**: HTTPOnly cookies, сессии в памяти (с возможностью расширения до Redis/DB)
-- **Rate limiting**: токен-бакет по IP/сессии для защиты от злоупотреблений
+- **Аутентификацию**: OAuth 2.1 + PKCE, HTTPOnly cookie `mail_session` и записи
+  сессий в `DATA_DIR/sessions.json`; сервер сверяет cookie с записью сессии
+- **CSRF**: double-submit cookie `csrf_token` (не HttpOnly, доступен JS) + заголовок
+  `X-CSRF-Token` и проверка Origin/Referer для изменяющих запросов; исключения
+  (`/api/auth/*`, `/api/mobile/*`, `/api/csp-report`) — в
+  [docs/API.md](./docs/API.md#csrf-protection)
+- **Rate limiting**: in-process окна по IP/аккаунту (по умолчанию 100 запросов/мин
+  на API, 10/мин на bulk-операции, 20/мин на отправку, 5/мин на ручной запуск
+  авто-сортировки; настраивается через `RATE_LIMIT_*`)
 - **Валидацию**: все входные данные валидируются через Zod
-- **Проксирование**: скрывает реальные токены доступа к почтовому серверу
+- **Проксирование**: скрывает OAuth-токены почтового сервера; access- и
+  refresh-токены хранятся только на сервере в `DATA_DIR/oauth_tokens.enc`
 - **Нормализацию**: выдает единообразные DTO для фронтенда
+
+HomeMail рассчитан на один экземпляр с одним каталогом `DATA_DIR`; горизонтальное
+масштабирование на несколько независимых инстансов не поддерживается.
 
 ### Mail Provider интерфейс
 
-Система построена на абстракции `MailProvider`, что позволяет использовать реальные реализации:
+Система построена на абстракции `MailProvider`:
 
-- **Stalwart JMAP Provider** (`providers/stalwart-jmap/`): реализация для JMAP + SMTP
+- **Stalwart JMAP Provider** (`providers/stalwart-jmap/`): чтение, изменение и
+  отправка почты через JMAP (отправка — `EmailSubmission/set`)
 
 ### Безопасность
 
@@ -109,30 +131,43 @@ HTML письма рендерятся через **sandboxed iframe** по сл
 1. **Изоляция**: iframe с `sandbox="allow-same-origin"` предотвращает выполнение JavaScript
 2. **Санитизация**: DOMPurify удаляет опасные теги и атрибуты перед рендерингом
 3. **Защита от XSS**: даже если санитизация пропустит что-то, iframe изолирует контент
-4. **Remote images**: по умолчанию блокируются, можно включить для конкретного письма
+4. **Remote images**: по умолчанию блокируются и загружаются только через
+   защищённый серверный прокси
 
 #### API защита
 
-- **CSRF**: проверка Origin/Referer для state-changing запросов
-- **Rate limiting**: на API-запросах (100 запросов/мин) и bulk операциях (10 запросов/мин)
-- **Cookie**: HttpOnly, SameSite=Lax, Secure в production
+- **CSRF**: все изменяющие запросы к `/api/*` проверяются по double-submit токену
+  (`csrf_token` cookie, намеренно без HttpOnly — токен читает JS для заголовка
+  `X-CSRF-Token`, + сам заголовок) и Origin/Referer; куки-токен выдаётся middleware
+  или `GET /api/auth/csrf`. Исключения (`/api/auth/*`, `/api/mobile/*`,
+  `/api/csp-report`) и детали — в [docs/API.md](./docs/API.md#csrf-protection)
+- **Rate limiting**: на API-запросах и отдельных группах операций (см. выше)
+- **Cookie**: `mail_session` — HttpOnly, SameSite=Lax, Secure в production и при
+  `USE_HTTPS=true`; `csrf_token` — без HttpOnly для double-submit
 - **Валидация**: все входные данные валидируются через Zod
 
 #### Content Security Policy (CSP)
 
-Рекомендуемая конфигурация для production:
+Политика собирается в `lib/csp-policy.js`:
 
 ```
-Content-Security-Policy: 
+Content-Security-Policy:
   default-src 'self';
-  script-src 'self';
+  script-src 'self' 'unsafe-eval' 'unsafe-inline';
   style-src 'self' 'unsafe-inline';
-  img-src 'self' data:;
+  img-src 'self' data: blob:;
+  font-src 'self' data: blob:;
+  connect-src 'self';
+  frame-src 'self' blob:;
   object-src 'none';
-  frame-ancestors 'none';
   base-uri 'self';
   form-action 'self';
+  frame-ancestors 'none'
 ```
+
+При `USE_HTTPS=true` добавляется `upgrade-insecure-requests` и HSTS; параллельно
+отдаётся `Content-Security-Policy-Report-Only` без `unsafe-eval` с
+`report-uri /api/csp-report`.
 
 ### Производительность
 
@@ -141,46 +176,60 @@ Content-Security-Policy:
 - **Кеширование**: TanStack Query с настройками staleTime
 - **Оптимистичные обновления**: для флагов и bulk операций
 
-## Подключение реального почтового сервера
+## Подключение почтового сервера
 
-### Stalwart Mail Server (JMAP + SMTP)
+### Stalwart Mail Server (JMAP + OAuth 2.1)
 
-Полная реализация для Stalwart Mail Server через JMAP и SMTP доступна в `providers/stalwart-jmap/`.
+Полная реализация для Stalwart Mail Server через JMAP доступна в
+`providers/stalwart-jmap/`. Отправка писем идёт через JMAP `EmailSubmission/set`.
 
 **Быстрый старт:**
 
-1. Установите зависимости (уже включены):
+1. Установите зависимости:
 ```bash
 npm install
 ```
 
-2. Настройте переменные окружения в `.env.local`:
+2. Настройте переменные окружения в `.env.production` (для Docker) или `.env.local`:
+
 ```env
-STALWART_BASE_URL=https://example.com
+# Внутренний адрес Stalwart для server-side запросов (в Docker: http://stalwart:8080)
+STALWART_BASE_URL=http://stalwart:8080
 STALWART_PUBLIC_URL=https://example.com
-STALWART_SMTP_HOST=example.com
-STALWART_SMTP_PORT=587
-STALWART_SMTP_SECURE=false
 OAUTH_CLIENT_ID=mailclient
 OAUTH_REDIRECT_URI=https://example.com/api/auth/oauth/callback
+NEXT_PUBLIC_APP_URL=https://example.com
 # Сгенерируйте: openssl rand -base64 32
 SESSION_SECRET=
+USE_HTTPS=true
+TRUST_PROXY=true
+ALLOWED_ORIGIN_HOSTS=example.com
+# Ключ для npm run backup / restore (не короче 32 символов); иначе берётся SESSION_SECRET
+BACKUP_ENCRYPTION_KEY=
 ```
+
+Полный список переменных и их назначение — в `.env.production.example` и
+[PRODUCTION.md](./PRODUCTION.md#переменные-окружения).
 
 3. Проверьте соединение:
 ```bash
-curl https://example.com/.well-known/jmap
+curl -i https://example.com/.well-known/jmap
 ```
+На Stalwart 0.16 ответ — редирект `307` на `/jmap/session`.
 
 4. Войдите через OAuth: приложение перенаправит вас на сервер Stalwart
    (OAuth 2.1 + PKCE) и вернёт обратно после авторизации. Пароль почтового
-   ящика приложение не хранит.
+   ящика приложение не получает и не хранит.
 
 Вход возможен только через OAuth 2.1 + PKCE: OAuth-клиент заводится в WebUI Stalwart,
-а приложению нужны `STALWART_PUBLIC_URL`, `OAUTH_CLIENT_ID` и `OAUTH_REDIRECT_URI` -
+а приложению нужны `STALWART_PUBLIC_URL`, `OAUTH_CLIENT_ID` и `OAUTH_REDIRECT_URI` —
 см. [DEPLOYMENT.md](./DEPLOYMENT.md#oauth-клиент-для-веб-клиента).
 
-**Подробная документация:** См. `providers/stalwart-jmap/README.md`
+Переменные `STALWART_SMTP_HOST` и `STALWART_SMTP_PORT` используются только для
+TCP-проверки доступности SMTP в `/api/mail/status` и на отправку писем не влияют;
+`STALWART_SMTP_SECURE` эта проверка не читает.
+
+**Подробная документация:** см. `providers/stalwart-jmap/README.md`.
 
 ### Маппинг сущностей
 
@@ -188,8 +237,8 @@ curl https://example.com/.well-known/jmap
 - **JMAP Mailbox.id** → `Folder.id`
 - **JMAP Mailbox.role** → `Folder.role` (inbox/sent/drafts/trash/spam/archive)
 - **JMAP Email.id** → `MessageDetail.id`
-- **JMAP Email.keywords** → `MessageFlags` ($seen → unread, $flagged → starred)
-- **JMAP Blob.id** → `Attachment.id` (скачивание через downloadUrl)
+- **JMAP Email.keywords** → `MessageFlags` (отсутствие `$seen` → `unread`, `$flagged` → `starred`)
+- **JMAP Blob.id** → `Attachment.id` (скачивание через blob download)
 
 ## Структура проекта
 
@@ -197,53 +246,49 @@ curl https://example.com/.well-known/jmap
 mailclient/
 ├── app/                    # Next.js App Router
 │   ├── api/                # BFF Route Handlers
-│   │   ├── auth/          # Аутентификация
-│   │   └── mail/          # Почтовые операции
-│   ├── mail/              # Приватная зона
-│   └── login/             # Страница входа
-├── components/            # React компоненты
-│   ├── ui/               # shadcn/ui компоненты
-│   ├── message-list.tsx  # Виртуализированный список
-│   ├── message-viewer.tsx # Просмотр письма
-│   ├── compose.tsx       # Редактор писем
-│   └── sidebar.tsx       # Боковая панель
-├── lib/                   # Утилиты и хелперы
-│   ├── types.ts          # TypeScript типы
-│   ├── sanitize.ts       # Санитизация HTML
-│   ├── session.ts        # Управление сессиями
-│   ├── rate-limit.ts     # Rate limiting
-│   └── get-provider.ts   # Фабрика провайдеров
-├── providers/             # Mail провайдеры
-│   ├── mail-provider.ts  # Интерфейс
-│   ├── mock/            # Mock реализация
-├── e2e/                  # E2E тесты
-└── lib/__tests__/        # Unit тесты
+│   │   ├── auth/           # OAuth 2.1 + PKCE
+│   │   └── mail/           # Почтовые операции
+│   ├── mail/               # Приватная зона
+│   └── login/              # Страница входа
+├── components/             # React компоненты
+│   ├── ui/                 # shadcn/ui компоненты
+│   ├── message-list.tsx    # Виртуализированный список
+│   ├── message-viewer.tsx  # Просмотр письма
+│   ├── compose.tsx         # Редактор писем
+│   └── sidebar.tsx         # Боковая панель
+├── lib/                    # Утилиты и хелперы
+│   ├── types.ts            # TypeScript типы
+│   ├── sanitize.ts         # Санитизация HTML
+│   ├── session.ts          # Управление сессиями
+│   ├── csrf.ts             # CSRF-проверка
+│   ├── rate-limit.ts       # Rate limiting
+│   └── get-provider.ts     # Фабрика провайдеров
+├── providers/              # Mail провайдеры
+│   ├── mail-provider.ts    # Интерфейс
+│   └── stalwart-jmap/      # Stalwart JMAP provider
+├── config/                 # Nginx и шаблоны Stalwart
+├── scripts/                # Backup, restore, авто-сортировка
+├── e2e/                    # E2E тесты
+└── lib/__tests__/          # Unit тесты
 ```
 
 ## Горячие клавиши
 
-- `j` / `k` - навигация по списку писем
-- `Enter` / `o` - открыть выбранное письмо
-- `c` - создать новое письмо
-- `/` - фокус на поиске
-- `r` - ответить
-- `a` - ответить всем
-- `f` - переслать
-- `#` - удалить
+- `Ctrl+K` / `Cmd+K` — создать новое письмо
+- `j` / `k` — навигация по списку писем
+- `Enter` / `o` — открыть выбранное письмо
+- `/` — фокус на поиске
+- `r` — ответить
+- `f` — переслать
+- `Delete` / `Backspace` — удалить
+- `Esc` — снять выделение
+- `Ctrl+/` / `Cmd+/` — показать подсказку по горячим клавишам
 
 ## Настройки
 
-- **Тема**: светлая/темная (сохраняется в localStorage)
+- **Тема**: светлая/тёмная/системная (сохраняется на сервере)
 - **Блокировка remote images**: по умолчанию включена
 - **Автосохранение черновиков**: каждые 10 секунд
-
-## Генерация данных
-
-Mock provider генерирует тестовые данные:
-
-- По умолчанию: 10,000 писем
-- Для 50k: установите `NEXT_PUBLIC_SEED_SIZE=50000`
-- Seed детерминированный: одинаковые данные между перезапусками
 
 ## Разработка
 
@@ -258,29 +303,6 @@ npm run format
 ```bash
 npm run lint
 ```
-
-## Production Deployment
-
-Для production развертывания используйте один из вариантов:
-
-1. **Docker** (рекомендуется) - см. [PRODUCTION.md](./PRODUCTION.md)
-2. **PM2** - для Node.js окружения  
-3. **Systemd** - для Linux сервисов
-
-**Быстрый старт:**
-```bash
-./deploy.sh production
-```
-
-**Подробная документация:** [PRODUCTION.md](./PRODUCTION.md)
-
-### Основные шаги:
-
-1. Установите переменные окружения (см. `.env.production.example`)
-2. Настройте SSL сертификат (Let's Encrypt)
-3. Настройте Nginx reverse proxy (см. `nginx.conf.example`)
-4. Запустите приложение через Docker, PM2 или Systemd
-5. Настройте мониторинг и логирование
 
 ## Лицензия
 

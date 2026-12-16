@@ -1,8 +1,10 @@
 # ADR 0002: Support Stalwart 0.15 through an administration adapter
 
-Status: Accepted
+Status: Superseded by the Stalwart 0.16 deployment and ADR 0008, ADR 0009, ADR 0010
 
 Date: 2026-07-17
+
+Superseded: 2026-12-09. Production runs Stalwart 0.16, which removed the 0.15 REST Management API. The `StalwartAdminAdapter` mutation boundary was never implemented: ADR 0008 removed HomeMail roles and the instance scope, ADR 0009 keeps Stalwart administration out of HomeMail, and ADR 0010's read-only monitoring was withdrawn on 2026-10-28. The compatibility baseline, version pinning and future migration notes below are retained as history only.
 
 ## Context
 

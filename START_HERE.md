@@ -4,6 +4,12 @@
 
 ### Вариант 1: Docker (Самый простой) ⭐
 
+> ⚠️ Это запуск **новой установки**. Если у вас уже работает Stalwart 0.15,
+> сначала выполните [«Переход с Stalwart 0.15 на 0.16»](./DEPLOYMENT.md#переход-с-stalwart-015-на-016):
+> первый старт 0.16 поверх базы 0.15 безвозвратно удаляет данные. Обновление
+> существующей установки — через `./deploy.sh production` и `docker-compose.migrate.yml`
+> (см. [PRODUCTION.md](./PRODUCTION.md#обновление)).
+
 ```bash
 # 1. Создайте файл конфигурации
 cp .env.production.example .env.production
@@ -11,11 +17,12 @@ cp .env.production.example .env.production
 # 2. Отредактируйте настройки
 nano .env.production
 
-# 3. Запустите
+# 3. Запустите (только для новой установки)
 docker compose -f docker-compose.production.yml up -d
 
-# Готово! Приложение отвечает на Nginx: http://localhost:1080
+# Готово! Приложение отвечает на внутреннем Nginx: http://localhost:1080
 # Снаружи его публикует HTTPS-прокси по вашему домену.
+# Первичная настройка Stalwart и OAuth-клиента — в DEPLOYMENT.md.
 ```
 
 ### Вариант 2: Автоматический скрипт
@@ -27,7 +34,7 @@ docker compose -f docker-compose.production.yml up -d
 Скрипт автоматически:
 - Проверит конфигурацию
 - Установит зависимости
-- Соберет приложение
+- Соберёт приложение
 - Предложит запуск через Docker или PM2
 
 ### Вариант 3: PM2 (Node.js)
@@ -41,15 +48,30 @@ pm2 start npm --name "mailclient" -- start
 ## Что нужно настроить
 
 1. **Переменные окружения** (`.env.production`):
-   - `STALWART_BASE_URL` - URL вашего Stalwart сервера
-   - `STALWART_SMTP_HOST` - SMTP хост
-   - И другие настройки (см. `.env.production.example`)
+   - `STALWART_BASE_URL` — адрес Stalwart для server-side запросов
+   - `STALWART_PUBLIC_URL` — публичный адрес Stalwart для OAuth discovery
+   - `OAUTH_CLIENT_ID`, `OAUTH_REDIRECT_URI` — параметры OAuth-клиента
+   - `SESSION_SECRET`, `BACKUP_ENCRYPTION_KEY` — секреты шифрования
+     (не короче 32 символов; `BACKUP_ENCRYPTION_KEY` необязателен, если задан
+     `SESSION_SECRET`)
+   - `USE_HTTPS`, `TRUST_PROXY`, `ALLOWED_ORIGIN_HOSTS` — настройки HTTPS, прокси
+     и допустимых origin-хостов
+   - Остальные переменные — в `.env.production.example` и
+     [PRODUCTION.md](./PRODUCTION.md#переменные-окружения)
 
-2. **Nginx** (опционально, для HTTPS):
-   - Используйте `nginx.conf.example` как шаблон
+2. **Вход через OAuth 2.1 + PKCE**:
+   - В WebUI Stalwart заведите OAuth-клиент и заполните `.env.production` по
+     [DEPLOYMENT.md](./DEPLOYMENT.md#oauth-клиент-для-веб-клиента)
+   - `STALWART_SMTP_HOST` и `STALWART_SMTP_PORT` нужны только для TCP-проверки
+     доступности SMTP в `/api/mail/status` (`STALWART_SMTP_SECURE` эта проверка не
+     читает), отправка писем идёт через JMAP
+
+3. **Nginx**:
+   - В Docker используется `config/nginx/default.conf` (уже в составе стека)
+   - При установке на хост (PM2/systemd) используйте `nginx.conf.example`
    - Настройте SSL через Let's Encrypt
 
-3. **Firewall**:
+4. **Firewall**:
    ```bash
    sudo ufw allow 80/tcp
    sudo ufw allow 443/tcp
@@ -59,9 +81,10 @@ pm2 start npm --name "mailclient" -- start
 
 ## Документация
 
-- **QUICKSTART.md** - Быстрое руководство
-- **PRODUCTION.md** - Полное руководство по production
-- **README.md** - Основная документация
+- **QUICKSTART.md** — Быстрое руководство
+- **PRODUCTION.md** — Полное руководство по production
+- **DEPLOYMENT.md** — Развёртывание, миграция Stalwart и OAuth-клиент
+- **README.md** — Основная документация
 
 ## Проверка работы
 
@@ -69,12 +92,15 @@ pm2 start npm --name "mailclient" -- start
 # Health check на хосте (через Nginx)
 curl http://localhost:1080/api/health
 
-# Должен вернуть JSON с status: "ok"
+# Анонимный ответ: {"status":"healthy","timestamp":"..."}
 ```
+
+`status` принимает значения `healthy`, `degraded` или `unhealthy`; подробные
+проверки и алерты доступны только с действующей сессией.
 
 ## Проблемы?
 
 1. Проверьте логи: `docker compose -f docker-compose.production.yml logs` или `pm2 logs`
-2. Проверьте переменные окружения
+2. Проверьте переменные окружения, включая настройки OAuth-клиента
 3. Убедитесь, что порты 1080 и 8443 свободны
-4. См. раздел Troubleshooting в PRODUCTION.md
+4. См. раздел Troubleshooting в [PRODUCTION.md](./PRODUCTION.md)
