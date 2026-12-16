@@ -35,6 +35,58 @@ function jsonResponse(body: unknown) {
   } as unknown as Response;
 }
 
+interface TranslateStatusFixture {
+  enabled: boolean;
+  provider: 'disabled' | 'google' | 'libretranslate';
+  external: boolean;
+  languages?: string[];
+}
+
+const LIBRETRANSLATE_STATUS: TranslateStatusFixture = {
+  enabled: true,
+  provider: 'libretranslate',
+  external: false,
+  languages: ['ru', 'en'],
+};
+
+interface TranslateApiOptions {
+  status?: TranslateStatusFixture;
+  translate?: (body: {
+    text: string;
+    targetLang: string;
+    sourceLang?: string;
+    provider?: string;
+  }) => unknown;
+}
+
+// mock at fetch: the component only talks to /api/translate, so the fixture
+// answers both the status GET and the translation POST with their real shapes.
+function mockTranslateApi({
+  status = LIBRETRANSLATE_STATUS,
+  translate = (body) => `translated:${body.text}`,
+}: TranslateApiOptions = {}) {
+  const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
+    if (!init || init.method === 'GET') {
+      return jsonResponse(status);
+    }
+    const body = JSON.parse(String(init.body)) as {
+      text: string;
+      targetLang: string;
+      sourceLang?: string;
+      provider?: string;
+    };
+    return jsonResponse({ translatedText: translate(body) });
+  });
+  vi.stubGlobal('fetch', fetchMock);
+  return fetchMock;
+}
+
+function translationCalls(fetchMock: ReturnType<typeof vi.fn>) {
+  return fetchMock.mock.calls.filter(
+    (call) => (call[1] as RequestInit | undefined)?.method === 'POST'
+  );
+}
+
 describe('MessageTranslator', () => {
   afterEach(() => {
     vi.unstubAllGlobals();
@@ -42,36 +94,34 @@ describe('MessageTranslator', () => {
   });
 
   it('translates the text of an HTML email and shows the translation immediately', async () => {
-    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
-      const body = JSON.parse(String(init?.body)) as { text: string };
-      return jsonResponse({ translatedText: `translated:${body.text}` });
-    });
-    vi.stubGlobal('fetch', fetchMock);
+    const fetchMock = mockTranslateApi();
 
     renderTranslator({
       originalText: '',
       originalHtml: '<p>Hello <strong>world</strong></p>',
     });
 
-    fireEvent.click(screen.getByRole('button', { name: /Перевести/ }));
+    const translateButton = await screen.findByRole('button', { name: /Перевести/ });
+    expect(screen.queryByText(/внешний сервис/)).toBeNull();
+    fireEvent.click(translateButton);
 
     await waitFor(() => {
       expect(screen.getByText('translated:Hello world')).toBeInTheDocument();
     });
 
-    const requestBody = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body)) as {
+    const postCall = translationCalls(fetchMock)[0];
+    const requestBody = JSON.parse(String((postCall?.[1] as RequestInit).body)) as {
       text: string;
+      provider?: string;
     };
     expect(requestBody.text).toBe('Hello world');
+    expect(requestBody.provider).toBe('libretranslate');
     expect(screen.getByText('Перевод')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Показать оригинал' })).toBeInTheDocument();
   });
 
   it('never renders email HTML classes in the application DOM', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async () => jsonResponse({ translatedText: 'Переведённый текст' })),
-    );
+    mockTranslateApi({ translate: () => 'Переведённый текст' });
 
     const { container } = renderTranslator({
       originalText: 'Overlay',
@@ -80,7 +130,8 @@ describe('MessageTranslator', () => {
 
     expect(container.querySelector('.fixed, .inset-0, .z-50')).toBeNull();
 
-    fireEvent.click(screen.getByRole('button', { name: /Перевести/ }));
+    const translateButton = await screen.findByRole('button', { name: /Перевести/ });
+    fireEvent.click(translateButton);
 
     await waitFor(() => {
       expect(screen.getByText('Переведённый текст')).toBeInTheDocument();
@@ -98,27 +149,149 @@ describe('MessageTranslator', () => {
   });
 
   it('splits text longer than the API limit into bounded translation requests', async () => {
-    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
-      const body = JSON.parse(String(init?.body)) as { text: string };
-      return jsonResponse({ translatedText: `[${body.text.slice(0, 5)}]` });
+    const fetchMock = mockTranslateApi({
+      translate: (body) => `[${body.text.slice(0, 5)}]`,
     });
-    vi.stubGlobal('fetch', fetchMock);
 
     renderTranslator({ originalText: 'alpha '.repeat(1200) });
 
-    fireEvent.click(screen.getByRole('button', { name: /Перевести/ }));
+    const translateButton = await screen.findByRole('button', { name: /Перевести/ });
+    fireEvent.click(translateButton);
 
     await waitFor(() => {
-      expect(fetchMock.mock.calls.length).toBeGreaterThan(1);
+      expect(translationCalls(fetchMock).length).toBeGreaterThan(1);
     });
 
-    for (const call of fetchMock.mock.calls) {
-      const body = JSON.parse(String(call[1]?.body)) as { text: string };
+    for (const call of translationCalls(fetchMock)) {
+      const body = JSON.parse(String((call[1] as RequestInit).body)) as { text: string };
       expect(body.text.length).toBeLessThanOrEqual(5000);
     }
 
     await waitFor(() => {
       expect(screen.getByText(/\[alpha\]/)).toBeInTheDocument();
     });
+  });
+
+  it('hides the translate action and explains that translation is unavailable when disabled', async () => {
+    const fetchMock = mockTranslateApi({
+      status: { enabled: false, provider: 'disabled', external: false },
+    });
+
+    renderTranslator({ originalText: 'hello' });
+
+    expect(await screen.findByText('Переводчик не настроен')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Перевести/ })).toBeNull();
+    expect(translationCalls(fetchMock)).toHaveLength(0);
+  });
+
+  it('warns before sending text to the external Google provider', async () => {
+    const fetchMock = mockTranslateApi({
+      status: { enabled: true, provider: 'google', external: true, languages: ['ru', 'en'] },
+    });
+
+    renderTranslator({ originalText: 'hello' });
+
+    expect(
+      await screen.findByText('Текст письма будет отправлен во внешний сервис Google Translate.')
+    ).toBeInTheDocument();
+    expect(translationCalls(fetchMock)).toHaveLength(0);
+
+    fireEvent.click(screen.getByRole('button', { name: /Перевести/ }));
+    await waitFor(() => {
+      expect(translationCalls(fetchMock)).toHaveLength(1);
+    });
+    const requestBody = JSON.parse(
+      String((translationCalls(fetchMock)[0]?.[1] as RequestInit).body)
+    ) as { provider?: string };
+    expect(requestBody.provider).toBe('google');
+  });
+
+  it('offers only the languages loaded on the LibreTranslate instance', async () => {
+    mockTranslateApi({
+      status: {
+        enabled: true,
+        provider: 'libretranslate',
+        external: false,
+        languages: ['en', 'ru'],
+      },
+    });
+
+    renderTranslator({ originalText: 'hello' });
+
+    await screen.findByRole('button', { name: /Перевести/ });
+    const options = screen.getAllByRole('option');
+    expect(options.map((option) => option.getAttribute('value'))).toEqual(['en', 'ru']);
+    expect(options.map((option) => option.textContent)).toEqual(['English', 'Русский']);
+  });
+
+  it('selects a loaded target language when the default is unavailable', async () => {
+    const fetchMock = mockTranslateApi({
+      status: {
+        enabled: true,
+        provider: 'libretranslate',
+        external: false,
+        languages: ['en'],
+      },
+    });
+
+    renderTranslator({ originalText: 'hello' });
+
+    const translateButton = await screen.findByRole('button', { name: /Перевести/ });
+    expect(screen.getByRole('combobox')).toHaveValue('en');
+
+    fireEvent.click(translateButton);
+    await waitFor(() => {
+      expect(translationCalls(fetchMock)).toHaveLength(1);
+    });
+    const requestBody = JSON.parse(
+      String((translationCalls(fetchMock)[0]?.[1] as RequestInit).body)
+    ) as { targetLang?: string };
+    expect(requestBody.targetLang).toBe('en');
+  });
+
+  it('shows a temporary outage and retries when LibreTranslate languages are unavailable', async () => {
+    let statusCalls = 0;
+    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
+      if (!init || init.method === 'GET') {
+        statusCalls += 1;
+        return jsonResponse({
+          enabled: true,
+          provider: 'libretranslate',
+          external: false,
+          languages: statusCalls === 1 ? [] : ['en', 'ru'],
+        });
+      }
+      return jsonResponse({ translatedText: 'translated' });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    renderTranslator({ originalText: 'hello' });
+
+    expect(await screen.findByText('Переводчик временно недоступен')).toBeInTheDocument();
+    expect(screen.queryByRole('combobox')).toBeNull();
+    expect(screen.queryByRole('button', { name: /Перевести/ })).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Повторить' }));
+
+    expect(await screen.findByRole('button', { name: /Перевести/ })).toBeInTheDocument();
+    expect(statusCalls).toBe(2);
+    expect(screen.getAllByRole('option').map((option) => option.getAttribute('value'))).toEqual(
+      ['en', 'ru']
+    );
+  });
+
+  it('reports translation as unavailable when the status request fails', async () => {
+    const fetchMock = vi.fn(async () => ({
+      ok: false,
+      status: 503,
+      json: async () => LIBRETRANSLATE_STATUS,
+    }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    renderTranslator({ originalText: 'hello' });
+
+    expect(await screen.findByText('Переводчик не настроен')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Перевести/ })).toBeNull();
+    expect(translationCalls(fetchMock)).toHaveLength(0);
   });
 });
