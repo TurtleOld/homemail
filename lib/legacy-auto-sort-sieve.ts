@@ -10,6 +10,7 @@
 import { logger } from '@/lib/logger';
 import type { MailProvider } from '@/providers/mail-provider';
 import type { SieveScript } from '@/lib/types';
+import { UnsupportedCapabilityError } from '@/providers/stalwart-jmap/jmap-capabilities';
 
 export const LEGACY_AUTO_SORT_SCRIPT_NAME = 'mailclient-auto-sort';
 
@@ -24,23 +25,6 @@ const GENERATED_SIMPLE_CONDITION_RE =
   /^(?:(?:not )?header :(?:is|contains|matches) "(?:[^"\\]|\\.)*" "(?:[^"\\]|\\.)*"|size :(?:over|under) \d+)$/;
 
 export type LegacyAutoSortSieveCleanupResult = 'removed' | 'absent' | 'conflict' | 'unsupported';
-
-interface SieveScriptProvider {
-  getSieveScriptsWithState?(
-    accountId: string,
-    options?: { includeContent?: boolean }
-  ): Promise<{ scripts: SieveScript[]; state?: string }>;
-  getSieveScripts?(
-    accountId: string,
-    options?: { includeContent?: boolean }
-  ): Promise<SieveScript[]>;
-  getSieveScriptContent?(blobId: string, accountId: string): Promise<string>;
-  deleteSieveScript?(
-    id: string,
-    accountId: string,
-    options?: { state?: string }
-  ): Promise<void>;
-}
 
 declare global {
   var __legacyAutoSortSieveConfirmedAccounts: Set<string> | undefined;
@@ -330,13 +314,12 @@ export async function cleanupLegacyAutoSortSieve(
   accountId: string,
   provider: MailProvider
 ): Promise<LegacyAutoSortSieveCleanupResult> {
-  const sieveProvider = provider as unknown as SieveScriptProvider;
-  if (typeof sieveProvider.deleteSieveScript !== 'function') {
+  if (typeof provider.deleteSieveScript !== 'function') {
     return 'unsupported';
   }
   if (
-    typeof sieveProvider.getSieveScriptsWithState !== 'function' &&
-    typeof sieveProvider.getSieveScripts !== 'function'
+    typeof provider.getSieveScriptsWithState !== 'function' &&
+    typeof provider.getSieveScripts !== 'function'
   ) {
     return 'unsupported';
   }
@@ -344,14 +327,23 @@ export async function cleanupLegacyAutoSortSieve(
   let scripts: SieveScript[];
   let state: string | undefined;
 
-  if (typeof sieveProvider.getSieveScriptsWithState === 'function') {
-    const listed = await sieveProvider.getSieveScriptsWithState(accountId, {
-      includeContent: false,
-    });
-    scripts = listed.scripts;
-    state = listed.state;
-  } else {
-    scripts = await sieveProvider.getSieveScripts!(accountId, { includeContent: false });
+  try {
+    if (typeof provider.getSieveScriptsWithState === 'function') {
+      const listed = await provider.getSieveScriptsWithState(accountId, {
+        includeContent: false,
+      });
+      scripts = listed.scripts;
+      state = listed.state;
+    } else if (typeof provider.getSieveScripts === 'function') {
+      scripts = await provider.getSieveScripts(accountId, { includeContent: false });
+    } else {
+      return 'unsupported';
+    }
+  } catch (error) {
+    if (error instanceof UnsupportedCapabilityError) {
+      return 'unsupported';
+    }
+    throw error;
   }
 
   const active = scripts.find((script) => script.isActive);
@@ -363,9 +355,9 @@ export async function cleanupLegacyAutoSortSieve(
   if (
     content === undefined &&
     active.blobId &&
-    typeof sieveProvider.getSieveScriptContent === 'function'
+    typeof provider.getSieveScriptContent === 'function'
   ) {
-    content = await sieveProvider.getSieveScriptContent(active.blobId, accountId);
+    content = await provider.getSieveScriptContent(active.blobId, accountId);
   }
   if (content === undefined) {
     throw new Error('Sieve script content is unavailable for the legacy auto-sort script');
@@ -380,10 +372,17 @@ export async function cleanupLegacyAutoSortSieve(
     return 'conflict';
   }
 
-  if (state) {
-    await sieveProvider.deleteSieveScript(active.id, accountId, { state });
-  } else {
-    await sieveProvider.deleteSieveScript(active.id, accountId);
+  try {
+    if (state) {
+      await provider.deleteSieveScript(active.id, accountId, { state });
+    } else {
+      await provider.deleteSieveScript(active.id, accountId);
+    }
+  } catch (error) {
+    if (error instanceof UnsupportedCapabilityError) {
+      return 'unsupported';
+    }
+    throw error;
   }
   return 'removed';
 }

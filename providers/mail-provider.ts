@@ -12,6 +12,7 @@ import type {
   MessageSourceHandle,
   OutgoingAttachment,
   SavedDraft,
+  SieveScript,
 } from '@/lib/types';
 
 /** A draft with attachment content decoded, as a provider stores it. */
@@ -49,6 +50,20 @@ export class SendUnknownError extends Error {
 export interface SendMessageResult {
   messageId: string;
   sentFolderMoveFailed?: boolean;
+}
+
+/** Raw message handed to a provider's native import operation. */
+export interface ImportMessageInput {
+  emlContent?: string | Buffer | Uint8Array;
+  folderId?: string;
+  date?: Date;
+  from?: { email: string; name?: string };
+  to?: Array<{ email: string }>;
+  cc?: Array<{ email: string }>;
+  bcc?: Array<{ email: string }>;
+  subject?: string;
+  html?: string;
+  attachments?: Array<{ filename: string; mime: string; data: Buffer }>;
 }
 
 export interface MailProvider {
@@ -147,4 +162,35 @@ export interface MailProvider {
     accountId: string,
     callback: (event: { type: string; data: any }) => void
   ): () => void;
+  /** Reads Sieve scripts of the account through the server's Sieve capability. */
+  getSieveScripts?(
+    accountId: string,
+    options?: { includeContent?: boolean }
+  ): Promise<SieveScript[]>;
+  getSieveScriptsWithState?(
+    accountId: string,
+    options?: { includeContent?: boolean }
+  ): Promise<{ scripts: SieveScript[]; state?: string }>;
+  getSieveScriptContent?(blobId: string, accountId: string): Promise<string>;
+  createOrUpdateSieveScript?(params: {
+    accountId: string;
+    existingId?: string;
+    name: string | null;
+    content: string;
+    activate?: boolean;
+  }): Promise<{ id: string; blobId: string }>;
+  deleteSieveScript?(
+    id: string,
+    accountId: string,
+    options?: { state?: string }
+  ): Promise<void>;
+  validateSieveScript?(content: string, accountId: string): Promise<{ valid: boolean; error?: string }>;
+  /** Imports a raw RFC 822 message into the account's mail store. */
+  importMessage?(accountId: string, message: ImportMessageInput): Promise<string>;
+  /** Synchronises account aliases with the server identities. */
+  syncAliases?(
+    accountId: string,
+    aliases: Array<{ email: string; name?: string }>,
+    options?: { removedEmails?: string[] }
+  ): Promise<void>;
 }

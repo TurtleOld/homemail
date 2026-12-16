@@ -3,10 +3,11 @@ import { z } from 'zod';
 import { getSession } from '@/lib/session';
 import { getMailProviderForAccount } from '@/lib/get-provider';
 import { oauthReauthorizationResponse } from '@/lib/mail-route-errors';
-import type { StalwartJMAPProvider } from '@/providers/stalwart-jmap/stalwart-provider';
+import { UnsupportedCapabilityError } from '@/providers/stalwart-jmap/jmap-capabilities';
 
-function getSieveProvider(accountId: string): StalwartJMAPProvider {
-  return getMailProviderForAccount(accountId) as StalwartJMAPProvider;
+function unsupportedSieveResponse(error: unknown): NextResponse | null {
+  if (!(error instanceof UnsupportedCapabilityError)) return null;
+  return NextResponse.json({ error: 'Sieve is not supported by this server' }, { status: 501 });
 }
 
 export async function GET(_request: NextRequest) {
@@ -16,13 +17,20 @@ export async function GET(_request: NextRequest) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
 
-    const provider = getSieveProvider(session.accountId);
+    const provider = getMailProviderForAccount(session.accountId);
+    if (typeof provider.getSieveScripts !== 'function') {
+      return NextResponse.json({ error: 'Sieve is not supported by provider' }, { status: 501 });
+    }
     const scripts = await provider.getSieveScripts(session.accountId);
     return NextResponse.json(scripts);
   } catch (error) {
     const reauthorization = oauthReauthorizationResponse(error);
     if (reauthorization) {
       return reauthorization;
+    }
+    const unsupported = unsupportedSieveResponse(error);
+    if (unsupported) {
+      return unsupported;
     }
 
     console.error('[sieve] Error fetching scripts:', error);
@@ -47,7 +55,10 @@ export async function POST(request: NextRequest) {
     const body = await request.json();
     const data = postSchema.parse(body);
 
-    const provider = getSieveProvider(session.accountId);
+    const provider = getMailProviderForAccount(session.accountId);
+    if (typeof provider.createOrUpdateSieveScript !== 'function') {
+      return NextResponse.json({ error: 'Sieve is not supported by provider' }, { status: 501 });
+    }
     const result = await provider.createOrUpdateSieveScript({
       accountId: session.accountId,
       existingId: data.id,
@@ -61,6 +72,10 @@ export async function POST(request: NextRequest) {
     const reauthorization = oauthReauthorizationResponse(error);
     if (reauthorization) {
       return reauthorization;
+    }
+    const unsupported = unsupportedSieveResponse(error);
+    if (unsupported) {
+      return unsupported;
     }
 
     if (error instanceof z.ZodError) {
@@ -83,13 +98,20 @@ export async function DELETE(request: NextRequest) {
       return NextResponse.json({ error: 'Script ID required' }, { status: 400 });
     }
 
-    const provider = getSieveProvider(session.accountId);
+    const provider = getMailProviderForAccount(session.accountId);
+    if (typeof provider.deleteSieveScript !== 'function') {
+      return NextResponse.json({ error: 'Sieve is not supported by provider' }, { status: 501 });
+    }
     await provider.deleteSieveScript(id, session.accountId);
     return NextResponse.json({ success: true });
   } catch (error) {
     const reauthorization = oauthReauthorizationResponse(error);
     if (reauthorization) {
       return reauthorization;
+    }
+    const unsupported = unsupportedSieveResponse(error);
+    if (unsupported) {
+      return unsupported;
     }
 
     console.error('[sieve] Error deleting script:', error);

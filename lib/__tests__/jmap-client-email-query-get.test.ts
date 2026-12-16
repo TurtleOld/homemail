@@ -10,7 +10,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { JMAPClient, UnsupportedFilterError } from '@/providers/stalwart-jmap/jmap-client';
 
 /**
- * Builds a client whose session and URL resolution never touch the network.
+ * Builds a client whose session never touches the network.
  *
  * Args:
  *   maxObjectsInGet: Limit the session advertises for one Email/get call.
@@ -24,9 +24,6 @@ function createClient(maxObjectsInGet = 200) {
     apiUrl: 'http://stalwart:8080/jmap',
     capabilities: { 'urn:ietf:params:jmap:core': { maxObjectsInGet } },
   } as never);
-  (client as unknown as { resolveUrlToIp: (url: string) => Promise<string> }).resolveUrlToIp = (
-    url: string
-  ) => Promise.resolve(url);
   return client;
 }
 

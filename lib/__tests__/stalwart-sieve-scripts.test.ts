@@ -11,7 +11,16 @@ import { StalwartJMAPProvider } from '@/providers/stalwart-jmap/stalwart-provide
 
 const SESSION = {
   primaryAccounts: { mail: 'account-1' },
-  accounts: { 'account-1': {} },
+  capabilities: {
+    'urn:ietf:params:jmap:sieve': { implementation: 'test' },
+  },
+  accounts: {
+    'account-1': {
+      accountCapabilities: {
+        'urn:ietf:params:jmap:sieve': { maxSizeScriptName: 512 },
+      },
+    },
+  },
 };
 
 const SCRIPTS = [

@@ -5,7 +5,8 @@ import {
   generateCodeChallenge,
   generateState,
   buildAuthorizationUrl,
-  STALWART_OAUTH_SCOPES,
+  OAuthMailScopeUnavailableError,
+  resolveOAuthScopes,
 } from '@/lib/oauth-pkce';
 import { storeOAuthState } from '@/lib/oauth-state-store';
 import { setOAuthStateCookie } from '@/lib/oauth-state-cookie';
@@ -118,7 +119,7 @@ export async function GET(request: NextRequest) {
       authorizationEndpoint: endpoints.authorization_endpoint,
       clientId,
       redirectUri,
-      scopes: STALWART_OAUTH_SCOPES,
+      scopes: resolveOAuthScopes(endpoints.scopes_supported),
       state,
       codeChallenge,
     });
@@ -145,6 +146,15 @@ export async function GET(request: NextRequest) {
     // 7. Redirect to Stalwart OAuth authorization endpoint
     return NextResponse.redirect(authorizationUrl);
   } catch (error) {
+    if (error instanceof OAuthMailScopeUnavailableError) {
+      logger.error('[OAuth Authorize] Mail scope unavailable', {
+        message: error.message,
+      });
+      return NextResponse.json(
+        { error: 'OAuth server does not advertise a mail scope', unavailable: true },
+        { status: 503 }
+      );
+    }
     logger.error('[OAuth Authorize] Error', {
       message: error instanceof Error ? error.message : String(error),
     });

@@ -108,8 +108,8 @@ export async function POST(request: NextRequest) {
       }
     }
 
-    if (provider && 'importMessage' in provider) {
-      const messageId = await (provider as any).importMessage(session.accountId, {
+    if (typeof provider.importMessage === 'function') {
+      const messageId = await provider.importMessage(session.accountId, {
         emlContent: data.emlBase64 !== undefined ? emlBuffer : data.emlContent,
         from: { email: from.address, name: from.name },
         to: to.map((email) => ({ email })),

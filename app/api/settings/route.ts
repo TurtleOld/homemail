@@ -233,7 +233,7 @@ export async function POST(request: NextRequest) {
 
         try {
           const provider = getMailProviderForAccount(session.accountId);
-          if (provider && typeof (provider as any).syncAliases === 'function') {
+          if (typeof provider.syncAliases === 'function') {
             const identities = data.aliases.map((alias) => ({
               email: alias.email,
               name: alias.name,
@@ -246,11 +246,11 @@ export async function POST(request: NextRequest) {
               .filter((email) => !desiredEmails.has(email.toLowerCase()));
 
             if (removedEmails.length > 0) {
-              await (provider as any).syncAliases(session.accountId, identities, {
+              await provider.syncAliases(session.accountId, identities, {
                 removedEmails,
               });
             } else {
-              await (provider as any).syncAliases(session.accountId, identities);
+              await provider.syncAliases(session.accountId, identities);
             }
             logger.info(`Synchronized ${data.aliases.length} aliases with server`);
           }
