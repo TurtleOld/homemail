@@ -134,7 +134,10 @@ describe('JMAPClient.downloadBlob', () => {
       );
       expect(fetchMock).toHaveBeenCalledWith(
         'http://172.17.0.2:8080/jmap/download/account-1/blob-1/a.eml',
-        { headers: { Authorization: 'Bearer token' } }
+        {
+          headers: { Authorization: 'Bearer token' },
+          signal: expect.any(AbortSignal),
+        }
       );
     } finally {
       vi.unstubAllGlobals();

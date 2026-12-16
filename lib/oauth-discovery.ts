@@ -7,6 +7,19 @@ const DISCOVERY_PATH = '/.well-known/oauth-authorization-server';
  */
 const PLACEHOLDER_DISCOVERY_HOST = 'example.com';
 
+// Discovery is metadata of the authorization server: it changes rarely, and a
+// process that refetched it per request spent a round trip and a worker slot on
+// every refresh and revocation.
+const DISCOVERY_CACHE_TTL_MS = 3600000;
+const OAUTH_DISCOVERY_TIMEOUT_MS = 10_000;
+
+interface CachedDiscovery {
+  response: OAuthDiscoveryResponse;
+  expiresAt: number;
+}
+
+const discoveryCache = new Map<string, CachedDiscovery>();
+
 function trimTrailingSlashes(url: string): string {
   return url.replace(/\/+$/, '');
 }
@@ -97,9 +110,6 @@ export interface OAuthDiscoveryResponse {
 
 export class OAuthDiscovery {
   private readonly discoveryUrl: string;
-  private cachedDiscovery: OAuthDiscoveryResponse | null = null;
-  private cacheExpiry: number = 0;
-  private readonly CACHE_TTL = 3600000;
 
   constructor(discoveryUrl: string) {
     this.discoveryUrl = discoveryUrl.replace(/\/$/, '');
@@ -117,9 +127,10 @@ export class OAuthDiscovery {
    */
   async discover(signal?: AbortSignal): Promise<OAuthDiscoveryResponse> {
     const now = Date.now();
-    
-    if (this.cachedDiscovery && this.cacheExpiry > now) {
-      return this.cachedDiscovery;
+
+    const cached = discoveryCache.get(this.discoveryUrl);
+    if (cached && cached.expiresAt > now) {
+      return cached.response;
     }
 
     try {
@@ -131,7 +142,7 @@ export class OAuthDiscovery {
         headers: {
           'Accept': 'application/json',
         },
-        signal,
+        signal: signal ?? AbortSignal.timeout(OAUTH_DISCOVERY_TIMEOUT_MS),
       });
 
       if (!response.ok) {
@@ -227,8 +238,10 @@ export class OAuthDiscovery {
 
       logger.info(`[OAuthDiscovery] Discovery successful, issuer: ${discovered.issuer}, device_endpoint: ${discovered.device_authorization_endpoint || 'not advertised'}`);
 
-      this.cachedDiscovery = discovered;
-      this.cacheExpiry = now + this.CACHE_TTL;
+      discoveryCache.set(this.discoveryUrl, {
+        response: discovered,
+        expiresAt: Date.now() + DISCOVERY_CACHE_TTL_MS,
+      });
 
       return discovered;
     } catch (error) {
@@ -253,7 +266,6 @@ export class OAuthDiscovery {
   }
 
   clearCache(): void {
-    this.cachedDiscovery = null;
-    this.cacheExpiry = 0;
+    discoveryCache.delete(this.discoveryUrl);
   }
 }

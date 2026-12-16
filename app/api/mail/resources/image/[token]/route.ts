@@ -32,6 +32,46 @@ function imageResponse(data: Buffer, mime: string, cacheControl: string, status 
   });
 }
 
+/**
+ * Reads an attachment stream until it ends or exceeds the byte limit.
+ *
+ * Args:
+ *   stream: Attachment content stream.
+ *   maxBytes: Largest content accepted.
+ *
+ * Returns:
+ *   The content, or null when the stream is larger than the limit. The stream
+ *   is cancelled as soon as the limit is crossed.
+ */
+async function readStreamWithLimit(
+  stream: ReadableStream<Uint8Array>,
+  maxBytes: number,
+): Promise<Buffer | null> {
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return null;
+      }
+      chunks.push(value);
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // The lock is already gone when the stream was cancelled.
+    }
+  }
+  return Buffer.concat(chunks);
+}
+
 function placeholder(reason: string, token?: string, observable = true): NextResponse {
   if (observable) {
     logger.warn('[ProtectedImage]', {
@@ -71,14 +111,18 @@ export async function GET(
     }
 
     const provider = getMailProviderForAccount(session.accountId);
-    const attachment = await provider.getAttachment(
+    const attachment = await provider.getAttachmentStream(
       session.accountId,
       payload.messageId,
       payload.attachmentId,
     );
-    if (!attachment || attachment.data.length > MAX_IMAGE_BYTES) return placeholder('cid_unavailable', token);
-    const mime = validateImageBytes(attachment.data, attachment.mime);
-    return imageResponse(attachment.data, mime, 'private, max-age=600');
+    if (!attachment || attachment.size > MAX_IMAGE_BYTES) {
+      return placeholder('cid_unavailable', token);
+    }
+    const data = await readStreamWithLimit(await attachment.openStream(), MAX_IMAGE_BYTES);
+    if (!data) return placeholder('cid_unavailable', token);
+    const mime = validateImageBytes(data, attachment.mime);
+    return imageResponse(data, mime, 'private, max-age=600');
   } catch (error) {
     return placeholder(error instanceof ProtectedImageError ? error.code : 'resource_failed', token);
   }

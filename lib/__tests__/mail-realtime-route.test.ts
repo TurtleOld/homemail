@@ -195,4 +195,24 @@ describe('mail realtime SSE connection accounting', () => {
 
     expect(statuses).toEqual([200, 200, 200, 200, 200, 200]);
   });
+
+  it('notifies the client and closes the stream when the grant needs reauthorization', async () => {
+    mocks.getSession.mockResolvedValue({ accountId: 'reauth-account' });
+    const response = await GET(realtimeRequest());
+    const reader = response.body!.getReader();
+    const decoder = new TextDecoder();
+    await reader.read();
+
+    const onEvent = mocks.subscribeToUpdates.mock.calls[0][1];
+    onEvent({ type: 'oauth.reauthorization_required', data: { accountId: 'reauth-account' } });
+
+    const notice = await reader.read();
+    const chunk = decoder.decode(notice.value);
+    expect(chunk).toContain('event: oauth.reauthorization_required');
+    expect(chunk).toContain('requiresOAuth');
+    expect((await reader.read()).done).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(mocks.subscribeToUpdates.mock.results[0].value).toHaveBeenCalledTimes(1);
+  });
+
 });

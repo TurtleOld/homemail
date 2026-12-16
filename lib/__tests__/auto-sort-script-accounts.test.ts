@@ -39,10 +39,14 @@ vi.mock('@/lib/auto-sort-processed-cache', () => ({
 vi.mock('@/lib/logger', () => ({ logger: mocks.logger }));
 
 import { processAutoSortRules } from '@/scripts/process-auto-sort-rules';
+import { isAutoSortAccountPaused, pauseAutoSortAccount } from '@/lib/auto-sort-pause';
+import { OAuthReauthorizationRequiredError } from '@/lib/oauth-errors';
 
 describe('auto-sort sweep account discovery', () => {
   beforeEach(() => {
     vi.resetAllMocks();
+    (globalThis as { __autoSortPausedAccounts?: Map<string, number> }).__autoSortPausedAccounts =
+      new Map();
     mocks.readStorage.mockResolvedValue([{ id: 'legacy@example.test' }]);
     mocks.loadRules.mockResolvedValue([]);
     mocks.loadProcessedMessages.mockResolvedValue({ ids: {} });
@@ -106,4 +110,43 @@ describe('auto-sort sweep account discovery', () => {
     releaseRules?.();
     await Promise.all([first, second]);
   });
+
+  it('skips a paused account during the periodic sweep', async () => {
+    mocks.loadTokens.mockResolvedValue(
+      new Map([
+        ['paused@example.test', { accessToken: 'token', tokenType: 'Bearer' }],
+        ['active@example.test', { accessToken: 'token', tokenType: 'Bearer' }],
+      ])
+    );
+    pauseAutoSortAccount('paused@example.test');
+    mocks.getMailProviderForAccount.mockReturnValue({
+      getFolders: vi.fn().mockResolvedValue([]),
+    });
+
+    await processAutoSortRules();
+
+    expect(mocks.getMailProviderForAccount).toHaveBeenCalledTimes(1);
+    expect(mocks.getMailProviderForAccount).toHaveBeenCalledWith('active@example.test');
+  });
+
+  it('pauses an account whose sweep is rejected for reauthorization', async () => {
+    mocks.loadTokens.mockResolvedValue(
+      new Map([['rejected@example.test', { accessToken: 'token', tokenType: 'Bearer' }]])
+    );
+    mocks.loadRules.mockResolvedValue([
+      { id: 'rule-1', name: 'Rule', enabled: true, conditions: [], actions: [] },
+    ]);
+    mocks.getMailProviderForAccount.mockReturnValue({
+      getFolders: vi.fn().mockRejectedValue(new OAuthReauthorizationRequiredError()),
+    });
+
+    await processAutoSortRules();
+
+    expect(isAutoSortAccountPaused('rejected@example.test')).toBe(true);
+
+    await processAutoSortRules();
+
+    expect(mocks.getMailProviderForAccount).toHaveBeenCalledTimes(1);
+  });
+
 });

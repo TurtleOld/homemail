@@ -64,6 +64,8 @@ vi.mock('@/lib/logger', () => ({
 }));
 
 import { startAutoSortDaemon } from '@/lib/auto-sort-daemon';
+import { checkMessageMatchesRule } from '@/lib/apply-auto-sort-rules';
+import { OAuthReauthorizationRequiredError } from '@/lib/oauth-errors';
 
 /** Number of events the queue keeps before it starts deferring them. */
 const QUEUE_CAPACITY = 200;
@@ -99,6 +101,10 @@ beforeEach(() => {
   globalThis.__autoSortDaemonDeferredEvents = new Map();
   globalThis.__autoSortDaemonMessageHandlers = new Map();
   globalThis.__autoSortDaemonSpilledBacklog = new Set();
+  globalThis.__autoSortDaemonQueueTokens = new Map();
+  globalThis.__autoSortDaemonAccountGenerations = new Map();
+  (globalThis as { __autoSortPausedAccounts?: Map<string, number> }).__autoSortPausedAccounts =
+    new Map();
 
   mocks.loadTokens.mockResolvedValue(
     new Map([['acc-1', { accessToken: 'access-token', tokenType: 'Bearer' }]])
@@ -165,6 +171,10 @@ afterEach(() => {
   globalThis.__autoSortDaemonDeferredEvents = undefined;
   globalThis.__autoSortDaemonMessageHandlers = undefined;
   globalThis.__autoSortDaemonSpilledBacklog = undefined;
+  globalThis.__autoSortDaemonQueueTokens = undefined;
+  globalThis.__autoSortDaemonAccountGenerations = undefined;
+  (globalThis as { __autoSortPausedAccounts?: Map<string, number> }).__autoSortPausedAccounts =
+    undefined;
 });
 
 describe('auto-sort daemon periodic runs', () => {
@@ -230,6 +240,68 @@ describe('auto-sort daemon periodic runs', () => {
     await vi.advanceTimersByTimeAsync(10);
 
     expect(mocks.markJobFailed).toHaveBeenCalledWith('job-fail', 'Failed to process filter job');
+  });
+
+
+  it('fails a manual job instead of completing it when an action needs reauthorization', async () => {
+    mocks.claimNextPendingJob.mockResolvedValueOnce({
+      id: 'job-reauth',
+      accountId: 'acc-1',
+      mode: 'apply',
+      ruleId: 'rule-1',
+      status: 'processing',
+      createdAt: new Date(0),
+    });
+    mocks.loadRules.mockResolvedValue([
+      {
+        id: 'rule-1',
+        name: 'Move to spam',
+        enabled: true,
+        conditions: { logic: 'AND', conditions: [] },
+        actions: [{ type: 'moveToFolder', folderId: 'spam' }],
+        priority: 1,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      },
+    ]);
+    vi.mocked(checkMessageMatchesRule).mockResolvedValue(true);
+    const bulkUpdateMessages = vi
+      .fn()
+      .mockRejectedValue(new OAuthReauthorizationRequiredError());
+    mocks.getProviderForAccount.mockReturnValue({
+      subscribeToUpdates: mocks.subscribeToUpdates,
+      getFolders: vi.fn().mockResolvedValue([
+        { id: 'inbox', name: 'Inbox', role: 'inbox', unreadCount: 0 },
+        { id: 'spam', name: 'Spam', role: 'spam', unreadCount: 0 },
+      ]),
+      getAccount: mocks.getAccount,
+      getMessage: mocks.getMessage,
+      getMessages: vi.fn().mockResolvedValue({
+        messages: [
+          {
+            id: 'msg-1',
+            from: { email: 'sender@example.test' },
+            to: [],
+            subject: 'Hi',
+            snippet: '',
+            date: new Date(0),
+            flags: { unread: true, starred: false, important: false, hasAttachments: false },
+            size: 1,
+          },
+        ],
+      }),
+      bulkUpdateMessages,
+    });
+
+    await startAutoSortDaemon();
+    await vi.advanceTimersByTimeAsync(1000);
+
+    expect(bulkUpdateMessages).toHaveBeenCalled();
+    expect(mocks.markJobCompleted).not.toHaveBeenCalled();
+    expect(mocks.markJobFailed).toHaveBeenCalledWith(
+      'job-reauth',
+      'Failed to process filter job'
+    );
   });
 
   it('reloads the folder cache once it expires', async () => {
@@ -461,4 +533,24 @@ describe('auto-sort daemon push deduplication', () => {
     );
     expect(storedUnder('pushSentMessages_v2')['acc-1:msg-1']).toEqual(expect.any(Number));
   });
+
+  it('does not mark a push as sent when ntfy is not configured', async () => {
+    mocks.getMessage.mockResolvedValue({
+      id: 'msg-1',
+      from: { email: 'sender@example.test', name: 'Sender' },
+      to: [],
+      subject: 'Unconfigured push',
+      date: new Date().toISOString(),
+    });
+    mocks.sendPushNotification.mockResolvedValue(false);
+
+    await startAutoSortDaemon();
+    await subscription({ type: 'message.new', data: { messageId: 'msg-1', folderId: 'inbox' } });
+    await vi.advanceTimersByTimeAsync(1000);
+
+    expect(mocks.sendPushNotification).toHaveBeenCalledTimes(1);
+    expect(storedUnder('pushSentMessages_v2')['acc-1:msg-1']).toBeUndefined();
+    expect(storedUnder('pushInFlightMessages_v2')['acc-1:msg-1']).toBeUndefined();
+  });
+
 });

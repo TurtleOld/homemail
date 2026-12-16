@@ -6,6 +6,7 @@ const mocks = vi.hoisted(() => ({
   verifyToken: vi.fn(),
   fetchImage: vi.fn(),
   getAttachment: vi.fn(),
+  getAttachmentStream: vi.fn(),
   getProvider: vi.fn(),
   checkRateLimit: vi.fn(),
   loggerInfo: vi.fn(),
@@ -38,12 +39,24 @@ function request() {
   return new NextRequest('https://app.example.test/api/mail/resources/image/signed-token');
 }
 
+function bytesStream(data: Uint8Array) {
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(data);
+      controller.close();
+    },
+  });
+}
+
 describe('protected image resource route', () => {
   beforeEach(() => {
     vi.resetAllMocks();
     mocks.getSession.mockResolvedValue({ accountId: 'account-1' });
     mocks.checkRateLimit.mockReturnValue({ allowed: true });
-    mocks.getProvider.mockReturnValue({ getAttachment: mocks.getAttachment });
+    mocks.getProvider.mockReturnValue({
+      getAttachment: mocks.getAttachment,
+      getAttachmentStream: mocks.getAttachmentStream,
+    });
   });
 
   it('rejects a valid token from a different mailbox without fetching', async () => {
@@ -74,12 +87,73 @@ describe('protected image resource route', () => {
       v: 1, kind: 'cid', accountId: 'account-1', messageId: 'message-1',
       attachmentId: 'blob-1', expiresAt: Date.now() + 10_000,
     });
-    mocks.getAttachment.mockResolvedValue({
-      id: 'blob-1', filename: 'inline.png', mime: 'image/png', size: png.length, data: png,
+    const openStream = vi.fn().mockResolvedValue(bytesStream(png));
+    mocks.getAttachmentStream.mockResolvedValue({
+      id: 'blob-1', filename: 'inline.png', mime: 'image/png', size: png.length, openStream,
     });
     const response = await GET(request(), { params: Promise.resolve({ token: 'signed-token' }) });
     expect(response.headers.get('X-HomeMail-Image-Status')).toBe('ok');
     expect(mocks.getProvider).toHaveBeenCalledWith('account-1');
-    expect(mocks.getAttachment).toHaveBeenCalledWith('account-1', 'message-1', 'blob-1');
+    expect(mocks.getAttachmentStream).toHaveBeenCalledWith('account-1', 'message-1', 'blob-1');
+    expect(mocks.getAttachment).not.toHaveBeenCalled();
+    expect(openStream).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects an oversized cid attachment before opening the blob stream', async () => {
+    mocks.verifyToken.mockReturnValue({
+      v: 1, kind: 'cid', accountId: 'account-1', messageId: 'message-1',
+      attachmentId: 'blob-big', expiresAt: Date.now() + 10_000,
+    });
+    const openStream = vi.fn();
+    mocks.getAttachmentStream.mockResolvedValue({
+      id: 'blob-big',
+      filename: 'huge.png',
+      mime: 'image/png',
+      size: 8 * 1024 * 1024 + 1,
+      openStream,
+    });
+
+    const response = await GET(request(), { params: Promise.resolve({ token: 'signed-token' }) });
+
+    expect(response.headers.get('X-HomeMail-Image-Status')).toBe('placeholder');
+    expect(openStream).not.toHaveBeenCalled();
+    expect(mocks.getAttachment).not.toHaveBeenCalled();
+  });
+
+  it('stops reading a cid attachment once the stream exceeds the image limit', async () => {
+    mocks.verifyToken.mockReturnValue({
+      v: 1, kind: 'cid', accountId: 'account-1', messageId: 'message-1',
+      attachmentId: 'blob-stream', expiresAt: Date.now() + 10_000,
+    });
+    let cancelled = false;
+    let chunksDelivered = 0;
+    const chunk = new Uint8Array(3 * 1024 * 1024);
+    const oversized = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        chunksDelivered += 1;
+        if (chunksDelivered > 6) {
+          controller.error(new Error('read past the image limit'));
+          return;
+        }
+        controller.enqueue(chunk);
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    mocks.getAttachmentStream.mockResolvedValue({
+      id: 'blob-stream',
+      filename: 'stream.png',
+      mime: 'image/png',
+      size: 0,
+      openStream: vi.fn().mockResolvedValue(oversized),
+    });
+
+    const response = await GET(request(), { params: Promise.resolve({ token: 'signed-token' }) });
+
+    expect(response.headers.get('X-HomeMail-Image-Status')).toBe('placeholder');
+    expect(cancelled).toBe(true);
+    expect(chunksDelivered).toBeLessThanOrEqual(4);
+    expect(mocks.getAttachment).not.toHaveBeenCalled();
   });
 });
