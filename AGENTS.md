@@ -4,6 +4,10 @@
 - Write comments in English.
 - Document functions, classes and modules with Google-style docstrings.
 
+## Naming
+
+- Never put priorities (`P0`, `P1`, `P2`), audit labels, or ticket/issue numbers in comments, file names, tests, functions, classes, or any other identifier. Name everything by its domain concept and behavior.
+
 ## Workflow
 
 Work on a ticket/issue follows the chain `/implement` → `/ponytail-review` → `/pr`. Load each step through the skill tool by that name and follow the loaded instructions.

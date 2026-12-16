@@ -1,11 +1,11 @@
 /**
- * P0 Security regression tests
+ * Security input guard regression tests.
  *
  * Covers:
- *  P0-1  storage key path-traversal guard
- *  P0-2  DOMPurify hardening (style, unknown protocols, cid:)
- *  P0-8  attachment filename sanitization and MIME whitelist
- *  P0-9  open-redirect guard (isSafeRedirectPath)
+ *  - storage key path-traversal guard
+ *  - DOMPurify hardening (style, unknown protocols, cid:)
+ *  - attachment filename sanitization and MIME whitelist
+ *  - open-redirect guard (isSafeRedirectPath)
  */
 
 import { describe, it, expect, vi, beforeAll } from 'vitest';
@@ -15,9 +15,9 @@ import { isSafeRedirectPath } from '../safe-redirect';
 import { safeMime, sanitizeFilename } from '../attachment-headers';
 
 // ─────────────────────────────────────────────────────────────────────────────
-// P0-1: Storage key path traversal
+// Storage key path traversal
 // ─────────────────────────────────────────────────────────────────────────────
-describe('P0-1: storageKeyToPath', () => {
+describe('storageKeyToPath', () => {
   // We test the guard by calling readStorage/writeStorage with bad keys.
   // Because they are async and touch the FS, we mock fs.readFile/writeFile
   // and only care that the validation layer throws before reaching them.
@@ -62,9 +62,9 @@ describe('P0-1: storageKeyToPath', () => {
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
-// P0-2: DOMPurify hardening
+// DOMPurify hardening
 // ─────────────────────────────────────────────────────────────────────────────
-describe('P0-2: sanitizeHtml', () => {
+describe('sanitizeHtml', () => {
   // Import after potential module resets
   let sanitizeHtml: (html: string, allowRemoteImages?: boolean) => string;
 
@@ -147,10 +147,10 @@ describe('P0-2: sanitizeHtml', () => {
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
-// P0-8: Attachment filename sanitization and MIME whitelist
+// Attachment filename sanitization and MIME whitelist
 // ─────────────────────────────────────────────────────────────────────────────
 
-describe('P0-8: sanitizeFilename', () => {
+describe('sanitizeFilename', () => {
   it('strips CR/LF (header injection)', () => {
     const result = sanitizeFilename('evil\r\nX-Custom: injected');
     expect(result).not.toContain('\r');
@@ -203,7 +203,7 @@ describe('P0-8: sanitizeFilename', () => {
   });
 });
 
-describe('P0-8: safeMime', () => {
+describe('safeMime', () => {
   it('converts text/html to octet-stream', () => {
     expect(safeMime('text/html')).toBe('application/octet-stream');
     expect(safeMime('text/html; charset=utf-8')).toBe('application/octet-stream');
@@ -229,10 +229,10 @@ describe('P0-8: safeMime', () => {
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
-// P0-9: Open-redirect guard
+// Open-redirect guard
 // ─────────────────────────────────────────────────────────────────────────────
 
-describe('P0-9: isSafeRedirectPath', () => {
+describe('isSafeRedirectPath', () => {
   it('allows safe relative paths', () => {
     expect(isSafeRedirectPath('/ru/mail')).toBe(true);
     expect(isSafeRedirectPath('/en/settings')).toBe(true);
