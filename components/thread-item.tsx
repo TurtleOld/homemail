@@ -1,10 +1,10 @@
 'use client';
 
 import { useState, memo } from 'react';
-import type { MessageListItem } from '@/lib/types';
+import type { Label, MessageListItem } from '@/lib/types';
 import type { ThreadGroup } from '@/lib/thread-utils';
 import { formatDate, formatExactDateTime } from '@/lib/utils';
-import { useLocaleSettings } from '@/lib/hooks';
+import type { LocaleSettings } from '@/lib/hooks';
 import { Star, AlertCircle, ChevronDown, ChevronRight } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { MessageItem } from './message-list';
@@ -24,6 +24,8 @@ interface ThreadItemProps {
   onDragStart?: (messageId: string) => void;
   isExpanded?: boolean;
   onToggleExpand?: (threadId: string) => void;
+  localeSettings: LocaleSettings;
+  labels: Label[];
 }
 
 export const ThreadItem = memo(function ThreadItem({
@@ -38,8 +40,9 @@ export const ThreadItem = memo(function ThreadItem({
   onDragStart,
   isExpanded = false,
   onToggleExpand,
+  localeSettings,
+  labels,
 }: ThreadItemProps) {
-  const localeSettings = useLocaleSettings();
   const t = useTranslations('messageList');
   const tCommon = useTranslations('common');
   const [localExpanded, setLocalExpanded] = useState(isExpanded);
@@ -252,6 +255,8 @@ export const ThreadItem = memo(function ThreadItem({
               onMessageDoubleClick={onMessageDoubleClick}
               onToggleStar={onToggleStar}
               onDragStart={onDragStart}
+              localeSettings={localeSettings}
+              labels={labels}
             />
           ))}
         </div>

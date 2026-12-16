@@ -4,8 +4,7 @@ import { getMailProviderForAccount } from '@/lib/get-provider';
 import { readStorage, writeStorage, withStorageLock } from '@/lib/storage';
 import { normalizeHttpsUrl } from '@/lib/url-validator';
 import { oauthReauthorizationResponse } from '@/lib/mail-route-errors';
-import { OAuthReauthorizationRequiredError } from '@/lib/oauth-errors';
-import type { EmailSubscription, MessageDetail } from '@/lib/types';
+import type { EmailSubscription } from '@/lib/types';
 
 const MAX_MESSAGE_IDS = 200;
 const PROCESSED_MESSAGES_KEY_PREFIX = 'subscriptionsProcessed';
@@ -56,7 +55,7 @@ function readProcessedIds(raw: unknown): Record<string, number> {
  * Returns:
  *   True when the header is present and not blank.
  */
-function hasListUnsubscribe(message: MessageDetail): boolean {
+function hasListUnsubscribe(message: { headers?: Record<string, string> }): boolean {
   const headers = message.headers || {};
   const header = headers['list-unsubscribe'] ?? headers['List-Unsubscribe'];
   return typeof header === 'string' && header.trim().length > 0;
@@ -86,19 +85,11 @@ export async function POST(request: NextRequest) {
     // Fetching the messages is slow and touches no stored state, so it stays
     // outside the lock; only the read-modify-write of the subscription list
     // needs to be serialized.
-    const messages: MessageDetail[] = [];
-    const requestedIds = new Set<string>();
-    for (const messageId of messageIds) {
-      if (requestedIds.has(messageId)) continue;
-      requestedIds.add(messageId);
-      try {
-        const message = await provider.getMessage(session.accountId, messageId);
-        if (message) messages.push(message);
-      } catch (error) {
-        if (error instanceof OAuthReauthorizationRequiredError) throw error;
-        console.error(`Error processing message ${messageId}:`, error);
-      }
-    }
+    const messages = await provider.getMessageHeaders(
+      session.accountId,
+      [...new Set(messageIds)],
+      ['List-Unsubscribe', 'List-Unsubscribe-Post']
+    );
 
     const storageKey = `subscriptions:${session.accountId}`;
     const processedKey = processedMessagesKey(session.accountId);
@@ -192,7 +183,7 @@ export async function POST(request: NextRequest) {
  * Returns:
  *   The first `https:` link in the header, or undefined when it carries none.
  */
-function extractUnsubscribeUrl(message: MessageDetail): string | undefined {
+function extractUnsubscribeUrl(message: { headers?: Record<string, string> }): string | undefined {
   const headers = message.headers || {};
   const unsubscribeHeader = headers['list-unsubscribe'] || headers['List-Unsubscribe'];
   if (typeof unsubscribeHeader !== 'string') return undefined;
@@ -207,7 +198,7 @@ function extractUnsubscribeUrl(message: MessageDetail): string | undefined {
   return undefined;
 }
 
-function extractListUnsubscribe(message: MessageDetail): string | undefined {
+function extractListUnsubscribe(message: { headers?: Record<string, string> }): string | undefined {
   const headers = message.headers || {};
   const listUnsubscribe = headers['list-unsubscribe-post'] || headers['List-Unsubscribe-Post'];
   return typeof listUnsubscribe === 'string' ? listUnsubscribe : undefined;

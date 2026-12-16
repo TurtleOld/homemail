@@ -41,7 +41,7 @@ async function doSync(accountId: string): Promise<{ success: boolean; ruleCount?
     trashFolderName
   );
 
-  const existingScripts = await sieveProvider.getSieveScripts(accountId);
+  const existingScripts = await sieveProvider.getSieveScripts(accountId, { includeContent: false });
   const existing = existingScripts.find((s) => s.name === SIEVE_SCRIPT_NAME);
 
   await sieveProvider.createOrUpdateSieveScript({

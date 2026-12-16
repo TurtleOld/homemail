@@ -1,9 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { NextRequest } from 'next/server';
 
 const mocks = vi.hoisted(() => ({
   getSession: vi.fn(),
   getProvider: vi.fn(),
   readStorage: vi.fn(),
+  checkRateLimit: vi.fn(),
 }));
 
 vi.mock('@/lib/session', () => ({ getSession: mocks.getSession }));
@@ -11,8 +13,10 @@ vi.mock('@/lib/get-provider', () => ({
   getMailProviderForAccount: mocks.getProvider,
 }));
 vi.mock('@/lib/storage', () => ({ readStorage: mocks.readStorage }));
+vi.mock('@/lib/rate-limit', () => ({ checkRateLimit: mocks.checkRateLimit }));
 
 import { GET } from '@/app/api/mail/statistics/route';
+import { clearStatisticsCache } from '@/lib/statistics-cache';
 import { convertFilterToJMAP } from '@/lib/filter-to-jmap';
 
 const FOLDERS = [
@@ -24,15 +28,22 @@ const FOLDERS = [
 /** First day the chart shows when the clock is frozen at 2026-12-01T00:00:00Z. */
 const PERIOD_START = '2026-11-02T00:00:00.000Z';
 
+/** Builds the dashboard request the route handler receives. */
+function statisticsRequest(headers: Record<string, string> = {}) {
+  return new NextRequest('https://app.example.test/api/mail/statistics', { headers });
+}
+
 describe('mail statistics read-only failure boundary', () => {
   beforeEach(() => {
     vi.resetAllMocks();
+    clearStatisticsCache();
     mocks.readStorage.mockResolvedValue({});
+    mocks.checkRateLimit.mockReturnValue({ allowed: true, remaining: 29, resetAt: 0 });
   });
 
   it('rejects a request with no session credentials', async () => {
     mocks.getSession.mockResolvedValue(null);
-    const response = await GET();
+    const response = await GET(statisticsRequest());
     expect(response.status).toBe(401);
     expect(mocks.getProvider).not.toHaveBeenCalled();
   });
@@ -40,7 +51,7 @@ describe('mail statistics read-only failure boundary', () => {
   it('returns a controlled failure when Stalwart is unavailable', async () => {
     mocks.getSession.mockResolvedValue({ accountId: 'mailbox@example.test' });
     mocks.getProvider.mockReturnValue({ getFolders: vi.fn().mockRejectedValue(new Error('network down')) });
-    const response = await GET();
+    const response = await GET(statisticsRequest());
     expect(response.status).toBe(500);
     await expect(response.json()).resolves.toEqual({ error: 'Internal server error' });
   });
@@ -48,9 +59,32 @@ describe('mail statistics read-only failure boundary', () => {
   it('returns a controlled failure for an invalid provider response', async () => {
     mocks.getSession.mockResolvedValue({ accountId: 'mailbox@example.test' });
     mocks.getProvider.mockReturnValue({ getFolders: vi.fn().mockResolvedValue(null) });
-    const response = await GET();
+    const response = await GET(statisticsRequest());
     expect(response.status).toBe(500);
     await expect(response.json()).resolves.toEqual({ error: 'Internal server error' });
+  });
+
+  it('throttles repeated statistics requests before touching the mail server', async () => {
+    process.env.TRUST_PROXY = 'true';
+    mocks.getSession.mockResolvedValue({ accountId: 'mailbox@example.test' });
+    mocks.checkRateLimit.mockReturnValue({ allowed: false, remaining: 0, resetAt: 1234 });
+    const request = statisticsRequest({ 'x-forwarded-for': '203.0.113.7' });
+
+    const response = await GET(request);
+
+    expect(response.status).toBe(429);
+    await expect(response.json()).resolves.toEqual({
+      error: 'Too many requests',
+      resetAt: 1234,
+    });
+    expect(mocks.checkRateLimit).toHaveBeenCalledWith(
+      'mailbox@example.test:203.0.113.7',
+      'statistics',
+      request,
+      '203.0.113.7'
+    );
+    expect(mocks.getProvider).not.toHaveBeenCalled();
+    delete process.env.TRUST_PROXY;
   });
 });
 
@@ -59,10 +93,12 @@ describe('mail statistics period and totals', () => {
     vi.resetAllMocks();
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-12-01T00:00:00.000Z'));
+    clearStatisticsCache();
     mocks.readStorage.mockImplementation((_key: string, fallback: unknown) =>
       Promise.resolve(fallback)
     );
     mocks.getSession.mockResolvedValue({ accountId: 'mailbox@example.test' });
+    mocks.checkRateLimit.mockReturnValue({ allowed: true, remaining: 29, resetAt: 0 });
   });
 
   afterEach(() => {
@@ -88,12 +124,13 @@ describe('mail statistics period and totals', () => {
     const getMessages = vi.fn().mockResolvedValue({ messages: [] });
     mocks.getProvider.mockReturnValue(providerWith({ getMessages }));
 
-    const response = await GET();
+    const response = await GET(statisticsRequest());
 
     expect(response.status).toBe(200);
     expect(getMessages.mock.calls.map(([, folderId]) => folderId)).toEqual(['inbox', 'sent']);
     for (const [, , options] of getMessages.mock.calls) {
       expect(options.q).toBeUndefined();
+      expect(options.lightweight).toBe(true);
       expect(options.messageFilter.filterGroup.conditions).toEqual([
         { field: 'date', operator: 'gte', value: PERIOD_START },
       ]);
@@ -120,7 +157,7 @@ describe('mail statistics period and totals', () => {
       .mockResolvedValueOnce({ messages: [] });
     mocks.getProvider.mockReturnValue(providerWith({ getMessages }));
 
-    const response = await GET();
+    const response = await GET(statisticsRequest());
     const body = await response.json();
 
     expect(response.status).toBe(200);
@@ -132,12 +169,32 @@ describe('mail statistics period and totals', () => {
     ]);
   });
 
+  it('serves a repeated request from the short cache without reading the mailbox again', async () => {
+    const getFolders = vi.fn().mockResolvedValue(FOLDERS);
+    const getMessages = vi.fn().mockResolvedValue({ messages: [] });
+    const getAccountMessageTotal = vi.fn().mockResolvedValue(12);
+    mocks.getProvider.mockReturnValue({
+      getFolders,
+      getMessages,
+      getAccountMessageTotal,
+    });
+
+    const first = await GET(statisticsRequest());
+    const second = await GET(statisticsRequest());
+
+    expect(second.status).toBe(200);
+    await expect(second.json()).resolves.toEqual(await first.json());
+    expect(getFolders).toHaveBeenCalledTimes(1);
+    expect(getAccountMessageTotal).toHaveBeenCalledTimes(1);
+    expect(getMessages).toHaveBeenCalledTimes(2);
+  });
+
   it('reports the account-wide total instead of summing folder totals', async () => {
     mocks.getProvider.mockReturnValue(
       providerWith({ getMessages: vi.fn().mockResolvedValue({ messages: [] }), totalMessages: 19 })
     );
 
-    const response = await GET();
+    const response = await GET(statisticsRequest());
     const body = await response.json();
 
     expect(body.totalMessages).toBe(19);
@@ -153,12 +210,12 @@ describe('mail statistics period and totals', () => {
     );
     mocks.getProvider.mockReturnValue(providerWith({ getMessages, totalMessages: 1 }));
 
-    const response = await GET();
+    const response = await GET(statisticsRequest());
     const body = await response.json();
 
     expect(response.status).toBe(200);
     expect(body.truncated).toBe(true);
-    // The inbox stopped at the page cap, the sent folder needed one page.
-    expect(getMessages).toHaveBeenCalledTimes(41);
+    // The inbox stopped at the sample cap, the sent folder needed one page.
+    expect(getMessages).toHaveBeenCalledTimes(5);
   });
 });

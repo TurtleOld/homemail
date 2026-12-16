@@ -13,7 +13,7 @@ import { strFromU8, unzipSync } from 'fflate';
 const mocks = vi.hoisted(() => ({
   getSession: vi.fn(),
   getMailProviderForAccount: vi.fn(),
-  getMessageSource: vi.fn(),
+  getMessageSources: vi.fn(),
   getMessage: vi.fn(),
   loggerError: vi.fn(),
 }));
@@ -146,16 +146,21 @@ describe('bulk export route', () => {
     vi.resetAllMocks();
     mocks.getSession.mockResolvedValue({ accountId: 'current-account' });
     mocks.getMailProviderForAccount.mockReturnValue({
-      getMessageSource: mocks.getMessageSource,
+      getMessageSources: mocks.getMessageSources,
       getMessage: mocks.getMessage,
     });
   });
 
   it('exports the raw source of every message in one archive', async () => {
-    mocks.getMessageSource.mockImplementation(async (_accountId: string, messageId: string) =>
-      source(
-        'Quarterly report',
-        `Subject: Quarterly report\r\nContent-Disposition: attachment; filename="report.pdf"\r\n\r\n${messageId}-attachment-bytes`
+    mocks.getMessageSources.mockImplementation(async (_accountId: string, messageIds: string[]) =>
+      new Map(
+        messageIds.map((messageId) => [
+          messageId,
+          source(
+            'Quarterly report',
+            `Subject: Quarterly report\r\nContent-Disposition: attachment; filename="report.pdf"\r\n\r\n${messageId}-attachment-bytes`
+          ),
+        ])
       )
     );
 
@@ -163,6 +168,12 @@ describe('bulk export route', () => {
 
     expect(response.status).toBe(200);
     expect(response.headers.get('content-type')).toBe('application/zip');
+    // Both messages are resolved by one provider call, not one request each.
+    expect(mocks.getMessageSources).toHaveBeenCalledTimes(1);
+    expect(mocks.getMessageSources).toHaveBeenCalledWith('current-account', [
+      'message-1',
+      'message-2',
+    ]);
 
     const zip = unzipSync(new Uint8Array(await readArchive(response)));
     const entries = Object.keys(zip).sort();
@@ -180,10 +191,11 @@ describe('bulk export route', () => {
 
   it('relays the archive before the message has been read in full', async () => {
     const { stream, release } = gatedStream('mail-a');
-    mocks.getMessageSource.mockResolvedValue({
-      ...source('Report', 'mail-a'),
-      openStream: vi.fn().mockImplementation(async () => stream),
-    });
+    mocks.getMessageSources.mockResolvedValue(
+      new Map([
+        ['message-1', { ...source('Report', 'mail-a'), openStream: vi.fn().mockImplementation(async () => stream) }],
+      ])
+    );
 
     const response = await POST(exportRequest({ messageIds: ['message-1'] }));
     const reader = response.body!.getReader();
@@ -205,8 +217,8 @@ describe('bulk export route', () => {
   });
 
   it('keeps two messages apart even when sanitizing makes their ids look alike', async () => {
-    mocks.getMessageSource.mockImplementation(async (_accountId: string, messageId: string) =>
-      source('Report', `body of ${messageId}`)
+    mocks.getMessageSources.mockImplementation(async (_accountId: string, messageIds: string[]) =>
+      new Map(messageIds.map((messageId) => [messageId, source('Report', `body of ${messageId}`)]))
     );
 
     const response = await POST(exportRequest({ messageIds: ['_abc', 'abc'] }));
@@ -220,8 +232,8 @@ describe('bulk export route', () => {
   });
 
   it('keeps names apart on a case-insensitive file system', async () => {
-    mocks.getMessageSource.mockImplementation(async (_accountId: string, messageId: string) =>
-      source('Report', `body of ${messageId}`)
+    mocks.getMessageSources.mockImplementation(async (_accountId: string, messageIds: string[]) =>
+      new Map(messageIds.map((messageId) => [messageId, source('Report', `body of ${messageId}`)]))
     );
 
     const response = await POST(exportRequest({ messageIds: ['M1', 'm1'] }));
@@ -232,7 +244,9 @@ describe('bulk export route', () => {
   });
 
   it('keeps a long subject from producing a name no file system accepts', async () => {
-    mocks.getMessageSource.mockResolvedValue(source('A'.repeat(400), 'body'));
+    mocks.getMessageSources.mockResolvedValue(
+      new Map([['message-1', source('A'.repeat(400), 'body')]])
+    );
 
     const response = await POST(exportRequest({ messageIds: ['message-1'] }));
 
@@ -243,9 +257,9 @@ describe('bulk export route', () => {
   });
 
   it('reports how many messages the archive really carries', async () => {
-    mocks.getMessageSource
-      .mockResolvedValueOnce(null)
-      .mockResolvedValueOnce(source('Report', 'surviving-message-bytes'));
+    mocks.getMessageSources.mockResolvedValue(
+      new Map([['message-2', source('Report', 'surviving-message-bytes')]])
+    );
 
     const response = await POST(exportRequest({ messageIds: ['gone', 'message-2'] }));
 
@@ -260,7 +274,7 @@ describe('bulk export route', () => {
   });
 
   it('fails the export instead of shipping an archive with a silent gap', async () => {
-    mocks.getMessageSource.mockRejectedValue(new Error('Failed to download message source'));
+    mocks.getMessageSources.mockRejectedValue(new Error('Failed to download message source'));
 
     const response = await POST(exportRequest({ messageIds: ['message-1', 'message-2'] }));
 
@@ -268,8 +282,10 @@ describe('bulk export route', () => {
   });
 
   it('exports one message as its own RFC 822 file', async () => {
-    mocks.getMessageSource.mockResolvedValue(
-      source('Quarterly report', 'Subject: Quarterly report\r\n\r\nraw-eml-bytes')
+    mocks.getMessageSources.mockResolvedValue(
+      new Map([
+        ['message-1', source('Quarterly report', 'Subject: Quarterly report\r\n\r\nraw-eml-bytes')],
+      ])
     );
 
     const response = await POST(exportRequest({ messageIds: ['message-1'], format: 'eml' }));
@@ -286,11 +302,13 @@ describe('bulk export route', () => {
     );
 
     expect(response.status).toBe(400);
-    expect(mocks.getMessageSource).not.toHaveBeenCalled();
+    expect(mocks.getMessageSources).not.toHaveBeenCalled();
   });
 
   it('exports the archive by default when no format is given', async () => {
-    mocks.getMessageSource.mockResolvedValue(source('Report', 'raw-eml-bytes'));
+    mocks.getMessageSources.mockResolvedValue(
+      new Map([['message-1', source('Report', 'raw-eml-bytes')]])
+    );
 
     const response = await POST(exportRequest({ messageIds: ['message-1'] }));
 
@@ -299,7 +317,7 @@ describe('bulk export route', () => {
   });
 
   it('reports an export that found nothing to export', async () => {
-    mocks.getMessageSource.mockResolvedValue(null);
+    mocks.getMessageSources.mockResolvedValue(new Map());
 
     const response = await POST(exportRequest({ messageIds: ['gone'] }));
 
@@ -322,13 +340,20 @@ describe('bulk export route', () => {
       );
     });
 
-    mocks.getMessageSource.mockResolvedValue({
-      ...source('Report', 'mail-a'),
-      openStream: vi.fn().mockImplementation(() => {
-        signalOpened();
-        return opened;
-      }),
-    });
+    mocks.getMessageSources.mockResolvedValue(
+      new Map([
+        [
+          'message-1',
+          {
+            ...source('Report', 'mail-a'),
+            openStream: vi.fn().mockImplementation(() => {
+              signalOpened();
+              return opened;
+            }),
+          },
+        ],
+      ])
+    );
 
     const response = await POST(exportRequest({ messageIds: ['message-1'] }));
     const reader = response.body!.getReader();
@@ -350,6 +375,6 @@ describe('bulk export route', () => {
     const response = await POST(exportRequest({ messageIds: ['message-1'] }));
 
     expect(response.status).toBe(401);
-    expect(mocks.getMessageSource).not.toHaveBeenCalled();
+    expect(mocks.getMessageSources).not.toHaveBeenCalled();
   });
 });

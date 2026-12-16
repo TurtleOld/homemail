@@ -45,6 +45,21 @@ function detailsFor(ids: string[]) {
 }
 
 /**
+ * Builds one query-with-get page response.
+ *
+ * Args:
+ *   ids: Ids the query matched.
+ *   position: Position the server reports for the page.
+ *   total: Match count the server reports.
+ *
+ * Returns:
+ *   The response of one listing call.
+ */
+function page(ids: string[], position = 0, total?: number) {
+  return { ids, position, total, emails: detailsFor(ids) };
+}
+
+/**
  * Decodes the position a provider cursor points at.
  *
  * Args:
@@ -61,19 +76,18 @@ describe('StalwartJMAPProvider getMessages pagination', () => {
   it('continues after a page the server clamped below the requested size', async () => {
     const firstPage = Array.from({ length: 250 }, (_, index) => `message-${index + 1}`);
     const remaining = Array.from({ length: 150 }, (_, index) => `message-${index + 251}`);
-    const queryEmails = vi
+    const listEmails = vi
       .fn()
-      .mockResolvedValueOnce({ ids: firstPage, position: 0, total: 400 })
-      .mockResolvedValueOnce({ ids: remaining, position: 250, total: 400 });
+      .mockResolvedValueOnce(page(firstPage, 0, 400))
+      .mockResolvedValueOnce(page(remaining, 250, 400));
     const provider = providerWithClient({
       getSession: vi.fn().mockResolvedValue(SESSION),
-      queryEmails,
-      getEmails: vi.fn(async (ids: string[]) => detailsFor(ids)),
+      listEmails,
     });
 
     const firstResult = await provider.getMessages('login@example.test', 'inbox-1', { limit: 500 });
 
-    expect(queryEmails.mock.calls[0][1]).toMatchObject({ calculateTotal: true, limit: 501 });
+    expect(listEmails.mock.calls[0][1]).toMatchObject({ calculateTotal: true, limit: 501 });
     expect(firstResult.messages).toHaveLength(250);
     expect(firstResult.nextCursor).toBeDefined();
     expect(cursorPosition(firstResult.nextCursor!)).toBe(250);
@@ -83,7 +97,7 @@ describe('StalwartJMAPProvider getMessages pagination', () => {
       cursor: firstResult.nextCursor,
     });
 
-    expect(queryEmails.mock.calls[1][1]).toMatchObject({ position: 250 });
+    expect(listEmails.mock.calls[1][1]).toMatchObject({ position: 250 });
     expect(secondResult.messages).toHaveLength(150);
     expect(secondResult.nextCursor).toBeUndefined();
   });
@@ -92,8 +106,7 @@ describe('StalwartJMAPProvider getMessages pagination', () => {
     const ids = Array.from({ length: 51 }, (_, index) => `message-${index + 1}`);
     const provider = providerWithClient({
       getSession: vi.fn().mockResolvedValue(SESSION),
-      queryEmails: vi.fn().mockResolvedValue({ ids, position: 0 }),
-      getEmails: vi.fn(async (requested: string[]) => detailsFor(requested)),
+      listEmails: vi.fn().mockResolvedValue(page(ids, 0)),
     });
 
     const result = await provider.getMessages('login@example.test', 'inbox-1', { limit: 50 });
@@ -106,8 +119,12 @@ describe('StalwartJMAPProvider getMessages pagination', () => {
     const orderedIds = ['message-3', 'message-1', 'message-2'];
     const provider = providerWithClient({
       getSession: vi.fn().mockResolvedValue(SESSION),
-      queryEmails: vi.fn().mockResolvedValue({ ids: orderedIds, position: 0, total: 3 }),
-      getEmails: vi.fn().mockResolvedValue(detailsFor([...orderedIds].reverse())),
+      listEmails: vi.fn().mockResolvedValue({
+        ids: orderedIds,
+        position: 0,
+        total: 3,
+        emails: detailsFor([...orderedIds].reverse()),
+      }),
     });
 
     const result = await provider.getMessages('login@example.test', 'inbox-1', { limit: 50 });

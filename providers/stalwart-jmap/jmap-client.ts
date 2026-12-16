@@ -8,6 +8,42 @@ import { SendUnknownError } from '../mail-provider';
 const lookup = promisify(dns.lookup);
 const resolve4 = promisify(dns.resolve4);
 
+const DEFAULT_MAX_OBJECTS_IN_GET = 200;
+
+const DEFAULT_EMAIL_PROPERTIES = [
+  'id',
+  'threadId',
+  'mailboxIds',
+  'keywords',
+  'size',
+  'receivedAt',
+  'hasAttachment',
+  'preview',
+  'subject',
+  'from',
+  'to',
+  'cc',
+  'bcc',
+  'bodyStructure',
+  'bodyValues',
+  'textBody',
+  'htmlBody',
+];
+
+/**
+ * Raised when the server cannot evaluate the filter of an `Email/query`.
+ *
+ * RFC 8620 (section 5.5) makes the server say so instead of answering with an
+ * empty page, which lets a caller that knows a local fallback apply the filter
+ * itself without scanning a result that is legitimately empty.
+ */
+export class UnsupportedFilterError extends Error {
+  constructor(description?: string) {
+    super(`JMAP unsupported filter${description ? `: ${description}` : ''}`);
+    this.name = 'UnsupportedFilterError';
+  }
+}
+
 // Module-level DNS resolution cache (TTL: 60 seconds)
 const dnsCache = new Map<string, { ip: string; expiresAt: number }>();
 const DNS_CACHE_TTL_MS = 60_000;
@@ -463,46 +499,7 @@ export class JMAPClient {
       return cached.session;
     }
 
-    const baseUrlObj = new URL(this.baseUrl);
-    const hostname = baseUrlObj.hostname;
-
-    logger.debug(`[JMAPClient] ===== DNS Resolution Debug =====`);
-    logger.debug(`[JMAPClient] Base URL: ${this.baseUrl}`);
-    logger.debug(`[JMAPClient] Hostname to resolve: ${hostname}`);
-
-    try {
-      const addresses = await lookup(hostname, { family: 4, all: true });
-      const resolvedIps = addresses
-        .map((a: { address: string; family: number }) => `${a.address} (family: ${a.family})`)
-        .join(', ');
-      logger.debug(`[JMAPClient] DNS lookup SUCCESS: ${hostname} resolved to: ${resolvedIps}`);
-
-      const firstAddress = addresses[0]?.address;
-      if (
-        firstAddress &&
-        (firstAddress.startsWith('172.') ||
-          firstAddress.startsWith('10.') ||
-          firstAddress.startsWith('192.168.'))
-      ) {
-        logger.debug(`[JMAPClient] ✓ Resolved to Docker internal IP: ${firstAddress}`);
-      } else if (firstAddress) {
-        logger.warn(
-          `[JMAPClient] ✗ WARNING: Resolved to external/public IP: ${firstAddress}. This indicates DNS is using external resolver instead of Docker DNS!`
-        );
-        logger.warn(
-          `[JMAPClient] ✗ Expected: Docker internal IP (172.x.x.x, 10.x.x.x, or 192.168.x.x)`
-        );
-        logger.warn(
-          `[JMAPClient] ✗ Solution: Use container IP directly or configure extra_hosts in docker-compose.yml`
-        );
-      }
-    } catch (dnsError) {
-      logger.debug(`[JMAPClient] DNS lookup FAILED for ${hostname}:`, dnsError);
-    }
-    logger.debug(`[JMAPClient] =================================`);
-
     const directSessionUrl = `${this.baseUrl}/jmap/session`;
-    logger.debug(`[JMAPClient] Attempting to connect to: ${directSessionUrl}`);
 
     const resolvedDirectUrl = await this.resolveUrlToIp(directSessionUrl);
 
@@ -984,6 +981,124 @@ export class JMAPClient {
     };
   }
 
+  /**
+   * Builds the arguments of one `Email/query` call.
+   *
+   * Args:
+   *   mailboxId: Mailbox the query is scoped to when no filter names one.
+   *   targetAccountId: JMAP account to query.
+   *   options: Filter, page and sort of the query.
+   *
+   * Returns:
+   *   The method arguments for `Email/query`.
+   */
+  private emailQueryArgs(
+    mailboxId: string,
+    targetAccountId: string,
+    options: {
+      position?: number;
+      limit?: number;
+      filter?: JMAPFilter;
+      sort?: Array<{ property: string; isAscending?: boolean }>;
+      calculateTotal?: boolean;
+    }
+  ): Record<string, any> {
+    return {
+      accountId: targetAccountId,
+      filter: options.filter || { inMailbox: mailboxId },
+      sort: options.sort || [{ property: 'receivedAt', isAscending: false }],
+      position: options.position || 0,
+      limit: options.limit || 50,
+      ...(options.calculateTotal ? { calculateTotal: true } : {}),
+    };
+  }
+
+  /**
+   * Reads how many ids one `Email/get` call may carry.
+   *
+   * RFC 8620 (section 5.1) lets the server reject a get that names more objects
+   * than the session limit allows, so batching and combined requests keep under
+   * the advertised bound.
+   *
+   * Returns:
+   *   The session limit, or the default when the session does not publish one.
+   */
+  private async maxObjectsInGet(): Promise<number> {
+    try {
+      const session = await this.getSession();
+      const configured = session?.capabilities?.['urn:ietf:params:jmap:core']?.maxObjectsInGet;
+      if (typeof configured === 'number' && Number.isFinite(configured) && configured > 0) {
+        return Math.floor(configured);
+      }
+    } catch {}
+    return DEFAULT_MAX_OBJECTS_IN_GET;
+  }
+
+  /**
+   * Reads the result of an `Email/query` call of a response.
+   *
+   * Args:
+   *   response: Response of the request.
+   *   callId: Method call id of the query.
+   *
+   * Returns:
+   *   The matched ids, the page position and the optional match count.
+   *
+   * Raises:
+   *   UnsupportedFilterError: The server cannot evaluate the filter.
+   *   Error: The server answered with another error or without a query.
+   */
+  private emailQueryResult(
+    response: JMAPResponse,
+    callId: string
+  ): { ids: string[]; position: number; total?: number; queryState?: string } {
+    const queryResponse = response.methodResponses.find(([, , id]) => id === callId);
+    if (queryResponse?.[0] === 'error') {
+      const errorData = queryResponse[1] as { type?: string; description?: string };
+      if (errorData?.type === 'unsupportedFilter') {
+        throw new UnsupportedFilterError(errorData.description);
+      }
+      throwIfMethodError(response);
+    }
+    if (queryResponse?.[0] !== 'Email/query') {
+      throw new Error('Invalid email query response');
+    }
+    return queryResponse[1] as {
+      ids: string[];
+      position: number;
+      total?: number;
+      queryState?: string;
+    };
+  }
+
+  /**
+   * Reads the emails of an `Email/get` call of a response.
+   *
+   * Args:
+   *   response: Response of the request.
+   *   callId: Method call id of the get.
+   *
+   * Returns:
+   *   The emails the server returned.
+   *
+   * Raises:
+   *   Error: The server answered with an error or without a list.
+   */
+  private emailGetList(response: JMAPResponse, callId: string): JMAPEmail[] {
+    const getResponse = response.methodResponses.find(([, , id]) => id === callId);
+    if (getResponse?.[0] === 'error') {
+      throwIfMethodError(response);
+    }
+    if (getResponse?.[0] !== 'Email/get') {
+      throw new Error('Invalid email get response');
+    }
+    const list = (getResponse[1] as { list?: JMAPEmail[] }).list;
+    if (!Array.isArray(list)) {
+      throw new Error('Invalid email get response: missing list');
+    }
+    return list;
+  }
+
   async queryEmails(
     mailboxId: string,
     options: {
@@ -994,6 +1109,8 @@ export class JMAPClient {
       sort?: Array<{ property: string; isAscending?: boolean }>;
       /** Asks the server to report the match count; Stalwart omits it otherwise. */
       calculateTotal?: boolean;
+      /** Turns a filter the server cannot evaluate into an UnsupportedFilterError. */
+      allowUnsupportedFilter?: boolean;
     }
   ): Promise<{ ids: string[]; position: number; total?: number; queryState?: string }> {
     const targetAccountId = options.accountId || this.accountId;
@@ -1007,32 +1124,14 @@ export class JMAPClient {
       limit: options.limit,
     });
 
-    const response = await this.request([
-      [
-        'Email/query',
-        {
-          accountId: targetAccountId,
-          filter: finalFilter,
-          sort: options.sort || [{ property: 'receivedAt', isAscending: false }],
-          position: options.position || 0,
-          limit: options.limit || 50,
-          ...(options.calculateTotal ? { calculateTotal: true } : {}),
-        },
-        '0',
-      ],
-    ]);
+    const result = this.emailQueryResult(
+      await this.request(
+        [['Email/query', this.emailQueryArgs(mailboxId, targetAccountId, options), '0']],
+        { allowMethodError: options.allowUnsupportedFilter === true }
+      ),
+      '0'
+    );
 
-    const queryResponse = response.methodResponses[0];
-    if (queryResponse[0] !== 'Email/query') {
-      throw new Error('Invalid email query response');
-    }
-
-    const result = queryResponse[1] as {
-      ids: string[];
-      position: number;
-      total?: number;
-      queryState?: string;
-    };
     logger.debug('[JMAPClient] Email/query result:', {
       idsCount: result.ids?.length || 0,
       total: result.total,
@@ -1041,6 +1140,84 @@ export class JMAPClient {
     });
 
     return result;
+  }
+
+  /**
+   * Reads one page of matching emails together with their content.
+   *
+   * The `Email/get` call references the ids `Email/query` produced through a
+   * resultReference, so the whole page travels in one JMAP request. The page is
+   * bounded by the session limit for `Email/get`, because a request that names
+   * more ids than that is rejected.
+   *
+   * Args:
+   *   mailboxId: Mailbox the query is scoped to when no filter names one.
+   *   options: Filter, page, sort and the properties to read.
+   *
+   * Returns:
+   *   The ids and emails of the page, its position and, when requested, its
+   *   match count.
+   *
+   * Raises:
+   *   UnsupportedFilterError: The server cannot evaluate the filter.
+   *   Error: The server answered with an invalid or failed response.
+   */
+  async listEmails(
+    mailboxId: string,
+    options: {
+      accountId?: string;
+      position?: number;
+      limit?: number;
+      filter?: JMAPFilter;
+      sort?: Array<{ property: string; isAscending?: boolean }>;
+      calculateTotal?: boolean;
+      properties?: string[];
+      fetchTextBodyValues?: boolean;
+      fetchHTMLBodyValues?: boolean;
+    }
+  ): Promise<{
+    ids: string[];
+    position: number;
+    total?: number;
+    queryState?: string;
+    emails: JMAPEmail[];
+  }> {
+    const targetAccountId = options.accountId || this.accountId;
+    const limit = Math.min(options.limit || 50, await this.maxObjectsInGet());
+    const getArgs: Record<string, any> = {
+      accountId: targetAccountId,
+      // RFC 8620 (section 3.7) names the argument a result reference replaces
+      // with a leading hash.
+      '#ids': { resultOf: '0', name: 'Email/query', path: '/ids' },
+      properties: options.properties || DEFAULT_EMAIL_PROPERTIES,
+    };
+    if (options.fetchTextBodyValues !== undefined) {
+      getArgs.fetchTextBodyValues = options.fetchTextBodyValues;
+    }
+    if (options.fetchHTMLBodyValues !== undefined) {
+      getArgs.fetchHTMLBodyValues = options.fetchHTMLBodyValues;
+    }
+
+    const response = await this.request(
+      [
+        [
+          'Email/query',
+          this.emailQueryArgs(mailboxId, targetAccountId, { ...options, limit }),
+          '0',
+        ],
+        ['Email/get', getArgs, '1'],
+      ],
+      { allowMethodError: true }
+    );
+
+    const queryData = this.emailQueryResult(response, '0');
+    return {
+      ids: queryData.ids,
+      position: queryData.position,
+      total: queryData.total,
+      queryState: queryData.queryState,
+      emails: this.emailGetList(response, '1'),
+    };
   }
 
   async getThreadEmailIds(threadId: string, accountId?: string): Promise<string[] | null> {
@@ -1078,14 +1255,7 @@ export class JMAPClient {
       return [];
     }
 
-    let maxObjectsInGet = 200;
-    try {
-      const session = await this.getSession();
-      const configured = session?.capabilities?.['urn:ietf:params:jmap:core']?.maxObjectsInGet;
-      if (typeof configured === 'number' && Number.isFinite(configured) && configured > 0) {
-        maxObjectsInGet = Math.floor(configured);
-      }
-    } catch {}
+    const maxObjectsInGet = await this.maxObjectsInGet();
     const allEmails: JMAPEmail[] = [];
 
     for (let i = 0; i < ids.length; i += maxObjectsInGet) {
@@ -1095,25 +1265,7 @@ export class JMAPClient {
       const requestBody: any = {
         accountId: targetAccountId,
         ids: batchIds,
-        properties: properties || [
-          'id',
-          'threadId',
-          'mailboxIds',
-          'keywords',
-          'size',
-          'receivedAt',
-          'hasAttachment',
-          'preview',
-          'subject',
-          'from',
-          'to',
-          'cc',
-          'bcc',
-          'bodyStructure',
-          'bodyValues',
-          'textBody',
-          'htmlBody',
-        ],
+        properties: properties || DEFAULT_EMAIL_PROPERTIES,
       };
 
       if (options?.fetchTextBodyValues !== undefined) {

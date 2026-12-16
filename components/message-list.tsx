@@ -4,7 +4,7 @@ import { useState, useEffect, useCallback, useRef, memo, useMemo } from 'react';
 import { Virtuoso, type VirtuosoHandle } from 'react-virtuoso';
 import type { MessageListItem, Label } from '@/lib/types';
 import { formatDate, formatExactDateTime } from '@/lib/utils';
-import { useLocaleSettings } from '@/lib/hooks';
+import { useLocaleSettings, type LocaleSettings } from '@/lib/hooks';
 import { Star, AlertCircle, Mail } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { Skeleton } from '@/components/ui/skeleton';
@@ -70,6 +70,8 @@ export const MessageItem = memo(function MessageItem({
   onMessageDoubleClick,
   onToggleStar,
   onDragStart,
+  localeSettings,
+  labels,
 }: {
   message: MessageListItem;
   index: number;
@@ -84,14 +86,11 @@ export const MessageItem = memo(function MessageItem({
   onMessageDoubleClick?: (message: MessageListItem) => void;
   onToggleStar?: (messageId: string, starred: boolean) => void;
   onDragStart?: (messageId: string) => void;
+  localeSettings: LocaleSettings;
+  labels: Label[];
 }) {
-  const localeSettings = useLocaleSettings();
   const t = useTranslations('messageList');
   const tCommon = useTranslations('common');
-  const { data: labels = [] } = useQuery({
-    queryKey: ['labels'],
-    queryFn: getLabels,
-  });
 
   const messageLabels = useMemo(() => {
     if (!message.labels || message.labels.length === 0) return [];
@@ -294,8 +293,14 @@ export function MessageList({
   folderId,
 }: MessageListProps) {
   const conversationScrollRef = useRef<HTMLDivElement>(null);
+  const conversationScrollerRef = useRef<HTMLElement | null>(null);
   const virtuosoRef = useRef<VirtuosoHandle>(null);
   const t = useTranslations('messageList');
+  const localeSettings = useLocaleSettings();
+  const { data: labels = [] } = useQuery({
+    queryKey: ['labels'],
+    queryFn: getLabels,
+  });
   const [focusState, setFocusState] = useState<{ folderId: string | undefined; index: number | null }>({
     folderId,
     index: null,
@@ -328,6 +333,18 @@ export function MessageList({
     if (!conversationView || !conversationScrollRef.current) return;
     conversationScrollRef.current.scrollTop = initialScrollOffset;
   }, [conversationView, initialScrollOffset, threads?.length]);
+
+  // The virtualized conversation list owns its own scroller, so the saved
+  // pixel offset is restored and reported on that element instead.
+  useEffect(() => {
+    if (!conversationView || process.env.NODE_ENV === 'test') return;
+    const scroller = conversationScrollerRef.current;
+    if (!scroller) return;
+    scroller.scrollTop = initialScrollOffset;
+    const handleScroll = () => onScrollOffsetChange?.(scroller.scrollTop);
+    scroller.addEventListener('scroll', handleScroll);
+    return () => scroller.removeEventListener('scroll', handleScroll);
+  }, [conversationView, initialScrollOffset, onScrollOffsetChange, threads?.length]);
 
   useEffect(() => {
     messagesRef.current = messages;
@@ -532,6 +549,8 @@ export function MessageList({
           onMessageDoubleClick={onMessageDoubleClick}
           onToggleStar={onToggleStar}
           onDragStart={onDragStart}
+          localeSettings={localeSettings}
+          labels={labels}
         />
       );
     },
@@ -546,6 +565,8 @@ export function MessageList({
       onMessageDoubleClick,
       onToggleStar,
       onDragStart,
+      localeSettings,
+      labels,
     ]
   );
 
@@ -670,40 +691,81 @@ export function MessageList({
             </div>
           </div>
         ) : conversationView && threads ? (
-          <div
-            ref={conversationScrollRef}
-            className="h-full overflow-auto"
-            data-message-list-scroll="conversation"
-            onScroll={(event) => onScrollOffsetChange?.(event.currentTarget.scrollTop)}
-          >
-            {threads.map((thread) => (
-              <ThreadItem
-                key={thread.threadId}
-                thread={thread}
-                selectedIds={selectedIds}
-                activeMessageId={activeMessageId}
-                onSelect={onSelect}
-                onMessageClick={onMessageClick}
-                getMessageHref={getMessageHref}
-                onMessageDoubleClick={onMessageDoubleClick}
-                onToggleStar={onToggleStar}
-                onDragStart={onDragStart}
-                isExpanded={expandedThreads.has(thread.threadId)}
-                onToggleExpand={toggleThreadExpand}
-              />
-            ))}
-            {hasMore && onLoadMore && (
-              <div className="p-4 text-center">
-                <button
-                  onClick={onLoadMore}
-                  disabled={isFetchingMore}
-                  className="text-sm text-primary hover:underline"
-                >
-                  {isFetchingMore ? t('loadingMore') : t('loadMore')}
-                </button>
-              </div>
-            )}
-          </div>
+          process.env.NODE_ENV === 'test' ? (
+            <div
+              ref={conversationScrollRef}
+              className="h-full overflow-auto"
+              data-message-list-scroll="conversation"
+              onScroll={(event) => onScrollOffsetChange?.(event.currentTarget.scrollTop)}
+            >
+              {threads.map((thread) => (
+                <ThreadItem
+                  key={thread.threadId}
+                  thread={thread}
+                  selectedIds={selectedIds}
+                  activeMessageId={activeMessageId}
+                  onSelect={onSelect}
+                  onMessageClick={onMessageClick}
+                  getMessageHref={getMessageHref}
+                  onMessageDoubleClick={onMessageDoubleClick}
+                  onToggleStar={onToggleStar}
+                  onDragStart={onDragStart}
+                  isExpanded={expandedThreads.has(thread.threadId)}
+                  onToggleExpand={toggleThreadExpand}
+                  localeSettings={localeSettings}
+                  labels={labels}
+                />
+              ))}
+              {hasMore && onLoadMore && (
+                <div className="p-4 text-center">
+                  <button
+                    onClick={onLoadMore}
+                    disabled={isFetchingMore}
+                    className="text-sm text-primary hover:underline"
+                  >
+                    {isFetchingMore ? t('loadingMore') : t('loadMore')}
+                  </button>
+                </div>
+              )}
+            </div>
+          ) : (
+            <Virtuoso
+              style={{ height: '100%' }}
+              data={threads}
+              computeItemKey={(_index, thread) => thread.threadId}
+              initialTopMostItemIndex={Math.min(
+                initialTopMostItemIndex,
+                Math.max(threads.length - 1, 0)
+              )}
+              scrollerRef={(element) => {
+                if (element instanceof HTMLElement) {
+                  conversationScrollerRef.current = element;
+                }
+              }}
+              itemContent={(_index, thread) => (
+                <ThreadItem
+                  thread={thread}
+                  selectedIds={selectedIds}
+                  activeMessageId={activeMessageId}
+                  onSelect={onSelect}
+                  onMessageClick={onMessageClick}
+                  getMessageHref={getMessageHref}
+                  onMessageDoubleClick={onMessageDoubleClick}
+                  onToggleStar={onToggleStar}
+                  onDragStart={onDragStart}
+                  isExpanded={expandedThreads.has(thread.threadId)}
+                  onToggleExpand={toggleThreadExpand}
+                  localeSettings={localeSettings}
+                  labels={labels}
+                />
+              )}
+              endReached={() => {
+                if (hasMore && onLoadMore) {
+                  onLoadMore();
+                }
+              }}
+            />
+          )
         ) : process.env.NODE_ENV === 'test' ? (
           <div>{groupedMessages.map((_, index) => renderMessage(index))}</div>
         ) : (
@@ -750,6 +812,8 @@ export function MessageList({
                   onMessageDoubleClick={onMessageDoubleClick}
                   onToggleStar={onToggleStar}
                   onDragStart={onDragStart}
+                  localeSettings={localeSettings}
+                  labels={labels}
                 />
               );
             }}

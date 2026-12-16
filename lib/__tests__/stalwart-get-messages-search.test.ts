@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { StalwartJMAPProvider } from '@/providers/stalwart-jmap/stalwart-provider';
+import { UnsupportedFilterError } from '@/providers/stalwart-jmap/jmap-client';
 import type { MessageFilter } from '@/lib/types';
 
 const SESSION = {
@@ -35,34 +36,37 @@ function providerWithClient(client: unknown) {
   return provider;
 }
 
+/**
+ * Builds a listing email for the given id.
+ *
+ * Args:
+ *   id: Id of the message.
+ *
+ * Returns:
+ *   The email object of a listing page.
+ */
+function listingEmail(id: string) {
+  return {
+    id,
+    threadId: `${id}-thread`,
+    from: [{ email: 'sender@example.test' }],
+    to: [],
+    subject: 'subject',
+    receivedAt: '2026-11-20T10:00:00Z',
+    keywords: {},
+  };
+}
+
 describe('StalwartJMAPProvider getMessages search filters', () => {
   it('sends a repeated field of an OR search as a JMAP operator', async () => {
-    const queryEmails = vi
-      .fn()
-      .mockResolvedValue({ ids: ['message-1', 'message-2'], position: 0 });
+    const listEmails = vi.fn().mockResolvedValue({
+      ids: ['message-1', 'message-2'],
+      position: 0,
+      emails: [listingEmail('message-1'), listingEmail('message-2')],
+    });
     const provider = providerWithClient({
       getSession: vi.fn().mockResolvedValue(SESSION),
-      queryEmails,
-      getEmails: vi.fn().mockResolvedValue([
-        {
-          id: 'message-1',
-          threadId: 'thread-1',
-          from: [{ email: 'alice@example.test' }],
-          to: [],
-          subject: 'one',
-          receivedAt: '2026-11-20T10:00:00Z',
-          keywords: {},
-        },
-        {
-          id: 'message-2',
-          threadId: 'thread-2',
-          from: [{ email: 'bob@example.test' }],
-          to: [],
-          subject: 'two',
-          receivedAt: '2026-11-21T10:00:00Z',
-          keywords: {},
-        },
-      ]),
+      listEmails,
     });
 
     const result = await provider.getMessages('login@example.test', 'inbox-1', {
@@ -70,7 +74,7 @@ describe('StalwartJMAPProvider getMessages search filters', () => {
     });
 
     expect(result.messages.map((message) => message.id)).toEqual(['message-1', 'message-2']);
-    expect(queryEmails.mock.calls[0][1].filter).toEqual({
+    expect(listEmails.mock.calls[0][1].filter).toEqual({
       operator: 'AND',
       conditions: [
         { notKeyword: '$seen' },
@@ -86,10 +90,12 @@ describe('StalwartJMAPProvider getMessages search filters', () => {
   });
 
   it('does not replace a compound search with a mailbox-wide quick filter scan', async () => {
+    const listEmails = vi.fn().mockResolvedValue({ ids: [], position: 0, emails: [] });
     const queryEmails = vi.fn().mockResolvedValue({ ids: [], position: 0 });
     const getEmails = vi.fn().mockResolvedValue([]);
     const provider = providerWithClient({
       getSession: vi.fn().mockResolvedValue(SESSION),
+      listEmails,
       queryEmails,
       getEmails,
     });
@@ -99,15 +105,16 @@ describe('StalwartJMAPProvider getMessages search filters', () => {
     });
 
     expect(result.messages).toEqual([]);
-    expect(queryEmails).toHaveBeenCalledTimes(1);
+    expect(listEmails).toHaveBeenCalledTimes(1);
+    expect(queryEmails).not.toHaveBeenCalled();
     expect(getEmails).not.toHaveBeenCalled();
   });
 
-  it('still falls back to client-side filtering for a quick filter alone', async () => {
+  it('falls back to client-side filtering when the server rejects a quick filter', async () => {
+    const listEmails = vi.fn().mockRejectedValue(new UnsupportedFilterError());
     const queryEmails = vi
       .fn()
-      .mockResolvedValueOnce({ ids: [], position: 0 })
-      .mockResolvedValueOnce({ ids: ['message-1', 'message-2'], position: 0 });
+      .mockResolvedValue({ ids: ['message-1', 'message-2'], position: 0 });
     const getEmails = vi.fn(async (ids: string[], options?: { properties?: string[] }) => {
       if (options?.properties?.join(',') === 'id,hasAttachment,keywords') {
         return [
@@ -115,18 +122,11 @@ describe('StalwartJMAPProvider getMessages search filters', () => {
           { id: 'message-2', hasAttachment: false, keywords: { $seen: true } },
         ];
       }
-      return ids.map((id) => ({
-        id,
-        threadId: `${id}-thread`,
-        from: [{ email: 'sender@example.test' }],
-        to: [],
-        subject: 'subject',
-        receivedAt: '2026-11-20T10:00:00Z',
-        keywords: {},
-      }));
+      return ids.map(listingEmail);
     });
     const provider = providerWithClient({
       getSession: vi.fn().mockResolvedValue(SESSION),
+      listEmails,
       queryEmails,
       getEmails,
     });
@@ -135,15 +135,18 @@ describe('StalwartJMAPProvider getMessages search filters', () => {
       messageFilter: { quickFilter: 'unread' },
     });
 
-    expect(queryEmails).toHaveBeenCalledTimes(2);
+    expect(listEmails).toHaveBeenCalledTimes(1);
+    expect(queryEmails).toHaveBeenCalledTimes(1);
     expect(result.messages.map((message) => message.id)).toEqual(['message-1']);
   });
 
   it('does not fall back when the server checked more than one keyword', async () => {
+    const listEmails = vi.fn().mockResolvedValue({ ids: [], position: 0, emails: [] });
     const queryEmails = vi.fn().mockResolvedValue({ ids: [], position: 0 });
     const getEmails = vi.fn().mockResolvedValue([]);
     const provider = providerWithClient({
       getSession: vi.fn().mockResolvedValue(SESSION),
+      listEmails,
       queryEmails,
       getEmails,
     });
@@ -154,7 +157,8 @@ describe('StalwartJMAPProvider getMessages search filters', () => {
     });
 
     expect(result.messages).toEqual([]);
-    expect(queryEmails).toHaveBeenCalledTimes(1);
+    expect(listEmails).toHaveBeenCalledTimes(1);
+    expect(queryEmails).not.toHaveBeenCalled();
     expect(getEmails).not.toHaveBeenCalled();
   });
 
@@ -166,15 +170,7 @@ describe('StalwartJMAPProvider getMessages search filters', () => {
       if (options?.properties?.join(',') === 'id,hasAttachment,keywords') {
         return ids.map((id) => ({ id, hasAttachment: false, keywords: {} }));
       }
-      return ids.map((id) => ({
-        id,
-        threadId: `${id}-thread`,
-        from: [{ email: 'sender@example.test' }],
-        to: [],
-        subject: 'subject',
-        receivedAt: '2026-11-20T10:00:00Z',
-        keywords: {},
-      }));
+      return ids.map(listingEmail);
     });
     const provider = providerWithClient({
       getSession: vi.fn().mockResolvedValue(SESSION),

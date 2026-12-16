@@ -40,19 +40,18 @@ function providerWithClient(client: unknown) {
 
 describe('StalwartJMAPProvider folder role resolution', () => {
   it('resolves the inbox role when listing messages', async () => {
-    const queryEmails = vi.fn().mockResolvedValue({ ids: [], position: 0, total: 0 });
-    const getEmails = vi.fn().mockResolvedValue([]);
+    const listEmails = vi.fn().mockResolvedValue({ ids: [], position: 0, emails: [] });
     const provider = providerWithClient({
       getSession: vi.fn().mockResolvedValue(SESSION),
       getMailboxes: vi.fn().mockResolvedValue(MAILBOXES),
-      queryEmails,
-      getEmails,
+      listEmails,
+      getEmails: vi.fn().mockResolvedValue([]),
     });
 
     await provider.getMessages('login@example.test', 'inbox', { limit: 10 });
 
-    expect(queryEmails.mock.calls[0][0]).toBe('mailbox-inbox');
-    expect(queryEmails.mock.calls[0][1].filter).toEqual({ inMailbox: 'mailbox-inbox' });
+    expect(listEmails.mock.calls[0][0]).toBe('mailbox-inbox');
+    expect(listEmails.mock.calls[0][1].filter).toEqual({ inMailbox: 'mailbox-inbox' });
   });
 
   it('resolves the spam role to the mailbox the server calls junk', async () => {
@@ -100,17 +99,17 @@ describe('StalwartJMAPProvider folder role resolution', () => {
 
   it('leaves a concrete mailbox id untouched without listing mailboxes', async () => {
     const getMailboxes = vi.fn();
-    const queryEmails = vi.fn().mockResolvedValue({ ids: [], position: 0, total: 0 });
+    const listEmails = vi.fn().mockResolvedValue({ ids: [], position: 0, emails: [] });
     const provider = providerWithClient({
       getSession: vi.fn().mockResolvedValue(SESSION),
       getMailboxes,
-      queryEmails,
+      listEmails,
       getEmails: vi.fn().mockResolvedValue([]),
     });
 
     await provider.getMessages('login@example.test', 'mailbox-custom', { limit: 10 });
 
     expect(getMailboxes).not.toHaveBeenCalled();
-    expect(queryEmails.mock.calls[0][1].filter).toEqual({ inMailbox: 'mailbox-custom' });
+    expect(listEmails.mock.calls[0][1].filter).toEqual({ inMailbox: 'mailbox-custom' });
   });
 });

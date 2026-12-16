@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { formatDate, formatExactDateTime } from '../utils';
+import { formatDate, formatExactDateTime, formatDayKey } from '../utils';
 
 describe('formatDate', () => {
   beforeEach(() => {
@@ -53,5 +53,12 @@ describe('formatExactDateTime', () => {
     expect(
       formatExactDateTime('2026-07-24T12:04:05Z', { timezone: 'Europe/Moscow' })
     ).toBe('24-07-2026 15:04:05');
+  });
+});
+
+describe('formatDayKey', () => {
+  it('keeps a YYYY-MM-DD key on its own calendar day west of UTC', () => {
+    expect(formatDayKey('2026-11-02', 'en-US')).toBe('Nov 2');
+    expect(formatDayKey('2026-01-01', 'ru-RU')).toBe('1 янв.');
   });
 });

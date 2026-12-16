@@ -8,6 +8,7 @@
 
 import { describe, expect, it, vi } from 'vitest';
 import { StalwartJMAPProvider } from '@/providers/stalwart-jmap/stalwart-provider';
+import { UnsupportedFilterError } from '@/providers/stalwart-jmap/jmap-client';
 
 function withClient(provider: StalwartJMAPProvider, client: Record<string, unknown>) {
   (provider as unknown as { getClient: () => Promise<unknown> }).getClient = vi
@@ -120,12 +121,14 @@ describe('StalwartJMAPProvider.getMessageIds', () => {
     expect(getEmails).not.toHaveBeenCalled();
   });
 
-  it('applies a quick filter the server ignored without reading message bodies', async () => {
+  it('applies a quick filter the server rejected without reading message bodies', async () => {
     const provider = new StalwartJMAPProvider();
-    const queryEmails = vi
-      .fn()
-      .mockResolvedValueOnce({ ids: [], position: 0, total: 0 })
-      .mockResolvedValueOnce({ ids: ['with-attachment', 'plain'], position: 0, total: 2 });
+    const queryEmails = vi.fn().mockImplementation(async (_mailboxId: string, options: any) => {
+      if (options.filter?.hasAttachment) {
+        throw new UnsupportedFilterError('not supported');
+      }
+      return { ids: ['with-attachment', 'plain'], position: 0, total: 2 };
+    });
     const getEmails = vi.fn().mockResolvedValue([
       { id: 'with-attachment', hasAttachment: true, keywords: {} },
       { id: 'plain', hasAttachment: false, keywords: {} },
