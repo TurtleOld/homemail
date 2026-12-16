@@ -401,4 +401,42 @@ describe('mail send route', () => {
       { filename: 'report.pdf', mime: 'application/pdf', data: 'cGRmLWJ5dGVz' },
     ]);
   });
+  it('forwards the selected sender identity to the provider', async () => {
+    const response = await POST(
+      sendRequest({
+        to: ['recipient@example.test'],
+        subject: 'Hello',
+        html: '<p>Body</p>',
+        identityId: 'identity-alias',
+      })
+    );
+
+    expect(response.status).toBe(200);
+    expect(mocks.sendMessage).toHaveBeenCalledWith(
+      'current-account',
+      expect.objectContaining({ identityId: 'identity-alias' })
+    );
+  });
+
+  it('keeps the selected sender identity on a scheduled message', async () => {
+    const response = await POST(
+      sendRequest({
+        to: ['recipient@example.test'],
+        subject: 'Hello',
+        html: '<p>Body</p>',
+        identityId: 'identity-alias',
+        scheduledSend: {
+          enabled: true,
+          sendAt: new Date(Date.now() + 60_000).toISOString(),
+        },
+      })
+    );
+
+    expect(response.status).toBe(200);
+    const update = mocks.updateScheduledMessages.mock.calls[0]![0] as (
+      queue: Record<string, unknown[]>
+    ) => Record<string, Array<{ identityId?: string }>>;
+    const queue = update({});
+    expect(queue['current-account']![0]!.identityId).toBe('identity-alias');
+  });
 });

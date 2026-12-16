@@ -134,6 +134,20 @@ describe('processScheduledMessages', () => {
     );
   });
 
+  it('sends a scheduled message from the identity saved with it', async () => {
+    storeMessage({
+      ...scheduledMessage('alias', '<p>Alias body</p>'),
+      identityId: 'identity-alias',
+    });
+
+    await processScheduledMessages();
+
+    expect(mocks.sendMessage).toHaveBeenCalledWith(
+      'acc-1',
+      expect.objectContaining({ identityId: 'identity-alias' }),
+    );
+  });
+
   it('keeps an undecryptable message queued for a later run', async () => {
     process.env.SESSION_SECRET = 'a-different-session-secret-at-least-32-chars';
     const foreignBody = encryptData('<p>Encrypted with the old secret</p>');

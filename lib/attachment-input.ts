@@ -27,7 +27,7 @@ import {
  * Returns:
  *   True for padded standard base64; empty content counts as valid.
  */
-function isBase64(value: string): boolean {
+export function isBase64(value: string): boolean {
   if (value.length % 4 !== 0) return false;
 
   const paddingStart = value.indexOf('=');

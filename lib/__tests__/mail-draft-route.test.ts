@@ -12,6 +12,8 @@ const mocks = vi.hoisted(() => ({
   getSession: vi.fn(),
   getMailProviderForAccount: vi.fn(),
   saveDraft: vi.fn(),
+  deleteDraft: vi.fn(),
+  getAttachmentStream: vi.fn(),
 }));
 
 vi.mock('@/lib/session', () => ({ getSession: mocks.getSession }));
@@ -19,7 +21,7 @@ vi.mock('@/lib/get-provider', () => ({
   getMailProviderForAccount: mocks.getMailProviderForAccount,
 }));
 
-import { POST } from '@/app/api/mail/drafts/route';
+import { DELETE, POST } from '@/app/api/mail/drafts/route';
 import { DraftConflictError } from '@/providers/stalwart-jmap/stalwart-provider';
 
 function draftRequest(body: Record<string, unknown>) {
@@ -35,7 +37,18 @@ describe('mail draft route', () => {
     vi.resetAllMocks();
     mocks.getSession.mockResolvedValue({ accountId: 'current-account' });
     mocks.saveDraft.mockResolvedValue({ id: 'draft-1', attachments: [] });
-    mocks.getMailProviderForAccount.mockReturnValue({ saveDraft: mocks.saveDraft });
+    mocks.deleteDraft.mockResolvedValue(undefined);
+    mocks.getAttachmentStream.mockResolvedValue({
+      id: 'blob-report',
+      filename: 'report.pdf',
+      mime: 'application/pdf',
+      size: 9,
+    });
+    mocks.getMailProviderForAccount.mockReturnValue({
+      saveDraft: mocks.saveDraft,
+      deleteDraft: mocks.deleteDraft,
+      getAttachmentStream: mocks.getAttachmentStream,
+    });
   });
 
   it('stores a newly attached file as bytes with the draft', async () => {
@@ -163,5 +176,81 @@ describe('mail draft route', () => {
     expect(body.success).toBeUndefined();
     expect(body).toEqual({ error: 'Failed to save draft' });
     expect(JSON.stringify(body)).not.toContain('blob store unavailable');
+  });
+  it('forwards the selected sender identity to the provider', async () => {
+    const response = await POST(
+      draftRequest({
+        to: ['recipient@example.test'],
+        subject: 'Report',
+        html: '<p>Body</p>',
+        identityId: 'identity-alias',
+      })
+    );
+
+    expect(response.status).toBe(200);
+    expect(mocks.saveDraft).toHaveBeenCalledWith(
+      'current-account',
+      expect.objectContaining({ identityId: 'identity-alias' })
+    );
+  });
+
+  it('rejects a restored attachment that is larger than a message may carry', async () => {
+    mocks.getAttachmentStream.mockResolvedValue({
+      id: 'blob-report',
+      filename: 'archive.zip',
+      mime: 'application/zip',
+      size: 10 * 1024 * 1024 + 1,
+    });
+
+    const response = await POST(
+      draftRequest({
+        id: 'draft-1',
+        to: ['recipient@example.test'],
+        subject: 'Report',
+        html: '<p>Body</p>',
+        attachments: [{ filename: 'archive.zip', mime: 'application/zip', blobId: 'blob-report' }],
+      })
+    );
+
+    expect(response.status).toBe(400);
+    expect(mocks.saveDraft).not.toHaveBeenCalled();
+  });
+
+  it('rejects an attachment blob that the draft does not hold', async () => {
+    mocks.getAttachmentStream.mockResolvedValue(null);
+
+    const response = await POST(
+      draftRequest({
+        id: 'draft-1',
+        to: ['recipient@example.test'],
+        subject: 'Report',
+        html: '<p>Body</p>',
+        attachments: [{ filename: 'report.pdf', mime: 'application/pdf', blobId: 'elsewhere' }],
+      })
+    );
+
+    expect(response.status).toBe(400);
+    expect(mocks.saveDraft).not.toHaveBeenCalled();
+  });
+
+  it('deletes a draft by id', async () => {
+    const response = await DELETE(
+      new NextRequest('https://app.example.test/api/mail/drafts?id=draft-1', {
+        method: 'DELETE',
+      })
+    );
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ success: true });
+    expect(mocks.deleteDraft).toHaveBeenCalledWith('current-account', 'draft-1');
+  });
+
+  it('rejects a draft delete without an id', async () => {
+    const response = await DELETE(
+      new NextRequest('https://app.example.test/api/mail/drafts', { method: 'DELETE' })
+    );
+
+    expect(response.status).toBe(400);
+    expect(mocks.deleteDraft).not.toHaveBeenCalled();
   });
 });

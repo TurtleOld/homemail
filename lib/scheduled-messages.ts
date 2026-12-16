@@ -38,6 +38,7 @@ export interface ScheduledMessage {
   }>;
   sendAt: string;
   draftId?: string;
+  identityId?: string;
   inReplyTo?: string;
   references?: string[];
   requestReadReceipt?: boolean;

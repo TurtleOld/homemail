@@ -78,7 +78,24 @@ describe('StalwartJMAPProvider syncAliases', () => {
 
     expect(setIdentities).toHaveBeenCalledWith([], 'legacy-account');
   });
+  it('passes removed aliases and protects the primary address when deleting', async () => {
+    const setIdentities = vi.fn().mockResolvedValue({ created: {}, updated: {} });
+    const provider = providerWithClient({
+      getSession: vi.fn().mockResolvedValue(SHARED_FIRST_SESSION),
+      setIdentities,
+    });
+
+    await provider.syncAliases('login@example.test', [{ email: 'new@example.test' }], {
+      removedEmails: ['old@example.test', 'user@example.test'],
+    });
+
+    expect(setIdentities).toHaveBeenCalledWith([{ email: 'new@example.test' }], 'main-account', {
+      previousEmails: ['old@example.test', 'user@example.test'],
+      protectedEmails: ['user@example.test'],
+    });
+  });
 });
+
 
 describe('StalwartJMAPProvider account selection', () => {
   it('reads the account of the session primary, not the shared account listed first', async () => {

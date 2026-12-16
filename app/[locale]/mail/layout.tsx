@@ -24,8 +24,8 @@ import type {
   FilterGroup,
   Label,
 } from '@/lib/types';
-import { draftAttachmentsFromMessage } from '@/lib/draft-attachments';
 import { redirectToLoginAfterReauthorization } from '@/lib/realtime-reauth';
+import { draftFromMessageDetail } from '@/lib/draft-message';
 import { Button } from '@/components/ui/button';
 import {
   Trash2,
@@ -115,6 +115,7 @@ interface UserSettings {
     onlyImportant?: boolean;
     sound?: boolean;
   };
+  aliases?: Array<{ id: string; email: string; name?: string }>;
 }
 
 interface ServerStatus {
@@ -1025,7 +1026,14 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
 
   const handleDraftSent = useCallback((tabId: string) => {
     setMinimizedDrafts((prev) => prev.filter((d) => d.tabId !== tabId));
-  }, []);
+    void Promise.all([
+      queryClient.invalidateQueries({ queryKey: ['messages'] }),
+      queryClient.invalidateQueries({ queryKey: ['folders'] }),
+      queryClient.invalidateQueries({ queryKey: ['mail-thread'] }),
+      queryClient.invalidateQueries({ queryKey: ['message'] }),
+    ]);
+    refetchFolders();
+  }, [queryClient, refetchFolders]);
 
   const handleDraftSaved = useCallback((saved: SavedDraftTab) => {
     setMinimizedDrafts((prev) =>
@@ -1052,15 +1060,7 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
           return;
         }
         const messageDetail: MessageDetail = await res.json();
-        const draft: Draft = {
-          id: messageDetail.id,
-          to: messageDetail.to.map((to) => to.email),
-          cc: messageDetail.cc?.map((c) => c.email),
-          bcc: messageDetail.bcc?.map((b) => b.email),
-          subject: messageDetail.subject,
-          html: messageDetail.body.html || messageDetail.body.text?.replace(/\n/g, '<br>') || '',
-          attachments: draftAttachmentsFromMessage(messageDetail.attachments),
-        };
+        const draft: Draft = draftFromMessageDetail(messageDetail);
         setLoadedDraft(draft);
         setActiveDraftTabId(null);
         setReplyTo(null);
@@ -1104,6 +1104,7 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
           bcc: activeDraft.showBcc ? parseEmailList(activeDraft.bcc) : [],
           subject: activeDraft.subject,
           html: activeDraft.html,
+          identityId: activeDraft.identityId,
           attachments: activeDraft.attachments,
         }
       : undefined);
@@ -1353,6 +1354,9 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
       open
       mode="inline"
       onClose={handleComposeClose}
+      onDraftSent={handleDraftSent}
+      onDraftDeleted={handleDraftSent}
+      identities={settings?.aliases}
       replyTo={replyTo || undefined}
       forwardFrom={forwardFrom || undefined}
       signatures={settings?.signatures || []}
@@ -1911,10 +1915,12 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
         onMinimize={handleMinimizeDraft}
         onDraftSaved={handleDraftSaved}
         onDraftSent={handleDraftSent}
+        onDraftDeleted={handleDraftSent}
         replyTo={replyTo || undefined}
         forwardFrom={forwardFrom || undefined}
         initialDraft={composeDraft}
         tabId={activeDraftTabId ?? undefined}
+        identities={settings?.aliases}
         signatures={settings?.signatures || []}
       />
       {minimizedDrafts.length > 0 && (

@@ -9,13 +9,12 @@ import { updateScheduledMessages } from '@/lib/scheduled-messages';
 import { validateEmailList, sanitizeEmail } from '@/lib/email-validator';
 import {
   attachmentListSchema,
-  decodedBase64Size,
   toOutgoingAttachments,
   type AttachmentInputPayload,
 } from '@/lib/attachment-input';
+import { assertAttachmentLimits, AttachmentReferenceError } from '@/lib/attachment-limits';
 import {
   AttachmentLimitError,
-  MAX_ATTACHMENT_BYTES,
   MAX_ATTACHMENT_TOTAL_BYTES,
 } from '@/lib/mail-request-limits';
 import { SecurityLogger } from '@/lib/security-logger';
@@ -23,60 +22,6 @@ import { checkRateLimit } from '@/lib/rate-limit';
 import { getClientIp } from '@/lib/client-ip';
 import type { DeliveryTracking } from '@/lib/types';
 import type { ScheduledMessage } from '@/lib/scheduled-messages';
-
-/**
- * Measures the attachments of a message against the limits it may carry.
- *
- * Content the request carries is counted from the payload, while an attachment
- * that only references a stored blob is measured on the server: the request
- * cannot tell how large it is.
- *
- * Args:
- *   attachments: Attachments of the outgoing message.
- *   draftId: Saved draft the attachments were restored from, if any.
- *   accountId: Account sending the message.
- *
- * Raises:
- *   AttachmentLimitError: One attachment or the total exceeds the limits.
- */
-async function assertAttachmentLimits(
-  attachments: AttachmentInputPayload[] | undefined,
-  draftId: string | undefined,
-  accountId: string
-): Promise<void> {
-  if (!attachments || attachments.length === 0) return;
-
-  const provider = getMailProviderForAccount(accountId);
-  let total = attachments.reduce(
-    (sum, attachment) => sum + ('data' in attachment ? decodedBase64Size(attachment.data) : 0),
-    0
-  );
-
-  for (const attachment of attachments) {
-    if (!('blobId' in attachment)) continue;
-
-    const stored = draftId
-      ? await provider.getAttachmentStream(accountId, draftId, attachment.blobId)
-      : null;
-    if (!stored) {
-      throw new Error(`Attachment ${attachment.filename} could not be read from the draft`);
-    }
-
-    if (stored.size > MAX_ATTACHMENT_BYTES) {
-      throw new AttachmentLimitError(
-        `Attachment ${attachment.filename} is larger than ${MAX_ATTACHMENT_BYTES / (1024 * 1024)} MiB`
-      );
-    }
-
-    total += stored.size;
-  }
-
-  if (total > MAX_ATTACHMENT_TOTAL_BYTES) {
-    throw new AttachmentLimitError(
-      `Attachments total more than ${MAX_ATTACHMENT_TOTAL_BYTES / (1024 * 1024)} MiB`
-    );
-  }
-}
 
 /**
  * Copies restored draft attachments into the queued message itself.
@@ -141,9 +86,10 @@ const sendSchema = z.object({
   to: z.array(z.string()).min(1),
   cc: z.array(z.string()).optional(),
   bcc: z.array(z.string()).optional(),
-  subject: z.string().min(1).max(1000),
+  subject: z.string().trim().min(1).max(1000),
   html: z.string().max(10 * 1024 * 1024),
   draftId: z.string().optional(),
+  identityId: z.string().min(1).max(255).optional(),
   scheduledSend: z.object({
     enabled: z.boolean(),
     sendAt: z.string().datetime(),
@@ -228,7 +174,12 @@ export async function POST(request: NextRequest) {
       bcc: bccValidation.validEmails.length > 0 ? bccValidation.validEmails : undefined,
     };
 
-    await assertAttachmentLimits(validatedData.attachments, validatedData.draftId, session.accountId);
+    await assertAttachmentLimits(
+      getMailProviderForAccount(session.accountId),
+      session.accountId,
+      validatedData.attachments,
+      validatedData.draftId
+    );
 
     if (validatedData.scheduledSend?.enabled) {
       const sendAt = new Date(validatedData.scheduledSend.sendAt);
@@ -254,6 +205,7 @@ export async function POST(request: NextRequest) {
         attachments: scheduledAttachments,
         sendAt: sendAt.toISOString(),
         draftId: validatedData.draftId,
+        identityId: validatedData.identityId,
         inReplyTo: validatedData.inReplyTo,
         references: validatedData.references,
         requestReadReceipt: validatedData.requestReadReceipt,
@@ -282,6 +234,7 @@ export async function POST(request: NextRequest) {
       bcc: validatedData.bcc,
       subject: validatedData.subject,
       html: validatedData.html,
+      identityId: validatedData.identityId,
       inReplyTo: validatedData.inReplyTo,
       references: validatedData.references,
       requestReadReceipt: validatedData.requestReadReceipt,
@@ -329,6 +282,9 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: 'Invalid input', details: error.issues }, { status: 400 });
     }
     if (error instanceof AttachmentLimitError) {
+      return NextResponse.json({ error: 'Invalid input', message: error.message }, { status: 400 });
+    }
+    if (error instanceof AttachmentReferenceError) {
       return NextResponse.json({ error: 'Invalid input', message: error.message }, { status: 400 });
     }
     logger.error('Send message error:', error);

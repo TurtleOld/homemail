@@ -172,7 +172,10 @@ describe('StalwartJMAPProvider saveDraft attachments', () => {
     const provider = providerWithClient(
       draftClient(request, {
         uploadBlob,
-        storedDrafts: { 'draft-b': storedDraft('draft-b', [attachmentPart('blob-a')]) },
+        storedDrafts: {
+          'draft-a': storedDraft('draft-a', [attachmentPart('blob-a')]),
+          'draft-b': storedDraft('draft-b', [attachmentPart('blob-a')]),
+        },
       })
     );
 

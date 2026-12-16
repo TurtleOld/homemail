@@ -393,6 +393,50 @@ async function readDraftAttachments(
   );
 }
 
+
+/**
+ * Refuses attachment references that do not belong to the draft being replaced.
+ *
+ * A blob id is only valid while an email references it; accepting one from an
+ * arbitrary message would let a caller attach stored content it cannot read or
+ * lose the blob when the original draft disappears.
+ *
+ * Args:
+ *   client: JMAP client of the account.
+ *   accountId: JMAP account holding the draft.
+ *   draftId: Draft being replaced, if any.
+ *   attachments: Attachments requested for the replacement.
+ *
+ * Raises:
+ *   Error: when a referenced blob is not an attachment of the draft.
+ */
+async function validateDraftAttachmentReferences(
+  client: JMAPClient,
+  accountId: string,
+  draftId: string | undefined,
+  attachments: OutgoingAttachment[]
+): Promise<void> {
+  const blobAttachments = attachments.filter((attachment) => attachment.blobId);
+  if (blobAttachments.length === 0) return;
+
+  if (!draftId) {
+    throw new Error(
+      `Attachment ${blobAttachments[0]!.filename} references blob ${blobAttachments[0]!.blobId} without an existing draft`
+    );
+  }
+
+  const existing = await readDraftAttachments(client, accountId, draftId);
+  const existingBlobs = new Set(existing.map((attachment) => attachment.blobId));
+  const invalid = blobAttachments.find(
+    (attachment) => !existingBlobs.has(attachment.blobId)
+  );
+  if (invalid) {
+    throw new Error(
+      `Attachment ${invalid.filename} references blob ${invalid.blobId} that does not belong to draft ${draftId}`
+    );
+  }
+}
+
 function parseDmarcResult(authResultsHeader: string): SourceAuthResult {
   const clause = findAuthClause(authResultsHeader, 'dmarc');
   if (!clause) return { status: 'unavailable' };
@@ -774,11 +818,27 @@ export class StalwartJMAPProvider implements MailProvider {
 
   async syncAliases(
     accountId: string,
-    aliases: Array<{ email: string; name?: string }>
+    aliases: Array<{ email: string; name?: string }>,
+    options?: { removedEmails?: string[] }
   ): Promise<void> {
     const client = await this.getClient(accountId);
     const session = await client.getSession();
-    await client.setIdentities(aliases, resolveActualAccountId(session, accountId));
+    const actualAccountId = resolveActualAccountId(session, accountId);
+    const removedEmails = options?.removedEmails ?? [];
+
+    if (removedEmails.length === 0) {
+      await client.setIdentities(aliases, actualAccountId);
+      return;
+    }
+
+    const account = session.accounts[actualAccountId] as
+      | { name?: string; email?: string }
+      | undefined;
+    const primaryEmail = account?.name || account?.email || accountId;
+    await client.setIdentities(aliases, actualAccountId, {
+      previousEmails: removedEmails,
+      protectedEmails: [primaryEmail],
+    });
   }
 
   async getAccount(accountId: string): Promise<Account | null> {
@@ -824,6 +884,52 @@ export class StalwartJMAPProvider implements MailProvider {
     const session = await client.getSession();
     const identities = await client.getIdentities(resolveActualAccountId(session, accountId));
     return identities.map((identity) => identity.email);
+  }
+
+  /**
+   * Reads the identities the account may send from.
+   *
+   * Args:
+   *   accountId: Account whose identities are read.
+   *
+   * Returns:
+   *   Identities with their server ids, addresses and display names.
+   */
+  async getIdentities(
+    accountId: string
+  ): Promise<Array<{ id: string; email: string; name?: string }>> {
+    const client = await this.getClient(accountId);
+    const session = await client.getSession();
+    return client.getIdentities(resolveActualAccountId(session, accountId));
+  }
+
+  /**
+   * Resolves the sender identity selected by the composer.
+   *
+   * Args:
+   *   client: JMAP client of the account.
+   *   accountId: JMAP account that owns the message.
+   *   identityId: Identity picked by the user, if any.
+   *
+   * Returns:
+   *   The matching identity, or null when the account default is used.
+   *
+   * Raises:
+   *   Error: when the id does not belong to an identity of the account.
+   */
+  private async resolveSenderIdentity(
+    client: JMAPClient,
+    accountId: string,
+    identityId?: string
+  ): Promise<{ id: string; email: string; name?: string } | null> {
+    if (!identityId) return null;
+
+    const identities = await client.getIdentities(accountId);
+    const identity = identities.find((item) => item.id === identityId);
+    if (!identity) {
+      throw new Error(`Sender identity ${identityId} was not found for the account`);
+    }
+    return identity;
   }
 
   /**
@@ -2015,6 +2121,7 @@ export class StalwartJMAPProvider implements MailProvider {
       bcc?: string[];
       subject: string;
       html: string;
+      identityId?: string;
       attachments?: OutgoingAttachment[];
       inReplyTo?: string;
       references?: string[];
@@ -2040,9 +2147,19 @@ export class StalwartJMAPProvider implements MailProvider {
     if (!account) {
       throw new Error('Account not found');
     }
-    const fromEmail = account.email;
+    const selectedIdentity = await this.resolveSenderIdentity(
+      client,
+      actualAccountId,
+      message.identityId
+    );
+    const fromEmail = selectedIdentity?.email ?? account.email;
 
-    const from = [{ email: fromEmail, name: fromEmail.split('@')[0] }];
+    const from = [
+      {
+        email: fromEmail,
+        name: selectedIdentity?.name || fromEmail.split('@')[0],
+      },
+    ];
     const to = message.to.map((email) => ({ email }));
     const cc = message.cc?.map((email) => ({ email }));
     const bcc = message.bcc?.map((email) => ({ email }));
@@ -2139,7 +2256,7 @@ export class StalwartJMAPProvider implements MailProvider {
     }
 
     const emailId = Object.values(data.created)[0].id;
-    await client.sendEmail(emailId, actualAccountId, undefined, {
+    await client.sendEmail(emailId, actualAccountId, selectedIdentity?.id, {
       fromEmail,
       sentMailboxId: sentMailbox.id,
     });
@@ -2150,17 +2267,22 @@ export class StalwartJMAPProvider implements MailProvider {
   async importMessage(
     accountId: string,
     message: {
-      from: { email: string; name?: string };
-      to: Array<{ email: string }>;
+      emlContent?: string | Buffer | Uint8Array;
+      folderId?: string;
+      date?: Date;
+      from?: { email: string; name?: string };
+      to?: Array<{ email: string }>;
       cc?: Array<{ email: string }>;
       bcc?: Array<{ email: string }>;
-      subject: string;
-      html: string;
-      date: Date;
+      subject?: string;
+      html?: string;
       attachments?: Array<{ filename: string; mime: string; data: Buffer }>;
-      folderId?: string;
     }
   ): Promise<string> {
+    if (!message.emlContent || message.emlContent.length === 0) {
+      throw new Error('EML content is required to import a message');
+    }
+
     try {
       const client = await this.getClient(accountId);
       const session = await client.getSession();
@@ -2176,58 +2298,57 @@ export class StalwartJMAPProvider implements MailProvider {
         throw new Error(`Target folder ${targetFolderId} not found`);
       }
 
-      const emailAttachments = await uploadAttachmentParts(
-        client,
+      const emlBuffer = Buffer.isBuffer(message.emlContent)
+        ? message.emlContent
+        : message.emlContent instanceof Uint8Array
+          ? Buffer.from(message.emlContent)
+          : Buffer.from(message.emlContent, 'utf8');
+      const blobId = await client.uploadBlob(
+        emlBuffer,
         actualAccountId,
-        message.attachments ?? []
+        'message/rfc822'
       );
 
-      const emailBody: any = {
+      const importedEmail: Record<string, unknown> = {
+        blobId,
         mailboxIds: { [targetMailbox.id]: true },
-        from: [{ email: message.from.email, name: message.from.name }],
-        to: message.to,
-        subject: message.subject,
-        receivedAt: message.date.toISOString(),
         keywords: {},
-        bodyStructure: buildBodyStructure({ partId: 'body', type: 'text/html' }, emailAttachments),
-        bodyValues: {
-          body: {
-            value: message.html,
-          },
-        },
       };
-
-      if (message.cc && message.cc.length > 0) {
-        emailBody.cc = message.cc;
-      }
-      if (message.bcc && message.bcc.length > 0) {
-        emailBody.bcc = message.bcc;
+      if (message.date && !Number.isNaN(message.date.getTime())) {
+        importedEmail.receivedAt = message.date.toISOString();
       }
 
       const response = await client.request([
         [
-          'Email/set',
+          'Email/import',
           {
             accountId: actualAccountId,
-            create: {
-              message1: emailBody,
+            emails: {
+              message1: importedEmail,
             },
           },
           '0',
         ],
       ]);
 
-      const setResponse = response.methodResponses[0];
-      if (setResponse[0] !== 'Email/set') {
-        throw new Error('Invalid email create response');
+      const importResponse = response.methodResponses[0];
+      if (importResponse[0] !== 'Email/import') {
+        throw new Error('Invalid email import response');
       }
 
-      const data = setResponse[1] as { created?: Record<string, { id: string }> };
-      if (!data.created || Object.keys(data.created).length === 0) {
+      const data = importResponse[1] as {
+        created?: Record<string, { id: string }>;
+        notCreated?: Record<string, any>;
+      };
+      if (data.notCreated && Object.keys(data.notCreated).length > 0) {
+        throw new Error(`Email/import failed: ${JSON.stringify(data.notCreated)}`);
+      }
+      const created = data.created && Object.values(data.created)[0];
+      if (!created?.id) {
         throw new Error('Failed to import email');
       }
 
-      return Object.values(data.created)[0].id;
+      return created.id;
     } catch (error) {
       throw error;
     }
@@ -2253,8 +2374,18 @@ export class StalwartJMAPProvider implements MailProvider {
       if (!account) {
         throw new Error('Account not found. Please log in again.');
       }
-      const fromEmail = account.email;
-      const from = [{ email: fromEmail, name: fromEmail.split('@')[0] }];
+      const selectedIdentity = await this.resolveSenderIdentity(
+        client,
+        actualAccountId,
+        draft.identityId
+      );
+      const fromEmail = selectedIdentity?.email ?? account.email;
+      const from = [
+        {
+          email: fromEmail,
+          name: selectedIdentity?.name || fromEmail.split('@')[0],
+        },
+      ];
       const to = (draft.to || []).map((email) => ({ email }));
       const cc = draft.cc && draft.cc.length > 0 ? draft.cc.map((email) => ({ email })) : undefined;
       const bcc =
@@ -2264,6 +2395,12 @@ export class StalwartJMAPProvider implements MailProvider {
         if (draft.id) {
           await this.ensureDraftTarget(client, actualAccountId, draft.id, draftsMailbox.id);
         }
+        await validateDraftAttachmentReferences(
+          client,
+          actualAccountId,
+          draft.id,
+          draft.attachments ?? []
+        );
 
         // Attachments are stored before the old draft is touched, so a failed
         // upload leaves the stored draft intact instead of wiping it.
@@ -2279,7 +2416,7 @@ export class StalwartJMAPProvider implements MailProvider {
           to,
           cc,
           bcc,
-          subject: draft.subject || '(без темы)',
+          subject: draft.subject || '',
           keywords: { $draft: true },
           bodyStructure: buildBodyStructure(
             { partId: 'body', type: 'text/html' },
@@ -2443,7 +2580,7 @@ export class StalwartJMAPProvider implements MailProvider {
         html,
       };
     } catch (error) {
-      return null;
+      throw error;
     }
   }
 
