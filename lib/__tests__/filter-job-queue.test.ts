@@ -60,6 +60,22 @@ describe('filter job queue storage', () => {
     expect(claimed[0]).toMatchObject({ id: queued.id, status: 'processing' });
   });
 
+  it('skips a deferred job so jobs of other accounts run immediately', async () => {
+    const { addJob, updateJob, claimNextPendingJob } = await import('@/lib/filter-job-queue');
+    const deferred = await addJob('account-1', 'rule-1');
+    const other = await addJob('account-2', 'rule-2');
+    const retryAt = Date.now() + 30_000;
+    await updateJob(deferred.id, { status: 'pending', nextRetryAt: retryAt });
+
+    const firstClaim = await claimNextPendingJob();
+    expect(firstClaim?.id).toBe(other.id);
+    expect(await claimNextPendingJob()).toBeUndefined();
+
+    const dueClaim = await claimNextPendingJob(retryAt);
+    expect(dueClaim?.id).toBe(deferred.id);
+    expect(dueClaim?.nextRetryAt).toBeUndefined();
+  });
+
   it('leaves the queue file untouched for an unknown job', async () => {
     const { addJob, updateJob } = await import('@/lib/filter-job-queue');
     await addJob('account-1', 'rule-1');

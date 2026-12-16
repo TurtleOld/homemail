@@ -213,7 +213,6 @@ describe('filter rules store', () => {
       'app/api/mail/archive/route.ts',
       'lib/process-new-message.ts',
       'lib/auto-sort-daemon.ts',
-      'lib/sync-rules-to-sieve.ts',
       'scripts/process-auto-sort-rules.ts',
     ];
 

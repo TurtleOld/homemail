@@ -4,7 +4,7 @@ import { getSession } from '@/lib/session';
 import { getMailProviderForAccount } from '@/lib/get-provider';
 import { logger } from '@/lib/logger';
 import { oauthReauthorizationResponse } from '@/lib/mail-route-errors';
-import { writeStorage, encryptData, decryptData } from '@/lib/storage';
+import { encryptData, decryptData } from '@/lib/storage';
 import { updateScheduledMessages } from '@/lib/scheduled-messages';
 import { validateEmailList, sanitizeEmail } from '@/lib/email-validator';
 import {
@@ -20,7 +20,6 @@ import {
 import { SecurityLogger } from '@/lib/security-logger';
 import { checkRateLimit } from '@/lib/rate-limit';
 import { getClientIp } from '@/lib/client-ip';
-import type { DeliveryTracking } from '@/lib/types';
 import type { ScheduledMessage } from '@/lib/scheduled-messages';
 
 /**
@@ -243,28 +242,6 @@ export async function POST(request: NextRequest) {
     const messageId = typeof sendResult === 'string' ? sendResult : sendResult.messageId;
     const sentFolderMoveFailed =
       typeof sendResult !== 'string' && sendResult.sentFolderMoveFailed === true;
-
-    if (validatedData.requestReadReceipt) {
-      const tracking: DeliveryTracking = {
-        messageId,
-        status: 'sent',
-        sentAt: new Date(),
-        recipients: [
-          ...validatedData.to.map((email) => ({ email, status: 'pending' as const })),
-          ...(validatedData.cc || []).map((email) => ({ email, status: 'pending' as const })),
-          ...(validatedData.bcc || []).map((email) => ({ email, status: 'pending' as const })),
-        ],
-        createdAt: new Date(),
-        updatedAt: new Date(),
-      };
-      // The server already accepted the message, so a tracking write failure must not
-      // fail the request: a false error would prompt the user to send the mail again.
-      try {
-        await writeStorage(`delivery:${session.accountId}:${messageId}`, tracking);
-      } catch (error) {
-        logger.error('Failed to save delivery tracking after sending:', error);
-      }
-    }
 
     if (validatedData.draftId) {
       try {

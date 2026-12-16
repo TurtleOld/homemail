@@ -91,6 +91,12 @@ describe('Service Worker cache policy', () => {
     }
   );
 
+  it('does not register a web push handler', async () => {
+    const { listeners } = await loadServiceWorker();
+
+    expect(listeners.has('push')).toBe(false);
+  });
+
   it('still caches static assets for offline fallback', async () => {
     const { listeners, cacheStub } = await loadServiceWorker();
 
