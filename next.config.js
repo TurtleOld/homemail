@@ -1,4 +1,5 @@
 const createNextIntlPlugin = require('next-intl/plugin');
+const { buildContentSecurityPolicy } = require('./lib/csp-policy');
 
 const withNextIntl = createNextIntlPlugin('./i18n/request.ts');
 
@@ -44,52 +45,15 @@ const nextConfig = {
     ];
 
     if (isProduction) {
-      const useHttps = process.env.USE_HTTPS === 'true';
-      
-      if (useHttps) {
-        securityHeaders.push(
-          {
-            key: 'Strict-Transport-Security',
-            value: 'max-age=31536000; includeSubDomains; preload',
-          }
-        );
-      }
-      
       securityHeaders.push({
         key: 'Content-Security-Policy',
-        value: [
-          "default-src 'self'",
-          "script-src 'self' 'unsafe-eval' 'unsafe-inline'",
-          "style-src 'self' 'unsafe-inline'",
-          "img-src 'self' data: https:",
-          "font-src 'self' data: blob:",
-          "connect-src 'self'",
-          "frame-src 'self'",
-          "object-src 'none'",
-          "base-uri 'self'",
-          "form-action 'self'",
-          "frame-ancestors 'none'",
-          ...(useHttps ? ["upgrade-insecure-requests"] : []),
-        ].join('; '),
+        value: buildContentSecurityPolicy(),
       });
 
       // Stricter Report-Only policy (no unsafe-eval) — violations logged to /api/csp-report
       securityHeaders.push({
         key: 'Content-Security-Policy-Report-Only',
-        value: [
-          "default-src 'self'",
-          "script-src 'self' 'unsafe-inline'",
-          "style-src 'self' 'unsafe-inline'",
-          "img-src 'self' data: https:",
-          "font-src 'self' data: blob:",
-          "connect-src 'self'",
-          "frame-src 'self'",
-          "object-src 'none'",
-          "base-uri 'self'",
-          "form-action 'self'",
-          "frame-ancestors 'none'",
-          "report-uri /api/csp-report",
-        ].join('; '),
+        value: buildContentSecurityPolicy({ reportOnly: true }),
       });
     }
 

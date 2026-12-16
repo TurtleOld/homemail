@@ -19,6 +19,17 @@ interface AccountMenuProps {
   account: Account | null;
 }
 
+/**
+ * Delete every Cache Storage entry created by the Service Worker.
+ *
+ * Cached pages must not stay on the device after the user signs out.
+ */
+async function clearServiceWorkerCaches(): Promise<void> {
+  if (typeof caches === 'undefined') return;
+  const names = await caches.keys();
+  await Promise.all(names.map((name) => caches.delete(name)));
+}
+
 export function AccountMenu({ account }: AccountMenuProps) {
   const router = useRouter();
   const locale = useLocale();
@@ -40,6 +51,12 @@ export function AccountMenu({ account }: AccountMenuProps) {
       // retry instead of landing on the login page still signed in.
       toast.error(t('logoutError'));
       return;
+    }
+
+    try {
+      await clearServiceWorkerCaches();
+    } catch {
+      // The session is already gone; a failed cache wipe must not block sign-out.
     }
 
     router.push(`/${locale}/login`);
