@@ -1009,6 +1009,10 @@
     "success": "Письмо переведено",
     "error": "Ошибка перевода",
     "failed": "Не удалось перевести",
+    "unavailable": "Переводчик не настроен",
+    "temporarilyUnavailable": "Переводчик временно недоступен",
+    "retry": "Повторить",
+    "externalWarning": "Текст письма будет отправлен во внешний сервис Google Translate.",
     "languages": {
       "ru": "Русский",
       "en": "English",
