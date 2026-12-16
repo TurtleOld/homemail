@@ -59,6 +59,64 @@ export const STALWART_OAUTH_SCOPES = [
   'urn:ietf:params:oauth:scope:mail',
 ];
 
+const PREFERRED_MAIL_SCOPES = [
+  'urn:ietf:params:oauth:scope:mail',
+  'mail',
+];
+
+/** Raised when discovery publishes scopes without any usable mail scope. */
+export class OAuthMailScopeUnavailableError extends Error {
+  constructor(scopesSupported: readonly string[]) {
+    super(
+      `Authorization server does not advertise a mail scope (scopes_supported: ${scopesSupported.join(', ') || 'empty'})`
+    );
+    this.name = 'OAuthMailScopeUnavailableError';
+  }
+}
+
+/**
+ * Derives the OAuth scopes to request from the authorization server metadata.
+ *
+ * Servers name their mail scope differently across versions, so the desired
+ * scopes are intersected with discovery.scopes_supported. When the server
+ * publishes scopes_supported without a mail scope, sign-in is refused instead
+ * of asking for a scope the server cannot grant.
+ *
+ * Args:
+ *   scopesSupported: scopes_supported value from the discovery document.
+ *
+ * Returns:
+ *   Scopes to request; the default set only when scopes_supported is absent.
+ *
+ * Raises:
+ *   OAuthMailScopeUnavailableError: scopes_supported is published but contains
+ *     no mail scope.
+ */
+export function resolveOAuthScopes(scopesSupported?: readonly string[]): string[] {
+  if (scopesSupported === undefined) {
+    return [...STALWART_OAUTH_SCOPES];
+  }
+
+  const supportedList = Array.isArray(scopesSupported) ? scopesSupported : [];
+  const supported = new Set(supportedList);
+  const scopes: string[] = [];
+  for (const scope of ['openid', 'offline_access']) {
+    if (supported.has(scope)) scopes.push(scope);
+  }
+
+  const mailScope =
+    PREFERRED_MAIL_SCOPES.find((scope) => supported.has(scope)) ??
+    supportedList.find((scope) => /(?:^|[:/_])mail(?:$|[:/_])/i.test(scope));
+  if (!mailScope) {
+    throw new OAuthMailScopeUnavailableError(supportedList);
+  }
+  if (!scopes.includes(mailScope)) {
+    scopes.push(mailScope);
+  }
+
+  return scopes;
+}
+
 /**
  * Build authorization URL with PKCE parameters
  */

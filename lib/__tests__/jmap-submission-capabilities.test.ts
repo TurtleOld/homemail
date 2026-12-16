@@ -7,18 +7,29 @@
  */
 
 import { describe, expect, it, vi } from 'vitest';
-import { JMAPClient } from '@/providers/stalwart-jmap/jmap-client';
+import { JMAPClient, UnsupportedCapabilityError } from '@/providers/stalwart-jmap/jmap-client';
+
+const SUBMISSION = 'urn:ietf:params:jmap:submission';
+const MAIL = 'urn:ietf:params:jmap:mail';
 
 const SESSION = {
   apiUrl: 'https://stalwart.example.test/jmap/',
   downloadUrl: 'https://stalwart.example.test/jmap/download/{accountId}/{blobId}/{name}',
   uploadUrl: 'https://stalwart.example.test/jmap/upload/{accountId}/',
   accounts: {
-    'shared-account': { id: 'shared-account', name: 'shared@example.test' },
-    'main-account': { id: 'main-account', name: 'user@example.test' },
+    'shared-account': {
+      id: 'shared-account',
+      name: 'shared@example.test',
+      accountCapabilities: { [MAIL]: {}, [SUBMISSION]: {} },
+    },
+    'main-account': {
+      id: 'main-account',
+      name: 'user@example.test',
+      accountCapabilities: { [MAIL]: {}, [SUBMISSION]: {} },
+    },
   },
-  primaryAccounts: { 'urn:ietf:params:jmap:mail': 'main-account' },
-  capabilities: {},
+  primaryAccounts: { [MAIL]: 'main-account' },
+  capabilities: { [MAIL]: {}, [SUBMISSION]: {} },
 };
 
 describe('JMAPClient getIdentities', () => {
@@ -48,6 +59,7 @@ describe('JMAPClient getIdentities', () => {
 describe('JMAPClient sendEmail', () => {
   it('submits with the submission capability under the account it was given', async () => {
     const client = new JMAPClient('https://stalwart.example.test', 'token', '');
+    vi.spyOn(client, 'getSession').mockResolvedValue(SESSION as never);
     const requestWithUsing = vi.spyOn(client, 'requestWithUsing').mockResolvedValue({
       methodResponses: [
         ['EmailSubmission/set', { created: { submission1: { id: 'submission-1' } } }, '0'],
@@ -64,5 +76,22 @@ describe('JMAPClient sendEmail', () => {
       'urn:ietf:params:jmap:mail',
       'urn:ietf:params:jmap:submission',
     ]);
+  });
+
+  it('refuses to submit when the selected account lacks the submission capability', async () => {
+    const client = new JMAPClient('https://stalwart.example.test', 'token', '');
+    vi.spyOn(client, 'getSession').mockResolvedValue({
+      ...SESSION,
+      accounts: {
+        ...SESSION.accounts,
+        'main-account': { id: 'main-account', accountCapabilities: { [MAIL]: {} } },
+      },
+    } as never);
+    const requestWithUsing = vi.spyOn(client, 'requestWithUsing');
+
+    await expect(
+      client.sendEmail('email-1', 'main-account', 'identity-1')
+    ).rejects.toBeInstanceOf(UnsupportedCapabilityError);
+    expect(requestWithUsing).not.toHaveBeenCalled();
   });
 });

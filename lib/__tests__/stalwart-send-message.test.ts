@@ -15,6 +15,26 @@ function providerWithClient(client: unknown) {
   return provider;
 }
 
+const SUBMISSION_SESSION = {
+  apiUrl: 'https://stalwart.example.test/jmap',
+  downloadUrl: 'https://stalwart.example.test/jmap/download/{accountId}/{blobId}/{name}',
+  uploadUrl: 'https://stalwart.example.test/jmap/upload/{accountId}/',
+  capabilities: {
+    'urn:ietf:params:jmap:mail': {},
+    'urn:ietf:params:jmap:submission': {},
+  },
+  accounts: {
+    'account-1': {
+      id: 'account-1',
+      accountCapabilities: {
+        'urn:ietf:params:jmap:mail': {},
+        'urn:ietf:params:jmap:submission': {},
+      },
+    },
+  },
+  primaryAccounts: { 'urn:ietf:params:jmap:mail': 'account-1' },
+};
+
 function sendClient(createAndSendEmail: ReturnType<typeof vi.fn>) {
   return {
     getSession: vi.fn().mockResolvedValue({
@@ -178,6 +198,7 @@ describe('JMAPClient sendEmail', () => {
       'token',
       'account-1'
     );
+    vi.spyOn(client, 'getSession').mockResolvedValue(SUBMISSION_SESSION as never);
     vi.spyOn(client, 'getIdentities').mockResolvedValue([
       { id: 'identity-alias', email: 'alias@example.test' },
       { id: 'identity-main', email: 'user@example.test' },
@@ -211,6 +232,7 @@ describe('JMAPClient sendEmail', () => {
       'token',
       'account-1'
     );
+    vi.spyOn(client, 'getSession').mockResolvedValue(SUBMISSION_SESSION as never);
     vi.spyOn(client, 'getIdentities').mockResolvedValue([
       { id: 'identity-main', email: 'user@example.test' },
     ]);

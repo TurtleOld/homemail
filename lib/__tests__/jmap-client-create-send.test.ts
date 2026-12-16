@@ -1,10 +1,29 @@
 import { describe, expect, it, vi } from 'vitest';
-import { JMAPClient } from '@/providers/stalwart-jmap/jmap-client';
+import { JMAPClient, UnsupportedCapabilityError } from '@/providers/stalwart-jmap/jmap-client';
 import { SendUnknownError } from '@/providers/mail-provider';
 import { logger } from '@/lib/logger';
 
+const SUBMISSION = 'urn:ietf:params:jmap:submission';
+const MAIL = 'urn:ietf:params:jmap:mail';
+
+const SESSION = {
+  apiUrl: 'https://stalwart.example.test/jmap',
+  downloadUrl: 'https://stalwart.example.test/jmap/download/{accountId}/{blobId}/{name}',
+  uploadUrl: 'https://stalwart.example.test/jmap/upload/{accountId}/',
+  capabilities: { [MAIL]: {}, [SUBMISSION]: {} },
+  accounts: {
+    'account-1': {
+      id: 'account-1',
+      name: 'user@example.test',
+      accountCapabilities: { [MAIL]: {}, [SUBMISSION]: {} },
+    },
+  },
+  primaryAccounts: { [MAIL]: 'account-1' },
+};
+
 function clientWithIdentity() {
   const client = new JMAPClient('https://stalwart.example.test', 'token', 'account-1');
+  vi.spyOn(client, 'getSession').mockResolvedValue(SESSION as never);
   vi.spyOn(client, 'getIdentities').mockResolvedValue([
     { id: 'identity-main', email: 'user@example.test' },
   ]);
@@ -269,5 +288,27 @@ describe('JMAPClient createAndSendEmail', () => {
       })
     ).rejects.toBeInstanceOf(SendUnknownError);
     expect(destroyEmails).not.toHaveBeenCalled();
+  });
+
+  it('refuses to create or submit when the account lacks the submission capability', async () => {
+    const client = new JMAPClient('https://stalwart.example.test', 'token', 'account-1');
+    vi.spyOn(client, 'getSession').mockResolvedValue({
+      ...SESSION,
+      accounts: {
+        'account-1': { id: 'account-1', accountCapabilities: { [MAIL]: {} } },
+      },
+    } as never);
+    const getIdentities = vi.spyOn(client, 'getIdentities');
+    const requestWithUsing = vi.spyOn(client, 'requestWithUsing');
+
+    await expect(
+      client.createAndSendEmail({
+        accountId: 'account-1',
+        fromEmail: 'user@example.test',
+        email: { subject: 'Hello' },
+      })
+    ).rejects.toBeInstanceOf(UnsupportedCapabilityError);
+    expect(getIdentities).not.toHaveBeenCalled();
+    expect(requestWithUsing).not.toHaveBeenCalled();
   });
 });
