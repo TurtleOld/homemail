@@ -79,3 +79,68 @@ describe('convertRulesToSieve size conditions', () => {
     expect(script).toContain('size :over 1048576');
   });
 });
+
+describe('convertRulesToSieve actions', () => {
+  it('marks important mail with the important keyword', () => {
+    const script = convertRulesToSieve(
+      [rule('Important', SUBJECT_CONTAINS, [{ type: 'markImportant' }])],
+      () => undefined
+    );
+
+    expect(script).toContain('addflag "$important";');
+    expect(script).not.toContain('Flagged');
+  });
+
+  it('moves deleted mail to Trash when the folder is known', () => {
+    const script = convertRulesToSieve(
+      [rule('Delete', SUBJECT_CONTAINS, [{ type: 'delete' }])],
+      () => undefined,
+      'Trash'
+    );
+
+    expect(script).toContain('fileinto "Trash";');
+    expect(script).toContain('require ["fileinto"];');
+    expect(script).not.toContain('discard;');
+  });
+
+  it('skips delete instead of discarding when no Trash folder is known', () => {
+    const script = convertRulesToSieve(
+      [rule('Delete', SUBJECT_CONTAINS, [{ type: 'delete' }])],
+      () => undefined
+    );
+
+    expect(script).toBe('# No auto-sort rules could be converted to Sieve.\n');
+    expect(script).not.toContain('discard;');
+  });
+
+  it('replaces a move with Trash when the same rule deletes afterwards', () => {
+    const script = convertRulesToSieve(
+      [
+        rule('Move then delete', SUBJECT_CONTAINS, [
+          { type: 'moveToFolder', folderId: 'inbox-id' },
+          { type: 'delete' },
+        ]),
+      ],
+      (id) => (id === 'inbox-id' ? 'Inbox' : undefined),
+      'Trash'
+    );
+
+    expect(script).toContain('fileinto "Trash";');
+    expect(script).not.toContain('fileinto "Inbox";');
+    expect(script.match(/fileinto "/g)).toHaveLength(1);
+  });
+
+  it('skips a move-and-delete rule when no Trash folder is known', () => {
+    const script = convertRulesToSieve(
+      [
+        rule('Move then delete', SUBJECT_CONTAINS, [
+          { type: 'moveToFolder', folderId: 'inbox-id' },
+          { type: 'delete' },
+        ]),
+      ],
+      (id) => (id === 'inbox-id' ? 'Inbox' : undefined)
+    );
+
+    expect(script).toBe('# No auto-sort rules could be converted to Sieve.\n');
+  });
+});

@@ -691,21 +691,10 @@ async function processApplyJob(jobId: string, accountId: string, ruleId: string)
 
       // Apply non-move actions individually (markRead, markImportant, etc.)
       if (nonMoveActions.length > 0) {
+        const nonMoveRule: AutoSortRule = { ...rule, actions: nonMoveActions };
         for (const id of matchedIds) {
           try {
-            for (const action of nonMoveActions) {
-              switch (action.type) {
-                case 'markRead':
-                  await provider.updateMessageFlags(accountId, id, { unread: false });
-                  break;
-                case 'markImportant':
-                  await provider.updateMessageFlags(accountId, id, { starred: true });
-                  break;
-                case 'delete':
-                  await provider.bulkUpdateMessages(accountId, { ids: [id], action: 'delete' });
-                  break;
-              }
-            }
+            await applyRuleActions(id, nonMoveRule, provider, accountId);
             if (!destinationFolderId) {
               totalApplied++;
             }

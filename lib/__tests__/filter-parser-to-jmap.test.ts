@@ -87,4 +87,45 @@ describe('search box to JMAP filter', () => {
       expect.objectContaining({ field: 'body', value: 'invoice' }),
     ]);
   });
+
+  it('maps a body predicate to the JMAP body filter', () => {
+    const parsed = FilterQueryParser.parse('body:invoice');
+
+    expect(convertFilterToJMAP(parsed.filterGroup, parsed.quickFilter, undefined, 'inbox-id')).toEqual({
+      body: 'invoice',
+      inMailbox: 'inbox-id',
+    });
+  });
+
+  it('parses size comparisons with units into a JMAP minSize', () => {
+    const parsed = FilterQueryParser.parse('size:>1MB');
+
+    expect(parsed.filterGroup?.conditions).toEqual([
+      expect.objectContaining({ field: 'size', operator: 'gt', value: 1024 * 1024 }),
+    ]);
+    expect(convertFilterToJMAP(parsed.filterGroup, parsed.quickFilter)).toEqual({
+      minSize: 1024 * 1024 + 1,
+    });
+  });
+
+  it('maps a negated text predicate to a NOT branch', () => {
+    const parsed = FilterQueryParser.parse('-from:spam@example.test');
+
+    expect(FilterQueryParser.isStructured('-from:spam@example.test')).toBe(true);
+    expect(convertFilterToJMAP(parsed.filterGroup, parsed.quickFilter, undefined, 'inbox-id')).toEqual({
+      operator: 'AND',
+      conditions: [
+        { inMailbox: 'inbox-id' },
+        { operator: 'NOT', conditions: [{ from: 'spam@example.test' }] },
+      ],
+    });
+  });
+
+  it('maps a negated folder predicate to inMailboxOtherThan', () => {
+    const parsed = FilterQueryParser.parse('-folder:spam');
+
+    expect(convertFilterToJMAP(parsed.filterGroup, parsed.quickFilter, undefined, 'inbox-id')).toEqual({
+      inMailboxOtherThan: ['spam'],
+    });
+  });
 });

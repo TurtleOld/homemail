@@ -37,12 +37,17 @@ function archiveRule(): AutoSortRule {
  * Returns:
  *   A provider mock recording the message operations.
  */
-function provider(options: { folders: Array<{ id: string; name: string; role: string }> }) {
+function provider(options: {
+  folders: Array<{ id: string; name: string; role: string }>;
+  messageDate?: Date;
+}) {
   return {
     getMessage: vi.fn().mockResolvedValue({
       id: 'msg-1',
       subject: 'Old newsletter',
-      date: new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString(),
+      date: (
+        options.messageDate ?? new Date(Date.now() - 30 * 24 * 60 * 60 * 1000)
+      ).toISOString(),
     }),
     getFolders: vi.fn().mockResolvedValue(
       options.folders.map((folder) => ({ ...folder, unreadCount: 0 }))
@@ -107,5 +112,32 @@ describe('applyRuleActions autoArchive', () => {
       action: 'move',
       payload: { folderId: 'archive-1', sourceFolderId: 'inbox-1' },
     });
+  });
+
+  it('reports a deferred age action for a message younger than the threshold', async () => {
+    const mailProvider = provider({ folders: [TRASH, ARCHIVE], messageDate: new Date() });
+
+    const outcome = await applyRuleActions(
+      'msg-1',
+      archiveRule(),
+      mailProvider as never,
+      'account-1'
+    );
+
+    expect(outcome).toEqual({ deferred: true });
+    expect(mailProvider.bulkUpdateMessages).not.toHaveBeenCalled();
+  });
+
+  it('reports a deferred age action for a young message with autoDelete', async () => {
+    const mailProvider = provider({ folders: [TRASH, ARCHIVE], messageDate: new Date() });
+    const rule: AutoSortRule = {
+      ...archiveRule(),
+      actions: [{ type: 'autoDelete', payload: { days: 7 } }],
+    };
+
+    const outcome = await applyRuleActions('msg-1', rule, mailProvider as never, 'account-1');
+
+    expect(outcome).toEqual({ deferred: true });
+    expect(mailProvider.bulkUpdateMessages).not.toHaveBeenCalled();
   });
 });

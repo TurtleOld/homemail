@@ -118,7 +118,167 @@ describe('checkMessageMatchesRule wildcard matching', () => {
   });
 });
 
+describe('checkMessageMatchesRule details and size', () => {
+  const provider = {} as never;
+
+  it('matches cc and bcc recipients of a message detail', async () => {
+    const detail = {
+      ...message(''),
+      cc: [{ email: 'copy@example.test', name: 'Copy' }],
+      bcc: [{ email: 'blind@example.test', name: 'Blind' }],
+      body: { text: 'hello' },
+    };
+
+    await expect(
+      checkMessageMatchesRule(
+        detail,
+        matchingRule({ field: 'cc', operator: 'contains', value: 'copy@example.test' }),
+        provider,
+        'acc',
+        'inbox'
+      )
+    ).resolves.toBe(true);
+    await expect(
+      checkMessageMatchesRule(
+        detail,
+        matchingRule({ field: 'bcc', operator: 'contains', value: 'blind@example.test' }),
+        provider,
+        'acc',
+        'inbox'
+      )
+    ).resolves.toBe(true);
+    await expect(
+      checkMessageMatchesRule(
+        detail,
+        matchingRule({ field: 'cc', operator: 'contains', value: 'missing@example.test' }),
+        provider,
+        'acc',
+        'inbox'
+      )
+    ).resolves.toBe(false);
+  });
+
+  it('loads the full message when a list item has to be checked for cc', async () => {
+    vi.useFakeTimers();
+    const getMessage = vi.fn().mockResolvedValue({
+      ...message(''),
+      cc: [{ email: 'copy@example.test' }],
+      body: { text: 'hello' },
+    });
+
+    const pending = checkMessageMatchesRule(
+      message(''),
+      matchingRule({ field: 'cc', operator: 'contains', value: 'copy@example.test' }),
+      { getMessage } as never,
+      'acc',
+      'inbox'
+    );
+    await vi.advanceTimersByTimeAsync(200);
+
+    await expect(pending).resolves.toBe(true);
+    expect(getMessage).toHaveBeenCalledWith('acc', 'msg-1');
+    vi.useRealTimers();
+  });
+
+  it('matches cc together with size from loaded details', async () => {
+    vi.useFakeTimers();
+    const listItem = message('');
+    const fullDetail = {
+      ...message(''),
+      cc: [{ email: 'copy@example.test' }],
+      body: { text: 'hello' },
+      attachments: [],
+      size: 2048,
+    };
+    const getMessage = vi.fn().mockResolvedValue(fullDetail);
+    const rule: AutoSortRule = {
+      ...actionRule([]),
+      conditions: {
+        logic: 'AND',
+        conditions: [
+          { field: 'cc', operator: 'contains', value: 'copy@example.test' },
+          { field: 'size', operator: 'equals', value: 2048 },
+        ],
+      },
+    };
+
+    const pending = checkMessageMatchesRule(
+      listItem,
+      rule,
+      { getMessage } as never,
+      'acc',
+      'inbox'
+    );
+    await vi.advanceTimersByTimeAsync(200);
+
+    await expect(pending).resolves.toBe(true);
+    vi.useRealTimers();
+  });
+
+  it('keeps the list item size when loaded details omit it', async () => {
+    vi.useFakeTimers();
+    const listItem = message('');
+    const fullDetail = {
+      ...message(''),
+      cc: [{ email: 'copy@example.test' }],
+      body: { text: 'hello' },
+      attachments: [],
+    };
+    delete (fullDetail as { size?: number }).size;
+    const getMessage = vi.fn().mockResolvedValue(fullDetail);
+    const rule: AutoSortRule = {
+      ...actionRule([]),
+      conditions: {
+        logic: 'AND',
+        conditions: [
+          { field: 'cc', operator: 'contains', value: 'copy@example.test' },
+          { field: 'size', operator: 'equals', value: 1024 },
+        ],
+      },
+    };
+
+    const pending = checkMessageMatchesRule(
+      listItem,
+      rule,
+      { getMessage } as never,
+      'acc',
+      'inbox'
+    );
+    await vi.advanceTimersByTimeAsync(200);
+
+    await expect(pending).resolves.toBe(true);
+    vi.useRealTimers();
+  });
+
+  it('compares size exactly when the operator is equals', async () => {
+    const equalsRule = matchingRule({ field: 'size', operator: 'equals', value: 1024 });
+    const otherSizeRule = matchingRule({ field: 'size', operator: 'equals', value: 1025 });
+
+    await expect(
+      checkMessageMatchesRule(message(''), equalsRule, provider, 'acc', 'inbox')
+    ).resolves.toBe(true);
+    await expect(
+      checkMessageMatchesRule(message(''), otherSizeRule, provider, 'acc', 'inbox')
+    ).resolves.toBe(false);
+  });
+});
+
 describe('applyRuleActions', () => {
+  it('marks a message as important with the important flag', async () => {
+    const provider = {
+      updateMessageFlags: vi.fn().mockResolvedValue(undefined),
+    };
+
+    await applyRuleActions(
+      'msg-1',
+      actionRule([{ type: 'markImportant' }]),
+      provider as never,
+      'acc'
+    );
+
+    expect(provider.updateMessageFlags).toHaveBeenCalledWith('acc', 'msg-1', { important: true });
+  });
+
   it('deletes the message through the provider', async () => {
     const provider = {
       bulkUpdateMessages: vi.fn().mockResolvedValue(undefined),

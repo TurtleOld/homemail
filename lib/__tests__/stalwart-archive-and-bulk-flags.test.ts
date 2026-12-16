@@ -109,6 +109,44 @@ describe('StalwartJMAPProvider bulk archive', () => {
     );
   });
 
+  it('clears the configured source folder instead of inbox', async () => {
+    const projects = { id: 'projects-1', name: 'Projects' };
+    const client = mailClient({
+      mailboxes: [TRASH, ARCHIVE, INBOX, projects],
+      emails: [{ id: 'msg-1', mailboxIds: { 'projects-1': true, 'inbox-1': true } }],
+    });
+
+    await providerWithClient(client).bulkUpdateMessages('account-1', {
+      ids: ['msg-1'],
+      action: 'archive',
+      payload: { sourceFolderId: 'projects-1' },
+    });
+
+    expect(client.bulkSetEmails).toHaveBeenCalledWith(
+      { 'msg-1': { 'mailboxIds/archive-1': true, 'mailboxIds/projects-1': null } },
+      'account-1'
+    );
+  });
+
+  it('keeps an already archived message archived on a repeated run', async () => {
+    const projects = { id: 'projects-1', name: 'Projects' };
+    const client = mailClient({
+      mailboxes: [TRASH, ARCHIVE, INBOX, projects],
+      emails: [{ id: 'msg-1', mailboxIds: { 'archive-1': true } }],
+    });
+
+    await providerWithClient(client).bulkUpdateMessages('account-1', {
+      ids: ['msg-1'],
+      action: 'archive',
+      payload: { sourceFolderId: 'projects-1' },
+    });
+
+    expect(client.bulkSetEmails).toHaveBeenCalledWith(
+      { 'msg-1': { 'mailboxIds/archive-1': true, 'mailboxIds/projects-1': null } },
+      'account-1'
+    );
+  });
+
   it('creates the archive folder when the account has none', async () => {
     const request = vi.fn().mockResolvedValue({
       methodResponses: [['Mailbox/set', { created: { archive: { id: 'archive-new' } } }, '0']],

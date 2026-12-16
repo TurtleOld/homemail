@@ -315,6 +315,7 @@
   "searchBar": {
     "placeholder": "Поиск...",
     "saveSearch": "Сохранить поиск",
+    "deleteSavedSearch": "Удалить сохранённый поиск",
     "helpAndSaved": "Сохраненные поиски и справка",
     "helpTitle": "Справка по поиску",
     "savedSearches": "Сохраненные поиски",
@@ -338,12 +339,16 @@
       "fromField": "от кого",
       "subjectField": "тема",
       "subjectExampleValue": "текст",
+      "bodyField": "поиск по тексту письма",
+      "sizeField": "письма больше указанного размера",
+      "excludeSender": "исключить отправителя",
       "afterDate": "после даты",
       "beforeDate": "до даты",
       "filenameField": "поиск по имени файла вложения",
       "attachmentField": "поиск по содержимому вложений",
       "attachmentExampleValue": "текст",
       "exampleInvoice": "письма с файлами, содержащими \"invoice\"",
+      "exampleBody": "письма с текстом invoice",
       "exampleExcludeFolder": "исключить папку"
     }
   },

@@ -7,7 +7,7 @@
  */
 
 import { describe, expect, it } from 'vitest';
-import { resolveQuerySearch } from '@/lib/filter-parser';
+import { FilterQueryParser, resolveQuerySearch } from '@/lib/filter-parser';
 import { convertFilterToJMAP } from '@/lib/filter-to-jmap';
 
 /**
@@ -92,7 +92,7 @@ describe('search box over the active sidebar quick filter', () => {
     expect(search).toEqual({ q: 'invoice', messageFilter: { quickFilter: 'hasAttachments' } });
   });
 
-  it('keeps leaving two request groups to the request', () => {
+  it('combines the two request groups without leaving the query as raw text', () => {
     const messageFilter = {
       filterGroup: {
         logic: 'AND' as const,
@@ -103,6 +103,40 @@ describe('search box over the active sidebar quick filter', () => {
 
     const search = resolveQuerySearch('from:alice@example.test', messageFilter);
 
-    expect(search).toEqual({ q: 'from:alice@example.test', messageFilter });
+    expect(search.q).toBeUndefined();
+    expect(search.messageFilter).toEqual({
+      quickFilter: 'hasAttachments',
+      filterGroup: {
+        logic: 'AND',
+        conditions: [],
+        groups: [
+          messageFilter.filterGroup,
+          {
+            logic: 'AND',
+            conditions: [
+              {
+                field: 'from',
+                operator: 'contains',
+                value: 'alice@example.test',
+                caseSensitive: false,
+              },
+            ],
+          },
+        ],
+      },
+    });
+  });
+
+  it('does not duplicate a group the request already carries from the same query', () => {
+    const parsed = FilterQueryParser.parse('from:alice@example.test');
+    const messageFilter = {
+      filterGroup: parsed.filterGroup,
+      quickFilter: parsed.quickFilter,
+    };
+
+    const search = resolveQuerySearch('from:alice@example.test', messageFilter);
+
+    expect(search.q).toBeUndefined();
+    expect(search.messageFilter).toEqual(messageFilter);
   });
 });

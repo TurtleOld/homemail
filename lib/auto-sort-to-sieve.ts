@@ -14,8 +14,8 @@
  * Supported actions → Sieve commands:
  *   moveToFolder / move  → fileinto "FolderName"
  *   markRead             → addflag "\\Seen"
- *   markImportant        → addflag "\\Flagged"
- *   delete               → discard
+ *   markImportant        → addflag "$important"
+ *   delete               → fileinto Trash when the folder is known, else skipped
  *   forward              → redirect "email"
  *
  * Unsupported actions (label, autoArchive, autoDelete, autoReply) are
@@ -139,15 +139,24 @@ interface ConvertedRule {
  */
 function convertRule(
   rule: AutoSortRule,
-  getFolderName: (id: string) => string | undefined
+  getFolderName: (id: string) => string | undefined,
+  trashFolderName?: string
 ): ConvertedRule | null {
   if (!rule.enabled) return null;
 
   const test = groupToSieve(rule.conditions);
   if (!test) return null;
 
-  const actions: string[] = [];
+  let actions: string[] = [];
   const requires = new Set<string>();
+
+  // The JS engine applies move and delete in order and each replaces the
+  // destination, so only one fileinto survives in the generated script.
+  const setFileinto = (folderName: string) => {
+    actions = actions.filter((entry) => !entry.startsWith('fileinto '));
+    actions.push(`fileinto "${escapeString(folderName)}";`);
+    requires.add('fileinto');
+  };
 
   for (const action of rule.actions) {
     switch (action.type) {
@@ -157,8 +166,7 @@ function convertRule(
         if (!folderId) continue;
         const folderName = getFolderName(folderId);
         if (!folderName) continue;
-        actions.push(`fileinto "${escapeString(folderName)}";`);
-        requires.add('fileinto');
+        setFileinto(folderName);
         break;
       }
       case 'markRead':
@@ -166,11 +174,12 @@ function convertRule(
         requires.add('imap4flags');
         break;
       case 'markImportant':
-        actions.push('addflag "\\\\Flagged";');
+        actions.push('addflag "$important";');
         requires.add('imap4flags');
         break;
       case 'delete':
-        actions.push('discard;');
+        if (!trashFolderName) return null;
+        setFileinto(trashFolderName);
         break;
       case 'forward': {
         const email = action.payload?.email;
@@ -200,17 +209,19 @@ function convertRule(
  *
  * @param rules       Enabled AutoSortRules for the account
  * @param getFolderName  Resolver from folder ID to folder name
+ * @param trashFolderName  Name of the account's trash folder, when known
  * @returns           Sieve script as a string (may be empty if no rules convert)
  */
 export function convertRulesToSieve(
   rules: AutoSortRule[],
-  getFolderName: (id: string) => string | undefined
+  getFolderName: (id: string) => string | undefined,
+  trashFolderName?: string
 ): string {
   const converted: ConvertedRule[] = [];
   const allRequires = new Set<string>();
 
   for (const rule of rules) {
-    const result = convertRule(rule, getFolderName);
+    const result = convertRule(rule, getFolderName, trashFolderName);
     if (!result) continue;
     converted.push(result);
     for (const req of result.requires) {

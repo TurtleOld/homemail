@@ -979,6 +979,58 @@ async function resolveArchiveMailbox(
   throw new ArchiveFolderUnavailableError();
 }
 
+const SYSTEM_FOLDER_ROLE_IDS = new Set(['inbox', 'sent', 'drafts', 'trash', 'spam', 'archive']);
+
+/**
+ * Finds the mailbox a concrete id or system role names.
+ *
+ * Args:
+ *   mailboxes: Mailboxes of the account.
+ *   folderId: Concrete mailbox id or system folder role.
+ *
+ * Returns:
+ *   The matching mailbox, or undefined when none matches.
+ */
+function findMailboxForFolder<T extends { id: string; role?: string | null }>(
+  mailboxes: T[],
+  folderId: string
+): T | undefined {
+  return mailboxes.find(
+    (mailbox) =>
+      mailbox.id === folderId ||
+      mailbox.role === folderId ||
+      (folderId === 'spam' && mailbox.role === 'junk')
+  );
+}
+
+/**
+ * Resolves a system folder role to the mailbox id of the account.
+ *
+ * Stalwart 0.16 reports opaque mailbox ids, so a request naming a system
+ * folder by its role has to be mapped to the real mailbox before any query
+ * or update reaches the server.
+ *
+ * Args:
+ *   client: JMAP client of the account.
+ *   accountId: JMAP account whose mailboxes are searched.
+ *   folderId: Concrete mailbox id or a system folder role.
+ *
+ * Returns:
+ *   The mailbox id of the matching folder, or the input when nothing matches.
+ */
+async function resolveMailboxId(
+  client: JMAPClient,
+  accountId: string,
+  folderId: string
+): Promise<string> {
+  if (!SYSTEM_FOLDER_ROLE_IDS.has(folderId)) {
+    return folderId;
+  }
+
+  const mailboxes = await client.getMailboxes(accountId);
+  return findMailboxForFolder(mailboxes, folderId)?.id ?? folderId;
+}
+
 const MESSAGE_ID_PAGE_SIZE = 500;
 const MESSAGE_ID_QUERY_LIMIT = 10_000;
 // Pages can repeat ids when messages move between requests, so termination
@@ -1412,7 +1464,8 @@ export class StalwartJMAPProvider implements MailProvider {
         }
       }
 
-      const { mailboxId: mailboxIdToQuery, cleanFilter } = buildEmailQueryFilter(folderId, options);
+      const resolvedFolderId = await resolveMailboxId(client, actualAccountId, folderId);
+      const { mailboxId: mailboxIdToQuery, cleanFilter } = buildEmailQueryFilter(resolvedFolderId, options);
       const limit = options.limit || 50;
 
       logger.debug('[StalwartProvider] getMessages called:', {
@@ -1598,7 +1651,8 @@ export class StalwartJMAPProvider implements MailProvider {
     const client = await this.getClient(accountId);
     const session = await client.getSession();
     const actualAccountId = resolveActualAccountId(session, accountId);
-    const { mailboxId, cleanFilter } = buildEmailQueryFilter(folderId, options);
+    const resolvedFolderId = await resolveMailboxId(client, actualAccountId, folderId);
+    const { mailboxId, cleanFilter } = buildEmailQueryFilter(resolvedFolderId, options);
 
     const ids = new Set<string>();
     let position = 0;
@@ -1988,6 +2042,7 @@ export class StalwartJMAPProvider implements MailProvider {
         important: email.keywords?.['$important'] === true,
         hasAttachments: attachments.length > 0,
       },
+      ...(typeof email.size === 'number' ? { size: email.size } : {}),
       messageId: email.messageId?.[0],
       inReplyTo: email.inReplyTo?.[0],
       references: email.references,
@@ -2302,15 +2357,18 @@ export class StalwartJMAPProvider implements MailProvider {
 
       if (action.action === 'archive') {
         const mailboxes = await client.getMailboxes(actualAccountId);
-        const inboxMailbox = mailboxes.find((mb) => mb.role === 'inbox');
+        const sourceFolder = action.payload?.sourceFolderId;
+        const sourceMailbox = sourceFolder
+          ? findMailboxForFolder(mailboxes, sourceFolder)
+          : findMailboxForFolder(mailboxes, 'inbox');
 
         try {
           const archiveMailboxId = await resolveArchiveMailbox(client, actualAccountId, mailboxes);
           const patch: Record<string, boolean | null> = {
             [`mailboxIds/${archiveMailboxId}`]: true,
           };
-          if (inboxMailbox && inboxMailbox.id !== archiveMailboxId) {
-            patch[`mailboxIds/${inboxMailbox.id}`] = null;
+          if (sourceMailbox && sourceMailbox.id !== archiveMailboxId) {
+            patch[`mailboxIds/${sourceMailbox.id}`] = null;
           }
           const updates: Record<string, Record<string, unknown>> = {};
           for (const id of action.ids) {
@@ -2329,8 +2387,14 @@ export class StalwartJMAPProvider implements MailProvider {
       }
 
       if (action.action === 'move' && action.payload?.folderId) {
-        const destinationFolderId = action.payload.folderId;
-        const sourceFolderId = action.payload.sourceFolderId;
+        const destinationFolderId = await resolveMailboxId(
+          client,
+          actualAccountId,
+          action.payload.folderId
+        );
+        const sourceFolderId = action.payload.sourceFolderId
+          ? await resolveMailboxId(client, actualAccountId, action.payload.sourceFolderId)
+          : undefined;
         if (sourceFolderId === destinationFolderId) return;
 
         const updates: Record<string, Record<string, unknown>> = {};

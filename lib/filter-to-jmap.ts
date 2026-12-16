@@ -1,4 +1,4 @@
-import type { FilterGroup, FilterCondition, FilterOperator, QuickFilterType } from './types';
+import type { FilterGroup, FilterCondition, QuickFilterType } from './types';
 
 /**
  * Conversion of search conditions into the JMAP filter shape of RFC 8621.
@@ -286,7 +286,7 @@ function convertFilterGroup(group: FilterGroup): JMAPFilter | null {
   const conditions: JMAPFilter[] = [];
   const conditionFilters = group.conditions
     .map(convertCondition)
-    .filter((condition): condition is JMAPEmailFilter => condition !== null);
+    .filter((condition): condition is JMAPFilter => condition !== null);
   conditions.push(...conditionFilters);
 
   for (const subGroup of group.groups ?? []) {
@@ -304,19 +304,6 @@ function convertFilterGroup(group: FilterGroup): JMAPFilter | null {
 }
 
 /**
- * Tells whether an operator selects text by containment or equality.
- *
- * Args:
- *   operator: Operator of the condition.
- *
- * Returns:
- *   True for the two operators JMAP text fields can express.
- */
-function isTextMatch(operator: FilterOperator): boolean {
-  return operator === 'contains' || operator === 'equals';
-}
-
-/**
  * Reads a condition value as text.
  *
  * Args:
@@ -326,7 +313,53 @@ function isTextMatch(operator: FilterOperator): boolean {
  *   The value as a string.
  */
 function textValue(value: FilterCondition['value']): string {
-  return typeof value === 'string' ? value : String(value);
+  if (typeof value === 'string') return value;
+  if (Array.isArray(value)) return value.join(', ');
+  return String(value);
+}
+
+/**
+ * Converts a text field condition into a JMAP condition or its negation.
+ *
+ * JMAP text fields have no prefix or suffix operators, so those are matched as
+ * their literal text; wildcard patterns lose their wildcard markers so the
+ * server searches the remaining substring.
+ *
+ * Args:
+ *   field: Address, subject or body field to match.
+ *   condition: Condition of the search.
+ *
+ * Returns:
+ *   The matching JMAP condition, or null when the operator cannot be expressed.
+ */
+function convertTextCondition(
+  field: 'from' | 'to' | 'cc' | 'bcc' | 'subject' | 'body',
+  condition: FilterCondition
+): JMAPFilter | null {
+  const { operator, value } = condition;
+
+  if (operator === 'notIn') {
+    const inner = convertTextCondition(field, { ...condition, operator: 'contains' });
+    return inner ? { operator: 'NOT', conditions: [inner] } : null;
+  }
+
+  if (
+    operator !== 'contains' &&
+    operator !== 'equals' &&
+    operator !== 'startsWith' &&
+    operator !== 'endsWith' &&
+    operator !== 'matches'
+  ) {
+    return null;
+  }
+
+  const text =
+    operator === 'matches' ? textValue(value).replace(/[*?]+/g, '') : textValue(value);
+  if (operator === 'matches' && !text) {
+    return null;
+  }
+
+  return { [field]: text } as JMAPEmailFilter;
 }
 
 /**
@@ -402,22 +435,17 @@ function keywordForStatus(value: string): { keyword?: string; absent?: string } 
  * Returns:
  *   The matching JMAP condition, or null when JMAP cannot express it.
  */
-function convertCondition(condition: FilterCondition): JMAPEmailFilter | null {
+function convertCondition(condition: FilterCondition): JMAPFilter | null {
   const { field, operator, value } = condition;
 
   switch (field) {
     case 'from':
-      return isTextMatch(operator) ? { from: textValue(value) } : null;
     case 'to':
-      return isTextMatch(operator) ? { to: textValue(value) } : null;
     case 'cc':
-      return isTextMatch(operator) ? { cc: textValue(value) } : null;
     case 'bcc':
-      return isTextMatch(operator) ? { bcc: textValue(value) } : null;
     case 'subject':
-      return isTextMatch(operator) ? { subject: textValue(value) } : null;
     case 'body':
-      return isTextMatch(operator) ? { text: textValue(value) } : null;
+      return convertTextCondition(field, condition);
     case 'date': {
       const date = dateValue(value);
       if (!date) return null;
@@ -440,6 +468,9 @@ function convertCondition(condition: FilterCondition): JMAPEmailFilter | null {
       if (operator === 'gt') return size === null ? null : { minSize: size + 1 };
       if (operator === 'lt') return size === null ? null : { maxSize: size };
       if (operator === 'lte') return size === null ? null : { maxSize: size + 1 };
+      if (operator === 'equals') {
+        return size === null ? null : { minSize: size, maxSize: size + 1 };
+      }
       if (operator === 'between' && typeof value === 'object' && 'from' in value && 'to' in value) {
         const minSize = numberValue(value.from);
         const maxSize = numberValue(value.to);
@@ -458,9 +489,18 @@ function convertCondition(condition: FilterCondition): JMAPEmailFilter | null {
       return inverted ? { notKeyword: keyword.keyword } : { hasKeyword: keyword.keyword };
     }
     case 'attachment':
-      return operator === 'equals' && textValue(value) === 'true' ? { hasAttachment: true } : null;
-    case 'folder':
-      return operator === 'equals' && typeof value === 'string' ? { inMailbox: value } : null;
+      if (textValue(value) !== 'true') return null;
+      if (operator === 'equals') return { hasAttachment: true };
+      if (operator === 'notIn') return { hasAttachment: false };
+      return null;
+    case 'folder': {
+      const folders = (Array.isArray(value) ? value : [textValue(value)]).filter(Boolean);
+      if (operator === 'equals' && typeof value === 'string') return { inMailbox: value };
+      if (operator === 'notIn' && folders.length > 0) {
+        return { inMailboxOtherThan: folders };
+      }
+      return null;
+    }
     default:
       return null;
   }
