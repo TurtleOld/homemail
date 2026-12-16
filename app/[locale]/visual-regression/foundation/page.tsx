@@ -1,3 +1,4 @@
+import { notFound } from 'next/navigation';
 import { Accessibility, Bell, Palette, Send, ServerCog } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -57,6 +58,7 @@ export default async function FoundationVisualFixture({
 }: {
   params: Promise<{ locale: string }>;
 }) {
+  if (process.env.NODE_ENV === 'production') notFound();
   const { locale } = await params;
   const language = locale === 'en' ? 'en' : 'ru';
   const t = copy[language];

@@ -6,7 +6,48 @@ import { flushProcessedMessages, loadProcessedMessages } from '../lib/auto-sort-
 import { loadRules } from '../lib/filter-rules-store';
 import { OAuthTokenStore } from '../lib/oauth-token-store';
 
+declare global {
+  var __autoSortInFlightAccounts: Map<string, Promise<void>> | undefined;
+}
+
 const EXCLUDED_FOLDER_ROLES = new Set(['sent', 'trash', 'drafts']);
+
+function inFlightAccounts(): Map<string, Promise<void>> {
+  if (!globalThis.__autoSortInFlightAccounts) {
+    globalThis.__autoSortInFlightAccounts = new Map();
+  }
+  return globalThis.__autoSortInFlightAccounts;
+}
+
+/**
+ * Run auto-sort for one account unless a pass for it is already in flight.
+ *
+ * Manual triggers and the periodic sweep share this map, so a second trigger
+ * joins the running pass instead of scanning the same mailbox twice with a
+ * stale processed snapshot.
+ *
+ * Args:
+ *   accountId: Account whose folders should be processed.
+ *
+ * Returns:
+ *   The running pass, or a newly started one that removes itself when done.
+ */
+function processAccountOnce(accountId: string): Promise<void> {
+  const inFlight = inFlightAccounts();
+  const existing = inFlight.get(accountId);
+  if (existing) {
+    logger.info(`[auto-sort] Account ${accountId} is already being processed; skipping duplicate run`);
+    return existing;
+  }
+
+  const run = processAccount(accountId, getMailProviderForAccount(accountId)).finally(() => {
+    if (inFlight.get(accountId) === run) {
+      inFlight.delete(accountId);
+    }
+  });
+  inFlight.set(accountId, run);
+  return run;
+}
 
 async function processAccount(accountId: string, provider: any): Promise<void> {
   try {
@@ -136,10 +177,24 @@ async function processAccount(accountId: string, provider: any): Promise<void> {
   }
 }
 
-export async function processAutoSortRules(): Promise<void> {
+/**
+ * Run enabled auto-sort rules over the folders of one account or of every
+ * account that holds an OAuth token.
+ *
+ * Args:
+ *   onlyAccountId: Account to process; omit to sweep all authorized accounts.
+ */
+export async function processAutoSortRules(onlyAccountId?: string): Promise<void> {
   logger.info('[auto-sort] Starting auto-sort rules processing');
 
   try {
+    if (onlyAccountId) {
+      logger.info(`[auto-sort] Processing account ${onlyAccountId}`);
+      await processAccountOnce(onlyAccountId);
+      logger.info('[auto-sort] Auto-sort rules processing completed');
+      return;
+    }
+
     // OAuth is the only account source: a stale accounts list on disk names
     // accounts nobody has authorized any more.
     const accountIds = new Set<string>();
@@ -163,10 +218,7 @@ export async function processAutoSortRules(): Promise<void> {
     logger.info(`[auto-sort] Found ${accountIds.size} account(s)`);
 
     for (const accountId of accountIds) {
-      const provider =
-        getMailProviderForAccount(accountId);
-
-      await processAccount(accountId, provider);
+      await processAccountOnce(accountId);
     }
 
     logger.info('[auto-sort] Auto-sort rules processing completed');
