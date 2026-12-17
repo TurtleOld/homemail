@@ -95,6 +95,7 @@ describe('cleanupLegacyAutoSortSieve', () => {
     expect(deleteSieveScript).toHaveBeenCalledTimes(1);
     expect(deleteSieveScript).toHaveBeenCalledWith('script-legacy', 'account-1', {
       state: 'state-1',
+      isActive: true,
     });
     expect(list.map((entry) => entry.name)).toEqual(['personal']);
   });
@@ -379,6 +380,7 @@ describe('cleanupLegacyAutoSortSieve', () => {
     );
     expect(deleteSieveScript).toHaveBeenCalledWith('script-legacy', 'account-1', {
       state: 'state-1',
+      isActive: true,
     });
     expect(list.map((entry) => entry.id)).toEqual(['script-legacy', 'script-user']);
   });

@@ -1,0 +1,251 @@
+/**
+ * Mail forwarding through the managed homemail-forwarding Sieve script.
+ *
+ * HomeMail owns only this script. Enabling forwarding while another Sieve
+ * script is active requires explicit confirmation so a user-authored script is
+ * never silently deactivated.
+ */
+
+import { validateEmail } from '@/lib/email-validator';
+import { ensureLegacyAutoSortSieveCleanup } from '@/lib/legacy-auto-sort-sieve';
+import type { SieveScript } from '@/lib/types';
+import { SieveStateMismatchError, type MailProvider } from '@/providers/mail-provider';
+import {
+  JMAP_SIEVE_CAPABILITY,
+  UnsupportedCapabilityError,
+} from '@/providers/stalwart-jmap/jmap-capabilities';
+
+export const FORWARDING_SCRIPT_NAME = 'homemail-forwarding';
+
+const REDIRECT_ACTION_RE = /^\s*redirect\s+"((?:[^"\\]|\\.)*)"\s*;/m;
+const KEEP_ACTION_RE = /^\s*keep\s*;/m;
+
+export interface ForwardingScriptRef {
+  id: string;
+  name: string | null;
+}
+
+export interface ForwardingState {
+  enabled: boolean;
+  email: string;
+  keepCopy: boolean;
+  activeScript: ForwardingScriptRef | null;
+  conflict: boolean;
+}
+
+export interface ForwardingSettingsInput {
+  enabled: boolean;
+  email?: string;
+  keepCopy?: boolean;
+  confirmSwitchActiveScriptId?: string;
+}
+
+/** Raised when enabling forwarding would replace another active Sieve script. */
+export class ForwardingScriptConflictError extends Error {
+  readonly activeScript: ForwardingScriptRef;
+
+  constructor(activeScript: ForwardingScriptRef) {
+    super(`Another Sieve script is active: ${activeScript.name ?? activeScript.id}`);
+    this.name = 'ForwardingScriptConflictError';
+    this.activeScript = activeScript;
+  }
+}
+
+function unsupportedSieve(): UnsupportedCapabilityError {
+  return new UnsupportedCapabilityError(
+    JMAP_SIEVE_CAPABILITY,
+    'Sieve is not supported by provider'
+  );
+}
+
+async function listScripts(
+  accountId: string,
+  provider: MailProvider
+): Promise<{ scripts: SieveScript[]; state?: string }> {
+  if (typeof provider.getSieveScriptsWithState === 'function') {
+    return provider.getSieveScriptsWithState(accountId, { includeContent: false });
+  }
+  if (typeof provider.getSieveScripts === 'function') {
+    const scripts = await provider.getSieveScripts(accountId, { includeContent: false });
+    return { scripts };
+  }
+  throw unsupportedSieve();
+}
+
+function quoteSieveString(value: string): string {
+  return `"${value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+}
+
+function buildForwardingSieveScript(email: string, keepCopy: boolean): string {
+  const lines = [`redirect ${quoteSieveString(email)};`];
+  if (keepCopy) {
+    lines.push('keep;');
+  }
+  return `${lines.join('\n')}\n`;
+}
+
+function parseForwardingSieveContent(content: string): { email: string; keepCopy: boolean } {
+  const redirect = REDIRECT_ACTION_RE.exec(content);
+  return {
+    email: redirect ? redirect[1].replace(/\\(["\\])/g, '$1') : '',
+    keepCopy: KEEP_ACTION_RE.test(content),
+  };
+}
+
+function toScriptRef(script: SieveScript): ForwardingScriptRef {
+  return { id: script.id, name: script.name ?? null };
+}
+
+/**
+ * Reads the forwarding state from the managed Sieve script.
+ *
+ * Args:
+ *   accountId: Account whose Sieve scripts are inspected.
+ *   provider: Mail provider exposing Sieve script access.
+ *
+ * Returns:
+ *   Whether forwarding is active, the parsed redirect settings, the active
+ *   script and whether another script occupies the active slot.
+ *
+ * Raises:
+ *   UnsupportedCapabilityError: The provider or server exposes no Sieve access.
+ */
+export async function getForwardingState(
+  accountId: string,
+  provider: MailProvider
+): Promise<ForwardingState> {
+  const { scripts } = await listScripts(accountId, provider);
+  const managed = scripts.find((script) => script.name === FORWARDING_SCRIPT_NAME);
+  const active = scripts.find((script) => script.isActive) ?? null;
+
+  let email = '';
+  let keepCopy = true;
+  if (managed) {
+    let content = managed.content;
+    if (
+      content === undefined &&
+      managed.blobId &&
+      typeof provider.getSieveScriptContent === 'function'
+    ) {
+      content = await provider.getSieveScriptContent(managed.blobId, accountId);
+    }
+    if (content !== undefined) {
+      const parsed = parseForwardingSieveContent(content);
+      email = parsed.email;
+      keepCopy = parsed.keepCopy;
+    }
+  }
+
+  return {
+    enabled: managed?.isActive === true,
+    email,
+    keepCopy,
+    activeScript: active ? toScriptRef(active) : null,
+    conflict: Boolean(active && active.id !== managed?.id),
+  };
+}
+
+/**
+ * Applies forwarding settings through the managed Sieve script.
+ *
+ * Disabling forwarding deletes only the managed script. Enabling it creates or
+ * updates and activates that script, unless another script is active and the
+ * caller has not confirmed switching the active script.
+ *
+ * Args:
+ *   accountId: Account whose forwarding settings are applied.
+ *   provider: Mail provider exposing Sieve script access.
+ *   input: Desired forwarding state and explicit conflict confirmation.
+ *
+ * Returns:
+ *   The resulting forwarding state.
+ *
+ * Raises:
+ *   ForwardingScriptConflictError: Another script is active without confirmation.
+ *   UnsupportedCapabilityError: The provider or server exposes no Sieve access.
+ *   Error: The address is invalid or the legacy cleanup could not run.
+ */
+export async function applyForwardingSettings(
+  accountId: string,
+  provider: MailProvider,
+  input: ForwardingSettingsInput
+): Promise<ForwardingState> {
+  const keepCopy = input.keepCopy ?? true;
+
+  if (!input.enabled) {
+    if (typeof provider.deleteSieveScript !== 'function') {
+      throw unsupportedSieve();
+    }
+    const { scripts, state } = await listScripts(accountId, provider);
+    const managed = scripts.find((script) => script.name === FORWARDING_SCRIPT_NAME);
+    if (managed) {
+      await provider.deleteSieveScript(managed.id, accountId, {
+        ...(state ? { state } : {}),
+        isActive: managed.isActive,
+      });
+    }
+    const remaining = scripts.filter((script) => script.id !== managed?.id);
+    const active = managed?.isActive ? null : remaining.find((script) => script.isActive) ?? null;
+    return {
+      enabled: false,
+      email: '',
+      keepCopy,
+      activeScript: active ? toScriptRef(active) : null,
+      conflict: Boolean(active),
+    };
+  }
+
+  if (typeof provider.createOrUpdateSieveScript !== 'function') {
+    throw unsupportedSieve();
+  }
+  if (!(await ensureLegacyAutoSortSieveCleanup(accountId, provider))) {
+    throw new Error('Legacy auto-sort Sieve cleanup failed');
+  }
+
+  const rawEmail = input.email?.trim() ?? '';
+  const validation = validateEmail(rawEmail);
+  if (!validation.valid) {
+    throw new Error(`Enter a valid email address: ${validation.errors.join(', ')}`);
+  }
+
+  const { scripts, state } = await listScripts(accountId, provider);
+  const managed = scripts.find((script) => script.name === FORWARDING_SCRIPT_NAME);
+  const active = scripts.find((script) => script.isActive) ?? null;
+  if (
+    active &&
+    active.id !== managed?.id &&
+    input.confirmSwitchActiveScriptId !== active.id
+  ) {
+    throw new ForwardingScriptConflictError(toScriptRef(active));
+  }
+
+  const content = buildForwardingSieveScript(rawEmail, keepCopy);
+  let result: { id: string; blobId: string };
+  try {
+    result = await provider.createOrUpdateSieveScript({
+      accountId,
+      existingId: managed?.id,
+      name: FORWARDING_SCRIPT_NAME,
+      content,
+      activate: true,
+      ...(state ? { ifInState: state } : {}),
+    });
+  } catch (error) {
+    if (error instanceof SieveStateMismatchError) {
+      const latest = await listScripts(accountId, provider);
+      const latestActive = latest.scripts.find((script) => script.isActive) ?? null;
+      if (latestActive && latestActive.id !== managed?.id) {
+        throw new ForwardingScriptConflictError(toScriptRef(latestActive));
+      }
+    }
+    throw error;
+  }
+
+  return {
+    enabled: true,
+    email: rawEmail,
+    keepCopy,
+    activeScript: { id: result.id, name: FORWARDING_SCRIPT_NAME },
+    conflict: false,
+  };
+}

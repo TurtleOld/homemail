@@ -1,11 +1,14 @@
 import { logger } from '@/lib/logger';
 import { resolveActualAccountId } from '@/lib/jmap-account-id';
 import type { JMAPFilter } from '@/lib/filter-to-jmap';
-import { SendUnknownError } from '../mail-provider';
+import type { VacationResponse, VacationResponseUpdate } from '@/lib/types';
+import { SendUnknownError, SieveStateMismatchError } from '../mail-provider';
 import {
+  JMAP_CORE_CAPABILITY,
   JMAP_QUOTA_CAPABILITY,
   JMAP_SIEVE_CAPABILITY,
   JMAP_SUBMISSION_CAPABILITY,
+  JMAP_VACATION_RESPONSE_CAPABILITY,
   UnsupportedCapabilityError,
   checkDelayedSubmission,
   resolveJmapCapabilities,
@@ -2082,6 +2085,119 @@ export class JMAPClient {
     return emailId;
   }
 
+  // ── VacationResponse (RFC 8621 section 7) ─────────────────────────────────
+
+  private readonly VACATION_USING = [JMAP_CORE_CAPABILITY, JMAP_VACATION_RESPONSE_CAPABILITY];
+
+  /**
+   * Reads the account's VacationResponse singleton.
+   *
+   * Args:
+   *   accountId: Account whose auto-reply state is read.
+   *
+   * Returns:
+   *   The normalized singleton, or a disabled one when the list is empty.
+   */
+  async getVacationResponse(accountId?: string): Promise<VacationResponse> {
+    const targetAccountId = accountId || this.accountId;
+    await this.requireCapability(JMAP_VACATION_RESPONSE_CAPABILITY, targetAccountId);
+    const response = await this.requestWithUsing(
+      [['VacationResponse/get', { accountId: targetAccountId, ids: null }, '0']],
+      this.VACATION_USING
+    );
+    const res = response.methodResponses[0];
+    if (res[0] === 'error') {
+      const errorData = res[1] as { type?: string; description?: string };
+      throw new Error(
+        `VacationResponse/get error (${errorData.type || 'unknown'}): ${errorData.description || 'unknown'}`
+      );
+    }
+    if (res[0] !== 'VacationResponse/get') {
+      throw new Error('Invalid VacationResponse/get response');
+    }
+    const data = res[1] as { list?: Array<Partial<VacationResponse>> };
+    const list = data.list || [];
+    const item = list.find((entry) => entry.id === 'singleton') ?? list[0];
+    return {
+      id: typeof item?.id === 'string' && item.id ? item.id : 'singleton',
+      isEnabled: item?.isEnabled === true,
+      fromDate: typeof item?.fromDate === 'string' ? item.fromDate : null,
+      toDate: typeof item?.toDate === 'string' ? item.toDate : null,
+      subject: typeof item?.subject === 'string' ? item.subject : null,
+      textBody: typeof item?.textBody === 'string' ? item.textBody : null,
+      htmlBody: typeof item?.htmlBody === 'string' ? item.htmlBody : null,
+    };
+  }
+
+  /**
+   * Updates the account's VacationResponse singleton.
+   *
+   * Args:
+   *   accountId: Account whose auto-reply state is written.
+   *   updates: Properties to change; omitted properties stay untouched.
+   *   options: Optional conditional write guard for the Sieve script state.
+   *
+   * Raises:
+   *   SieveStateMismatchError: The server rejected the update because the
+   *     Sieve script state changed.
+   *   Error: The server rejected the update.
+   */
+  async setVacationResponse(
+    accountId: string | undefined,
+    updates: VacationResponseUpdate,
+    options: { ifInState?: string } = {}
+  ): Promise<void> {
+    const targetAccountId = accountId || this.accountId;
+    await this.requireCapability(JMAP_VACATION_RESPONSE_CAPABILITY, targetAccountId);
+    const patch: Record<string, unknown> = {};
+    for (const key of [
+      'isEnabled',
+      'fromDate',
+      'toDate',
+      'subject',
+      'textBody',
+      'htmlBody',
+    ] as const) {
+      if (updates[key] !== undefined) {
+        patch[key] = updates[key];
+      }
+    }
+    if (Object.keys(patch).length === 0) {
+      return;
+    }
+    const requestBody: Record<string, unknown> = {
+      accountId: targetAccountId,
+      update: { singleton: patch },
+      ...(options.ifInState ? { ifInState: options.ifInState } : {}),
+    };
+    const response = await this.requestWithUsing(
+      [['VacationResponse/set', requestBody, '0']],
+      this.VACATION_USING
+    );
+    const res = response.methodResponses[0];
+    if (res[0] === 'error') {
+      const errorData = res[1] as { type?: string; description?: string };
+      const message = `VacationResponse/set error (${errorData.type || 'unknown'}): ${errorData.description || 'unknown'}`;
+      if (errorData.type === 'stateMismatch') {
+        throw new SieveStateMismatchError(message);
+      }
+      throw new Error(message);
+    }
+    if (res[0] !== 'VacationResponse/set') {
+      throw new Error('Invalid VacationResponse/set response');
+    }
+    const data = res[1] as { notUpdated?: Record<string, unknown> };
+    if (data.notUpdated && Object.keys(data.notUpdated).length > 0) {
+      const [id] = Object.keys(data.notUpdated);
+      const updateError = data.notUpdated[id] as { type?: string } | undefined;
+      const message = `VacationResponse/set update failed: ${JSON.stringify(data.notUpdated[id])}`;
+      if (updateError?.type === 'stateMismatch') {
+        throw new SieveStateMismatchError(message);
+      }
+      throw new Error(message);
+    }
+  }
+
   // ── Sieve (RFC 9661) ──────────────────────────────────────────────────────
 
   private readonly SIEVE_USING = ['urn:ietf:params:jmap:core', 'urn:ietf:params:jmap:sieve'];
@@ -2138,6 +2254,7 @@ export class JMAPClient {
     name: string | null;
     content: string;
     activate?: boolean;
+    ifInState?: string;
   }): Promise<{ id: string; blobId: string }> {
     const targetAccountId = params.accountId || this.accountId;
     await this.requireCapability(JMAP_SIEVE_CAPABILITY, targetAccountId);
@@ -2153,6 +2270,9 @@ export class JMAPClient {
     const tempKey = 'script0';
 
     const requestBody: Record<string, any> = { accountId: targetAccountId };
+    if (params.ifInState) {
+      requestBody.ifInState = params.ifInState;
+    }
 
     if (params.existingId) {
       requestBody.update = { [params.existingId]: scriptProps };
@@ -2177,7 +2297,12 @@ export class JMAPClient {
     );
     const res = response.methodResponses[0];
     if (res[0] === 'error') {
-      throw new Error(`SieveScript/set error: ${(res[1] as any).description || 'unknown'}`);
+      const errorData = res[1] as { type?: string; description?: string };
+      const message = `SieveScript/set error (${errorData.type || 'unknown'}): ${errorData.description || 'unknown'}`;
+      if (errorData.type === 'stateMismatch') {
+        throw new SieveStateMismatchError(message);
+      }
+      throw new Error(message);
     }
     const data = res[1] as {
       created?: Record<string, { id: string; blobId: string }>;
@@ -2206,7 +2331,7 @@ export class JMAPClient {
   async deleteSieveScript(
     id: string,
     accountId?: string,
-    options: { state?: string } = {}
+    options: { state?: string; isActive?: boolean } = {}
   ): Promise<void> {
     const targetAccountId = accountId || this.accountId;
     await this.requireCapability(JMAP_SIEVE_CAPABILITY, targetAccountId);
@@ -2216,12 +2341,14 @@ export class JMAPClient {
     // user's current active script. `ifInState` guards every step against
     // another session changing the active script between the operations.
     let state = options.state;
-    let targetIsActive = state !== undefined;
+    let targetIsActive = options.isActive === true;
 
     if (state === undefined) {
       const listed = await this.getSieveScriptsWithState(targetAccountId);
       state = listed.state;
-      targetIsActive = listed.scripts.find((script) => script.id === id)?.isActive === true;
+      if (options.isActive === undefined) {
+        targetIsActive = listed.scripts.find((script) => script.id === id)?.isActive === true;
+      }
     }
 
     let ifInState = state;
@@ -2244,9 +2371,11 @@ export class JMAPClient {
       const deactivateResult = deactivateResponse.methodResponses[0];
       if (deactivateResult[0] === 'error') {
         const errorData = deactivateResult[1] as { type?: string; description?: string };
-        throw new Error(
-          `SieveScript/set deactivate error (${errorData.type || 'unknown'}): ${errorData.description || 'unknown'}`
-        );
+        const message = `SieveScript/set deactivate error (${errorData.type || 'unknown'}): ${errorData.description || 'unknown'}`;
+        if (errorData.type === 'stateMismatch') {
+          throw new SieveStateMismatchError(message);
+        }
+        throw new Error(message);
       }
       if (deactivateResult[0] !== 'SieveScript/set') {
         throw new Error('Invalid SieveScript/set deactivate response');
@@ -2273,9 +2402,11 @@ export class JMAPClient {
     const res = response.methodResponses[0];
     if (res[0] === 'error') {
       const errorData = res[1] as { type?: string; description?: string };
-      throw new Error(
-        `SieveScript/set destroy error (${errorData.type || 'unknown'}): ${errorData.description || 'unknown'}`
-      );
+      const message = `SieveScript/set destroy error (${errorData.type || 'unknown'}): ${errorData.description || 'unknown'}`;
+      if (errorData.type === 'stateMismatch') {
+        throw new SieveStateMismatchError(message);
+      }
+      throw new Error(message);
     }
     const data = res[1] as { notDestroyed?: Record<string, any> };
     if (data.notDestroyed?.[id]) {
