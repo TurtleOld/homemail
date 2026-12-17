@@ -20,12 +20,15 @@ export async function register() {
       console.error('[instrumentation] Failed to start auto-sort daemon:', e);
     });
 
-    // Scheduled sends previously needed a separate process that nobody ran.
     try {
-      const { startScheduledSendDaemon } = await import('@/scripts/process-scheduled-messages');
-      startScheduledSendDaemon();
+      const { migrateQueuedScheduledMessages } = await import(
+        '@/lib/scheduled-message-migration'
+      );
+      migrateQueuedScheduledMessages().catch((e) => {
+        console.error('[instrumentation] Failed to migrate scheduled messages:', e);
+      });
     } catch (e) {
-      console.error('[instrumentation] Failed to start scheduled-send daemon:', e);
+      console.error('[instrumentation] Failed to start scheduled message migration:', e);
     }
   }
 }

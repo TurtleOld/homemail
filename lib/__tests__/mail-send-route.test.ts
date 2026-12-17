@@ -9,7 +9,7 @@ const mocks = vi.hoisted(() => ({
   deleteDraft: vi.fn(),
   getAttachment: vi.fn(),
   getAttachmentStream: vi.fn(),
-  updateScheduledMessages: vi.fn(),
+  getDelayedSendCapability: vi.fn(),
   checkRateLimit: vi.fn(),
 }));
 
@@ -36,12 +36,10 @@ vi.mock('@/lib/storage', () => ({
 vi.mock('@/lib/logger', () => ({
   logger: { error: vi.fn(), info: vi.fn(), warn: vi.fn() },
 }));
-vi.mock('@/lib/scheduled-messages', () => ({
-  updateScheduledMessages: mocks.updateScheduledMessages,
-}));
 vi.mock('@/lib/rate-limit', () => ({ checkRateLimit: mocks.checkRateLimit }));
 
 import { POST } from '@/app/api/mail/send/route';
+import { DelayedSendError, SendUnknownError } from '@/providers/mail-provider';
 
 function sendRequest(body: Record<string, unknown>) {
   return new NextRequest('https://app.example.test/api/mail/send', {
@@ -65,11 +63,17 @@ describe('mail send route', () => {
       mime: 'application/pdf',
       size: 9,
     });
+    mocks.getDelayedSendCapability.mockResolvedValue({
+      supported: true,
+      maxDelayedSend: 86400,
+      futureRelease: true,
+    });
     mocks.getMailProviderForAccount.mockReturnValue({
       sendMessage: mocks.sendMessage,
       deleteDraft: mocks.deleteDraft,
       getAttachment: mocks.getAttachment,
       getAttachmentStream: mocks.getAttachmentStream,
+      getDelayedSendCapability: mocks.getDelayedSendCapability,
     });
   });
 
@@ -334,8 +338,8 @@ describe('mail send route', () => {
       })
     );
 
-    expect(response.status).toBe(400);
-    expect(mocks.updateScheduledMessages).not.toHaveBeenCalled();
+    expect(response.status).toBe(200);
+    expect(mocks.sendMessage).toHaveBeenCalledOnce();
   });
 
   it('rejects more attachments than one message may carry', async () => {
@@ -398,7 +402,8 @@ describe('mail send route', () => {
     );
   });
 
-  it('queues the content of a restored attachment instead of its draft part id', async () => {
+  it('passes a restored attachment to the native delayed submission and deletes the draft', async () => {
+    mocks.sendMessage.mockResolvedValue({ messageId: 'email-1', submissionId: 'submission-1' });
     mocks.getAttachment.mockResolvedValue({
       id: 'blob-report',
       filename: 'report.pdf',
@@ -406,6 +411,7 @@ describe('mail send route', () => {
       size: 9,
       data: Buffer.from('pdf-bytes'),
     });
+    const sendAt = new Date(Date.now() + 60_000).toISOString();
 
     const response = await POST(
       sendRequest({
@@ -413,34 +419,34 @@ describe('mail send route', () => {
         subject: 'Report',
         html: '<p>See attached</p>',
         draftId: 'draft-1',
-        scheduledSend: {
-          enabled: true,
-          sendAt: new Date(Date.now() + 60_000).toISOString(),
-        },
+        scheduledSend: { enabled: true, sendAt },
         attachments: [{ filename: 'report.pdf', mime: 'application/pdf', blobId: 'blob-report' }],
       })
     );
 
     expect(response.status).toBe(200);
-    expect(mocks.getAttachment).toHaveBeenCalledWith('current-account', 'draft-1', 'blob-report');
-
-    const update = mocks.updateScheduledMessages.mock.calls[0]![0] as (
-      queue: Record<string, unknown[]>
-    ) => Record<string, Array<{ attachments?: unknown }>>;
-    const queue = update({});
-    expect(queue['current-account']![0]!.attachments).toEqual([
-      { filename: 'report.pdf', mime: 'application/pdf', data: 'cGRmLWJ5dGVz' },
-    ]);
+    expect(await response.json()).toEqual({
+      success: true,
+      messageId: 'email-1',
+      scheduled: true,
+      sendAt,
+      submissionId: 'submission-1',
+    });
+    expect(mocks.sendMessage).toHaveBeenCalledWith(
+      'current-account',
+      expect.objectContaining({
+        holdUntil: sendAt,
+        attachments: [
+          { filename: 'report.pdf', mime: 'application/pdf', blobId: 'blob-report' },
+        ],
+      })
+    );
+    expect(mocks.deleteDraft).toHaveBeenCalledWith('current-account', 'draft-1');
   });
 
-  it('keeps inline image metadata on a scheduled message', async () => {
-    mocks.getAttachment.mockResolvedValue({
-      id: 'blob-inline',
-      filename: 'inline.png',
-      mime: 'image/png',
-      size: 4,
-      data: Buffer.from('png'),
-    });
+  it('keeps inline image metadata on a delayed submission', async () => {
+    mocks.sendMessage.mockResolvedValue({ messageId: 'email-1', submissionId: 'submission-1' });
+    const sendAt = new Date(Date.now() + 60_000).toISOString();
 
     const response = await POST(
       sendRequest({
@@ -448,10 +454,7 @@ describe('mail send route', () => {
         subject: 'Inline',
         html: '<p><img src="cid:inline@homemail"></p>',
         draftId: 'draft-1',
-        scheduledSend: {
-          enabled: true,
-          sendAt: new Date(Date.now() + 60_000).toISOString(),
-        },
+        scheduledSend: { enabled: true, sendAt },
         attachments: [
           {
             filename: 'inline.png',
@@ -465,20 +468,182 @@ describe('mail send route', () => {
     );
 
     expect(response.status).toBe(200);
-    const update = mocks.updateScheduledMessages.mock.calls[0]![0] as (
-      queue: Record<string, unknown[]>
-    ) => Record<string, Array<{ attachments?: unknown }>>;
-    const queue = update({});
-    expect(queue['current-account']![0]!.attachments).toEqual([
-      {
-        filename: 'inline.png',
-        mime: 'image/png',
-        data: 'cG5n',
-        disposition: 'inline',
-        contentId: 'inline@homemail',
-      },
-    ]);
+    expect(mocks.sendMessage).toHaveBeenCalledWith(
+      'current-account',
+      expect.objectContaining({
+        holdUntil: sendAt,
+        attachments: [
+          expect.objectContaining({
+            filename: 'inline.png',
+            blobId: 'blob-inline',
+            disposition: 'inline',
+            contentId: 'inline@homemail',
+          }),
+        ],
+      })
+    );
   });
+
+  it('rejects a scheduled send when the account lacks FUTURERELEASE', async () => {
+    mocks.getDelayedSendCapability.mockResolvedValue({
+      supported: false,
+      maxDelayedSend: 0,
+      futureRelease: false,
+      reason: 'future-release-unsupported',
+    });
+
+    const response = await POST(
+      sendRequest({
+        to: ['recipient@example.test'],
+        subject: 'Later',
+        html: '<p>Body</p>',
+        scheduledSend: { enabled: true, sendAt: new Date(Date.now() + 60_000).toISOString() },
+      })
+    );
+
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ code: 'future_release_unsupported' });
+    expect(mocks.sendMessage).not.toHaveBeenCalled();
+  });
+
+  it('rejects a scheduled send beyond the account maxDelayedSend', async () => {
+    mocks.getDelayedSendCapability.mockResolvedValue({
+      supported: true,
+      maxDelayedSend: 30,
+      futureRelease: true,
+    });
+
+    const response = await POST(
+      sendRequest({
+        to: ['recipient@example.test'],
+        subject: 'Later',
+        html: '<p>Body</p>',
+        scheduledSend: { enabled: true, sendAt: new Date(Date.now() + 60_000).toISOString() },
+      })
+    );
+
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({
+      code: 'delay_exceeds_maximum',
+      maxDelayedSend: 30,
+    });
+    expect(mocks.sendMessage).not.toHaveBeenCalled();
+  });
+
+  it('holds an immediate send with HOLDFOR when undo send is available', async () => {
+    mocks.sendMessage.mockResolvedValue({ messageId: 'email-1', submissionId: 'submission-1' });
+
+    const response = await POST(
+      sendRequest({
+        to: ['recipient@example.test'],
+        subject: 'Hello',
+        html: '<p>Body</p>',
+        holdForSeconds: 5,
+      })
+    );
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({
+      success: true,
+      messageId: 'email-1',
+      undoHoldApplied: true,
+      submissionId: 'submission-1',
+      holdForSeconds: 5,
+    });
+    expect(mocks.sendMessage).toHaveBeenCalledWith(
+      'current-account',
+      expect.objectContaining({ holdForSeconds: 5 })
+    );
+  });
+
+  it('maps a server-side FUTURERELEASE refusal for a scheduled send to a 400 hint code', async () => {
+    mocks.sendMessage.mockRejectedValue(
+      new DelayedSendError(
+        'future-release-unsupported',
+        'The mail server rejected delayed sending; enable futureRelease in SMTP settings',
+      )
+    );
+
+    const response = await POST(
+      sendRequest({
+        to: ['recipient@example.test'],
+        subject: 'Later',
+        html: '<p>Body</p>',
+        scheduledSend: { enabled: true, sendAt: new Date(Date.now() + 60_000).toISOString() },
+      })
+    );
+
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({
+      code: 'future_release_unsupported',
+      error: expect.stringContaining('futureRelease'),
+    });
+  });
+
+  it('returns send_outcome_unknown when the provider reports an unknown delivery outcome', async () => {
+    mocks.sendMessage.mockRejectedValue(
+      new SendUnknownError('Email submission result is unknown')
+    );
+
+    const response = await POST(
+      sendRequest({
+        to: ['recipient@example.test'],
+        subject: 'Hello',
+        html: '<p>Body</p>',
+      })
+    );
+
+    expect(response.status).toBe(502);
+    expect(await response.json()).toEqual({
+      error: 'Send outcome is unknown; check Sent before retrying',
+      code: 'send_outcome_unknown',
+    });
+    expect(mocks.deleteDraft).not.toHaveBeenCalled();
+  });
+
+  it('maps a server-side HOLDFOR refusal to a future_release_unsupported error', async () => {
+    mocks.sendMessage.mockRejectedValue(
+      new DelayedSendError(
+        'future-release-unsupported',
+        'The mail server rejected delayed sending; enable futureRelease in SMTP settings',
+      )
+    );
+
+    const response = await POST(
+      sendRequest({
+        to: ['recipient@example.test'],
+        subject: 'Hello',
+        html: '<p>Body</p>',
+        holdForSeconds: 5,
+      })
+    );
+
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ code: 'future_release_unsupported' });
+  });
+
+  it('rejects an undo hold when FUTURERELEASE is unavailable instead of sending immediately', async () => {
+    mocks.getDelayedSendCapability.mockResolvedValue({
+      supported: false,
+      maxDelayedSend: 0,
+      futureRelease: false,
+      reason: 'future-release-unsupported',
+    });
+
+    const response = await POST(
+      sendRequest({
+        to: ['recipient@example.test'],
+        subject: 'Hello',
+        html: '<p>Body</p>',
+        holdForSeconds: 5,
+      })
+    );
+
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ code: 'future_release_unsupported' });
+    expect(mocks.sendMessage).not.toHaveBeenCalled();
+  });
+
   it('forwards the selected sender identity to the provider', async () => {
     const response = await POST(
       sendRequest({
@@ -497,24 +662,23 @@ describe('mail send route', () => {
   });
 
   it('keeps the selected sender identity on a scheduled message', async () => {
+    mocks.sendMessage.mockResolvedValue({ messageId: 'email-1', submissionId: 'submission-1' });
+    const sendAt = new Date(Date.now() + 60_000).toISOString();
+
     const response = await POST(
       sendRequest({
         to: ['recipient@example.test'],
         subject: 'Hello',
         html: '<p>Body</p>',
         identityId: 'identity-alias',
-        scheduledSend: {
-          enabled: true,
-          sendAt: new Date(Date.now() + 60_000).toISOString(),
-        },
+        scheduledSend: { enabled: true, sendAt },
       })
     );
 
     expect(response.status).toBe(200);
-    const update = mocks.updateScheduledMessages.mock.calls[0]![0] as (
-      queue: Record<string, unknown[]>
-    ) => Record<string, Array<{ identityId?: string }>>;
-    const queue = update({});
-    expect(queue['current-account']![0]!.identityId).toBe('identity-alias');
+    expect(mocks.sendMessage).toHaveBeenCalledWith(
+      'current-account',
+      expect.objectContaining({ identityId: 'identity-alias', holdUntil: sendAt })
+    );
   });
 });

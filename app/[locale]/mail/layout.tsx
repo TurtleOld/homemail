@@ -6,6 +6,7 @@ import dynamic from 'next/dynamic';
 import { useQuery, useInfiniteQuery, useQueryClient } from '@tanstack/react-query';
 import { useTranslations } from 'next-intl';
 import { Sidebar } from '@/components/sidebar';
+import { ScheduledSendPanel } from '@/components/scheduled-send-panel';
 import { MessageList } from '@/components/message-list';
 import { MessageViewer } from '@/components/message-viewer';
 import { ConversationReader } from '@/components/conversation-reader';
@@ -120,6 +121,7 @@ interface UserSettings {
     sound?: boolean;
   };
   aliases?: Array<{ id: string; email: string; name?: string }>;
+  undoSendSeconds?: number;
 }
 
 interface ServerStatus {
@@ -176,6 +178,7 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
   const [loadedDraft, setLoadedDraft] = useState<Draft | null>(null);
   const openingDraftIdRef = useRef<string | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [scheduledOpen, setScheduledOpen] = useState(false);
   const [isMobile, setIsMobile] = useState(false);
   const [isTablet, setIsTablet] = useState(false);
   const [isOnline, setIsOnline] = useState(true);
@@ -1393,6 +1396,7 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
       onDraftSent={handleDraftSent}
       onDraftDeleted={handleDraftSent}
       identities={settings?.aliases}
+      undoSendSeconds={settings?.undoSendSeconds ?? 5}
       replyTo={replyTo || undefined}
       forwardFrom={forwardFrom || undefined}
       signatures={settings?.signatures || []}
@@ -1650,6 +1654,10 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
                 isMobile={isNavigationOverlay}
                 onClose={() => setSidebarOpen(false)}
                 onDropMessage={handleMoveMessage}
+                onOpenScheduled={() => {
+                  setScheduledOpen(true);
+                  if (isNavigationOverlay) setSidebarOpen(false);
+                }}
               />
             </div>
           </>
@@ -1960,8 +1968,12 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
         initialDraft={composeDraft}
         tabId={activeDraftTabId ?? undefined}
         identities={settings?.aliases}
+        undoSendSeconds={settings?.undoSendSeconds ?? 5}
         signatures={settings?.signatures || []}
       />
+      {scheduledOpen && (
+        <ScheduledSendPanel open onClose={() => setScheduledOpen(false)} />
+      )}
       {minimizedDrafts.length > 0 && (
         <div className="fixed bottom-0 right-4 flex gap-2 z-50 max-md:right-2 max-md:bottom-16">
           {minimizedDrafts.map((draft) => (

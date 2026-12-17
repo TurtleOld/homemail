@@ -6,6 +6,11 @@ describe('settings migration defaults', () => {
     expect(getDefaultSettings().theme).toBe('system');
   });
 
+  it('defaults the undo send window to five seconds', () => {
+    expect(getDefaultSettings().undoSendSeconds).toBe(5);
+    expect(withMigrationDefaults({ theme: 'dark' }).undoSendSeconds).toBe(5);
+  });
+
   it('preserves existing values while filling missing nested settings', () => {
     const migrated = withMigrationDefaults({
       theme: 'dark',

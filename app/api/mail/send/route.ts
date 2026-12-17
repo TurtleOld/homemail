@@ -4,84 +4,18 @@ import { getSession } from '@/lib/session';
 import { getMailProviderForAccount } from '@/lib/get-provider';
 import { logger } from '@/lib/logger';
 import { oauthReauthorizationResponse } from '@/lib/mail-route-errors';
-import { encryptData, decryptData } from '@/lib/storage';
-import { updateScheduledMessages } from '@/lib/scheduled-messages';
 import { validateEmailList, sanitizeEmail } from '@/lib/email-validator';
-import {
-  attachmentListSchema,
-  toOutgoingAttachments,
-  type AttachmentInputPayload,
-} from '@/lib/attachment-input';
+import { attachmentListSchema, toOutgoingAttachments } from '@/lib/attachment-input';
 import { assertAttachmentLimits, AttachmentReferenceError } from '@/lib/attachment-limits';
-import {
-  AttachmentLimitError,
-  MAX_ATTACHMENT_TOTAL_BYTES,
-} from '@/lib/mail-request-limits';
+import { AttachmentLimitError } from '@/lib/mail-request-limits';
 import { SecurityLogger } from '@/lib/security-logger';
 import { checkRateLimit } from '@/lib/rate-limit';
 import { getClientIp } from '@/lib/client-ip';
-import type { ScheduledMessage } from '@/lib/scheduled-messages';
-
-/**
- * Copies restored draft attachments into the queued message itself.
- *
- * A queued message must not depend on the draft it came from, so the content is
- * read into the queue now instead of referencing a part that may disappear.
- *
- * Args:
- *   attachments: Attachments of the outgoing message.
- *   draftId: Saved draft the attachments were restored from, if any.
- *   accountId: Account sending the message.
- *
- * Returns:
- *   The attachments to queue, with base64 content.
- */
-async function resolveScheduledAttachments(
-  attachments: AttachmentInputPayload[] | undefined,
-  draftId: string | undefined,
-  accountId: string
-): Promise<ScheduledMessage['attachments']> {
-  if (!attachments || attachments.length === 0) return undefined;
-
-  const provider = getMailProviderForAccount(accountId);
-  const resolved: NonNullable<ScheduledMessage['attachments']> = [];
-  let totalBytes = 0;
-
-  for (const attachment of attachments) {
-    let content: Buffer;
-
-    if ('blobId' in attachment) {
-      const stored = draftId
-        ? await provider.getAttachment(accountId, draftId, attachment.blobId)
-        : null;
-      if (!stored) {
-        throw new Error(`Attachment ${attachment.filename} could not be read from the draft`);
-      }
-      content = stored.data;
-    } else {
-      content = Buffer.from(attachment.data, 'base64');
-    }
-
-    // The bytes actually read are bounded here, whatever the stored metadata
-    // claimed before the content was fetched.
-    totalBytes += content.length;
-    if (totalBytes > MAX_ATTACHMENT_TOTAL_BYTES) {
-      throw new AttachmentLimitError(
-        `Attachments total more than ${MAX_ATTACHMENT_TOTAL_BYTES / (1024 * 1024)} MiB`
-      );
-    }
-
-    resolved.push({
-      filename: attachment.filename,
-      mime: attachment.mime,
-      data: content.toString('base64'),
-      ...(attachment.disposition ? { disposition: attachment.disposition } : {}),
-      ...(attachment.contentId ? { contentId: attachment.contentId } : {}),
-    });
-  }
-
-  return resolved;
-}
+import {
+  DelayedSendError,
+  SendUnknownError,
+  type DelayedSendCapability,
+} from '@/providers/mail-provider';
 
 const sendSchema = z.object({
   to: z.array(z.string()).min(1),
@@ -95,6 +29,7 @@ const sendSchema = z.object({
     enabled: z.boolean(),
     sendAt: z.string().datetime(),
   }).optional(),
+  holdForSeconds: z.number().int().min(1).max(300).optional(),
   attachments: attachmentListSchema.optional(),
   requestReadReceipt: z.boolean().optional(),
   inReplyTo: z.string().max(1000).optional(),
@@ -182,52 +117,62 @@ export async function POST(request: NextRequest) {
       validatedData.draftId
     );
 
+    const provider = getMailProviderForAccount(session.accountId);
+    let scheduledAt: string | undefined;
+    let holdForSeconds: number | undefined;
+
+    const delayedCapability = async (): Promise<DelayedSendCapability | null> =>
+      provider.getDelayedSendCapability
+        ? provider.getDelayedSendCapability(session.accountId)
+        : null;
+
     if (validatedData.scheduledSend?.enabled) {
       const sendAt = new Date(validatedData.scheduledSend.sendAt);
       if (sendAt.getTime() <= Date.now()) {
         return NextResponse.json({ error: 'Scheduled send time must be in the future' }, { status: 400 });
       }
 
-      const scheduledAttachments = await resolveScheduledAttachments(
-        validatedData.attachments,
-        validatedData.draftId,
-        session.accountId
-      );
-
-      const scheduledMessage = {
-        id: `scheduled_${Date.now()}_${Math.random().toString(36).substring(7)}`,
-        accountId: session.accountId,
-        to: validatedData.to,
-        cc: validatedData.cc,
-        bcc: validatedData.bcc,
-        subject: validatedData.subject,
-        // Encrypt HTML body at rest — may contain sensitive email content.
-        html: encryptData(validatedData.html),
-        attachments: scheduledAttachments,
-        sendAt: sendAt.toISOString(),
-        draftId: validatedData.draftId,
-        identityId: validatedData.identityId,
-        inReplyTo: validatedData.inReplyTo,
-        references: validatedData.references,
-        requestReadReceipt: validatedData.requestReadReceipt,
-        createdAt: new Date().toISOString(),
-        status: 'pending' as const,
-      };
-
-      await updateScheduledMessages((allScheduled) => {
-        if (!allScheduled[session.accountId]) {
-          allScheduled[session.accountId] = [];
-        }
-        allScheduled[session.accountId].push(scheduledMessage);
-        return allScheduled;
-      });
-
-      logger.info(`Scheduled message ${scheduledMessage.id} for ${sendAt.toISOString()}`);
-
-      return NextResponse.json({ success: true, scheduled: true, scheduledId: scheduledMessage.id, sendAt: sendAt.toISOString() });
+      const capability = await delayedCapability();
+      if (!capability?.supported) {
+        const code =
+          capability?.reason === 'capability-missing'
+            ? 'submission_capability_missing'
+            : 'future_release_unsupported';
+        return NextResponse.json(
+          {
+            error: 'Delayed sending is not available for this account',
+            code,
+          },
+          { status: 400 }
+        );
+      }
+      const delaySeconds = Math.ceil((sendAt.getTime() - Date.now()) / 1000);
+      if (delaySeconds > capability.maxDelayedSend) {
+        return NextResponse.json(
+          {
+            error: `Scheduled send exceeds the maximum delay of ${capability.maxDelayedSend} seconds`,
+            code: 'delay_exceeds_maximum',
+            maxDelayedSend: capability.maxDelayedSend,
+          },
+          { status: 400 }
+        );
+      }
+      scheduledAt = sendAt.toISOString();
+    } else if (validatedData.holdForSeconds !== undefined) {
+      const capability = await delayedCapability();
+      if (!capability?.supported || capability.maxDelayedSend <= 0) {
+        return NextResponse.json(
+          {
+            error: 'Delayed sending is not available for this account',
+            code: 'future_release_unsupported',
+          },
+          { status: 400 }
+        );
+      }
+      // The window may not outlive the account limit; a shorter server hold
+      // still cancels the send instead of rejecting it.
+      holdForSeconds = Math.min(validatedData.holdForSeconds, capability.maxDelayedSend);
     }
-
-    const provider = getMailProviderForAccount(session.accountId);
 
     const sendResult = await provider.sendMessage(session.accountId, {
       to: validatedData.to,
@@ -240,8 +185,11 @@ export async function POST(request: NextRequest) {
       references: validatedData.references,
       requestReadReceipt: validatedData.requestReadReceipt,
       attachments: toOutgoingAttachments(validatedData.attachments),
+      ...(scheduledAt ? { holdUntil: scheduledAt } : {}),
+      ...(holdForSeconds !== undefined ? { holdForSeconds } : {}),
     });
     const messageId = typeof sendResult === 'string' ? sendResult : sendResult.messageId;
+    const submissionId = typeof sendResult === 'string' ? undefined : sendResult.submissionId;
     const sentFolderMoveFailed =
       typeof sendResult !== 'string' && sendResult.sentFolderMoveFailed === true;
 
@@ -253,9 +201,25 @@ export async function POST(request: NextRequest) {
       }
     }
 
+    if (scheduledAt) {
+      logger.info(`Scheduled message ${messageId} for ${scheduledAt}`);
+      return NextResponse.json({
+        success: true,
+        messageId,
+        scheduled: true,
+        sendAt: scheduledAt,
+        ...(submissionId ? { submissionId } : {}),
+        ...(sentFolderMoveFailed ? { sentFolderMoveFailed: true } : {}),
+      });
+    }
+
+    const undoHoldApplied = Boolean(holdForSeconds !== undefined && submissionId);
     return NextResponse.json({
       success: true,
       messageId,
+      ...(undoHoldApplied
+        ? { undoHoldApplied: true, submissionId, holdForSeconds }
+        : {}),
       ...(sentFolderMoveFailed ? { sentFolderMoveFailed: true } : {}),
     });
   } catch (error) {
@@ -267,11 +231,37 @@ export async function POST(request: NextRequest) {
     if (error instanceof z.ZodError) {
       return NextResponse.json({ error: 'Invalid input', details: error.issues }, { status: 400 });
     }
+    if (error instanceof DelayedSendError) {
+      const code =
+        error.code === 'capability-missing'
+          ? 'submission_capability_missing'
+          : error.code === 'future-release-unsupported'
+            ? 'future_release_unsupported'
+            : 'delay_exceeds_maximum';
+      return NextResponse.json(
+        {
+          error: error.message,
+          code,
+          ...(error.maxDelayedSend > 0 ? { maxDelayedSend: error.maxDelayedSend } : {}),
+        },
+        { status: 400 }
+      );
+    }
     if (error instanceof AttachmentLimitError) {
       return NextResponse.json({ error: 'Invalid input', message: error.message }, { status: 400 });
     }
     if (error instanceof AttachmentReferenceError) {
       return NextResponse.json({ error: 'Invalid input', message: error.message }, { status: 400 });
+    }
+    if (error instanceof SendUnknownError) {
+      logger.error('Send outcome unknown:', error);
+      return NextResponse.json(
+        {
+          error: 'Send outcome is unknown; check Sent before retrying',
+          code: 'send_outcome_unknown',
+        },
+        { status: 502 }
+      );
     }
     logger.error('Send message error:', error);
     return NextResponse.json(

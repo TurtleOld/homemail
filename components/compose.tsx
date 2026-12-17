@@ -29,6 +29,7 @@ import { cn } from '@/lib/utils';
 import { validateEmail, parseEmailList } from '@/lib/utils';
 import { toast } from 'sonner';
 import type { Draft, DraftAttachment, SavedDraft } from '@/lib/types';
+import type { DelayedSendCapability } from '@/providers/mail-provider';
 import {
   applySavedAttachments,
   draftAttachmentPayload,
@@ -369,6 +370,43 @@ interface ComposeEmailTemplate {
   variables?: string[];
 }
 
+/**
+ * Validates the delayed-send capability payload returned by the API.
+ *
+ * Args:
+ *   value: Unvalidated capability value.
+ *
+ * Returns:
+ *   A capability object, or null when the value is missing or malformed.
+ */
+function normalizeDelayedCapability(value: unknown): DelayedSendCapability | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return null;
+  }
+  const candidate = value as Partial<DelayedSendCapability>;
+  return typeof candidate.supported === 'boolean'
+    ? (candidate as DelayedSendCapability)
+    : null;
+}
+
+/**
+ * Reads a JSON object from a response without letting a truncated body escape.
+ *
+ * Args:
+ *   response: Fetch response whose body may be truncated or not JSON.
+ *
+ * Returns:
+ *   The parsed object, or null when the body is missing or unreadable.
+ */
+async function readJsonObject(response: Response): Promise<Record<string, any> | null> {
+  try {
+    const data = await response.json();
+    return data && typeof data === 'object' && !Array.isArray(data) ? data : null;
+  } catch {
+    return null;
+  }
+}
+
 interface ComposeProps {
   open: boolean;
   onClose: () => void;
@@ -393,6 +431,8 @@ interface ComposeProps {
   signatures?: Signature[];
   mode?: 'floating' | 'inline';
   identities?: Array<{ id: string; email: string; name?: string }>;
+  /** Undo window in seconds; zero disables it. */
+  undoSendSeconds?: number;
 }
 
 export function Compose({
@@ -409,6 +449,7 @@ export function Compose({
   signatures = [],
   mode = 'floating',
   identities: identitiesProp,
+  undoSendSeconds = 5,
 }: ComposeProps) {
   const t = useTranslations('compose');
   const tCommon = useTranslations('common');
@@ -421,6 +462,9 @@ export function Compose({
   const [selectedIdentityId, setSelectedIdentityId] = useState<string | undefined>(undefined);
   const [saving, setSaving] = useState(false);
   const [sending, setSending] = useState(false);
+  const [unknownOutcomeTabs, setUnknownOutcomeTabs] = useState<Set<string>>(() => new Set());
+  const [activeTabKey, setActiveTabKey] = useState('');
+  const [capabilityOverride, setCapabilityOverride] = useState<DelayedSendCapability | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [draftId, setDraftId] = useState<string | undefined>(initialDraft?.id);
   const [isDirty, setIsDirty] = useState(false);
@@ -455,6 +499,7 @@ export function Compose({
   const fileAddQueueRef = useRef<Promise<void>>(Promise.resolve());
   const sendInProgressRef = useRef(false);
   const deleteInProgressRef = useRef(false);
+  const pendingClientUndoRef = useRef<{ abort: () => void } | null>(null);
   const resolvedDraftFromRef = useRef<string | null>(null);
   const tabIdRef = useRef('');
   const draftStateRef = useRef({
@@ -514,6 +559,13 @@ export function Compose({
     });
   }, [open]);
 
+  useEffect(
+    () => () => {
+      pendingClientUndoRef.current?.abort();
+    },
+    [],
+  );
+
   const { data: templates = [] } = useQuery<ComposeEmailTemplate[]>({
     queryKey: ['email-templates'],
     queryFn: async () => {
@@ -539,6 +591,26 @@ export function Compose({
     enabled: open,
     staleTime: 60000,
   });
+
+  const {
+    data: scheduledCapabilityData,
+    refetch: refetchCapability,
+  } = useQuery<DelayedSendCapability | null>({
+    queryKey: ['send-capability'],
+    queryFn: async () => {
+      const res = await fetch('/api/mail/scheduled', { cache: 'no-store' });
+      if (!res.ok) return null;
+      const data = await res.json().catch(() => null);
+      return normalizeDelayedCapability(data?.capability);
+    },
+    enabled: open,
+    staleTime: 60000,
+    retry: false,
+  });
+  const sendCapability =
+    capabilityOverride ?? normalizeDelayedCapability(scheduledCapabilityData);
+  const sendOutcomeUnknown =
+    activeTabKey !== '' && unknownOutcomeTabs.has(activeTabKey);
 
   const needsSenderResolution = Boolean(initialDraft?.from?.email && !initialDraft?.identityId);
   const senderIdentities = (() => {
@@ -626,6 +698,7 @@ export function Compose({
       hydratedRowsRef.current = [];
       setSelectedTemplateId(null);
       setTemplateVariableValues({});
+      setActiveTabKey('');
       return;
     }
 
@@ -643,7 +716,9 @@ export function Compose({
     setTemplateVariableValues({});
     resolvedDraftFromRef.current = null;
 
-    tabIdRef.current = tabId ?? `draft_${Date.now()}`;
+    const nextTabKey = tabId ?? `draft_${Date.now()}`;
+    tabIdRef.current = nextTabKey;
+    setActiveTabKey(nextTabKey);
     sessionIdRef.current += 1;
     pendingAttachmentCountRef.current = 0;
     pendingAttachmentBytesRef.current = 0;
@@ -1107,10 +1182,147 @@ export function Compose({
     return () => clearInterval(interval);
   }, [open, editor, saveDraft, isDirty, senderResolutionPending]);
 
-  const handleSend = async () => {
-    if (!editor || deleteInProgressRef.current || senderResolutionPending) return;
+  /**
+   * Shows the Undo Send toast with its two actions.
+   *
+   * Args:
+   *   seconds: Undo window shown to the user.
+   *   onUndo: Cancels the pending send.
+   *   onSendNow: Releases the pending send immediately.
+   */
+  const showUndoToast = (
+    seconds: number,
+    onUndo: () => void,
+    onSendNow: () => void,
+  ) => {
+    toast.success(t('undoSendToast', { seconds }), {
+      duration: seconds * 1000 + 1000,
+      action: { label: t('sendNow'), onClick: onSendNow },
+      cancel: { label: t('undoSend'), onClick: onUndo },
+    });
+  };
 
-    const sendTabId = tabIdRef.current;
+  /**
+   * Cancels a server-held submission from the undo toast.
+   *
+   * Args:
+   *   submissionId: Id of the held EmailSubmission.
+   */
+  const cancelScheduledSubmission = async (submissionId: string) => {
+    try {
+      const csrfToken = await getCsrfToken();
+      const res = await fetch(
+        `/api/mail/scheduled/${encodeURIComponent(submissionId)}/cancel`,
+        {
+          method: 'POST',
+          headers: csrfToken ? { 'x-csrf-token': csrfToken } : {},
+        },
+      );
+      if (!res.ok) throw new Error('Failed to cancel scheduled message');
+      toast.success(t('undoSendCanceled'));
+    } catch (error) {
+      console.error('Undo send error:', error);
+      toast.error(t('undoSendCancelError'));
+    }
+  };
+
+  /**
+   * Releases a server-held submission immediately from the undo toast.
+   *
+   * Args:
+   *   submissionId: Id of the held EmailSubmission.
+   */
+  const sendScheduledSubmissionNow = async (submissionId: string) => {
+    try {
+      const csrfToken = await getCsrfToken();
+      const res = await fetch(
+        `/api/mail/scheduled/${encodeURIComponent(submissionId)}/send-now`,
+        {
+          method: 'POST',
+          headers: csrfToken ? { 'x-csrf-token': csrfToken } : {},
+        },
+      );
+      if (!res.ok) throw new Error('Failed to send scheduled message now');
+      toast.success(t('sent'));
+    } catch (error) {
+      console.error('Send now error:', error);
+      toast.error(t('sendNowError'));
+    }
+  };
+
+  /**
+   * Holds an immediate send on the client when FUTURERELEASE is unavailable.
+   *
+   * A beforeunload listener warns while the window is open so closing the tab
+   * does not silently drop the message.
+   *
+   * Args:
+   *   seconds: Undo window in seconds.
+   *
+   * Returns:
+   *   `sent` when the window expires or the user sends now, `canceled` when
+   *   the user cancels or the composer unmounts.
+   */
+  const waitForClientUndo = (seconds: number): Promise<'sent' | 'canceled'> =>
+    new Promise((resolve) => {
+      let settled = false;
+      const beforeUnload = (event: BeforeUnloadEvent) => {
+        event.preventDefault();
+        event.returnValue = '';
+      };
+      const finish = (outcome: 'sent' | 'canceled') => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        window.removeEventListener('beforeunload', beforeUnload);
+        pendingClientUndoRef.current = null;
+        resolve(outcome);
+      };
+      const timer = setTimeout(() => finish('sent'), seconds * 1000);
+      window.addEventListener('beforeunload', beforeUnload);
+      pendingClientUndoRef.current = { abort: () => finish('canceled') };
+      showUndoToast(
+        seconds,
+        () => {
+          finish('canceled');
+          toast.success(t('undoSendCanceled'));
+        },
+        () => finish('sent'),
+      );
+    });
+
+  /**
+   * Reports an unknown delivery outcome and blocks the regular resend action.
+   *
+   * The message may already be queued on the server, so the composer must stay
+   * open with an explicit warning until the user checks Sent.
+   */
+  const reportSendOutcomeUnknown = (tabKey: string) => {
+    setUnknownOutcomeTabs((previous) => {
+      const next = new Set(previous);
+      next.add(tabKey);
+      return next;
+    });
+    const warningMessage = t('sendOutcomeUnknown');
+    const warningToast = (toast as { warning?: (message: string) => void }).warning;
+    if (typeof warningToast === 'function') warningToast(warningMessage);
+    else toast.error(warningMessage);
+  };
+
+  const acknowledgeUnknownOutcome = () => {
+    if (!activeTabKey) return;
+    setUnknownOutcomeTabs((previous) => {
+      if (!previous.has(activeTabKey)) return previous;
+      const next = new Set(previous);
+      next.delete(activeTabKey);
+      return next;
+    });
+  };
+
+  const handleSend = async () => {
+    if (!editor || deleteInProgressRef.current || senderResolutionPending || sendOutcomeUnknown) return;
+
+    const sendingTabKey = tabIdRef.current;
     const toList = parseEmailList(draftStateRef.current.to);
     if (toList.length === 0) {
       toast.error(t('noRecipient'));
@@ -1132,6 +1344,7 @@ export function Compose({
     setSending(true);
     sendInProgressRef.current = true;
     const sendSession = sessionIdRef.current;
+    let sendPostStarted = false;
     try {
       await saveQueueRef.current!.wait();
       if (sessionIdRef.current !== sendSession) return;
@@ -1173,6 +1386,21 @@ export function Compose({
         ...(references?.length ? { references } : {}),
       };
 
+      let capability = capabilityOverride ?? normalizeDelayedCapability(scheduledCapabilityData);
+      let useClientUndo = false;
+      if (!scheduledSend && undoSendSeconds > 0 && !capability) {
+        // Never send without the undo window while the capability query is
+        // still loading or after it failed; wait for the settled answer first.
+        try {
+          const refreshed = refetchCapability ? await refetchCapability() : null;
+          capability = normalizeDelayedCapability(
+            (refreshed as { data?: unknown } | null | undefined)?.data,
+          );
+        } catch {
+          capability = null;
+        }
+      }
+
       if (scheduledSend) {
         if (!scheduledDate || !scheduledTime) {
           toast.error(t('scheduledDateTimeRequired'));
@@ -1183,40 +1411,140 @@ export function Compose({
           toast.error(t('pasteDateError'));
           return;
         }
+        if (capability && !capability.supported) {
+          toast.error(t('scheduledSendUnavailableHint'));
+          return;
+        }
+        if (
+          capability?.supported &&
+          capability.maxDelayedSend > 0 &&
+          Math.ceil((sendAt.getTime() - Date.now()) / 1000) > capability.maxDelayedSend
+        ) {
+          toast.error(t('scheduledTooLate', { seconds: capability.maxDelayedSend }));
+          return;
+        }
         body.scheduledSend = {
           enabled: true,
           sendAt: sendAt.toISOString(),
         };
+      } else if (undoSendSeconds > 0) {
+        if (capability?.supported) {
+          body.holdForSeconds = undoSendSeconds;
+        } else {
+          useClientUndo = true;
+        }
       }
 
-      const csrfToken = await getCsrfToken();
-      const res = await fetch('/api/mail/send', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(csrfToken ? { 'x-csrf-token': csrfToken } : {}),
-        },
-        body: JSON.stringify(body),
-      });
+      if (useClientUndo) {
+        const outcome = await waitForClientUndo(undoSendSeconds);
+        if (outcome === 'canceled') {
+          return;
+        }
+      }
 
+      const postSend = async () => {
+        const csrfToken = await getCsrfToken();
+        return fetch('/api/mail/send', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(csrfToken ? { 'x-csrf-token': csrfToken } : {}),
+          },
+          body: JSON.stringify(body),
+        });
+      };
+
+      sendPostStarted = true;
+      let res = await postSend();
       if (!res.ok) {
-        const data = await res.json().catch(() => ({}));
-        const errorMessage = data.error || data.details || t('sendError');
-        console.error('Send error:', errorMessage, data);
-        toast.error(errorMessage);
+        const data = await readJsonObject(res);
+        if (!data || data.code === 'send_outcome_unknown') {
+          console.error('Send outcome unknown:', data);
+          sendPostStarted = false;
+          reportSendOutcomeUnknown(sendingTabKey);
+          setSending(false);
+          return;
+        }
+        const futureReleaseRejected =
+          data.code === 'future_release_unsupported' ||
+          data.code === 'submission_capability_missing';
+        if (futureReleaseRejected) {
+          setCapabilityOverride({
+            supported: false,
+            maxDelayedSend: 0,
+            futureRelease: false,
+            reason:
+              data.code === 'submission_capability_missing'
+                ? 'capability-missing'
+                : 'future-release-unsupported',
+          });
+        }
+        if (!scheduledSend && futureReleaseRejected && undoSendSeconds > 0) {
+          if (!useClientUndo) {
+            const outcome = await waitForClientUndo(undoSendSeconds);
+            if (outcome === 'canceled') {
+              sendPostStarted = false;
+              return;
+            }
+          }
+          delete body.holdForSeconds;
+          res = await postSend();
+          if (!res.ok) {
+            const retryData = await readJsonObject(res);
+            if (!retryData || retryData.code === 'send_outcome_unknown') {
+              console.error('Send outcome unknown:', retryData);
+              sendPostStarted = false;
+              reportSendOutcomeUnknown(sendingTabKey);
+              setSending(false);
+              return;
+            }
+            const retryMessage = retryData.error || retryData.details || t('sendError');
+            console.error('Send error:', retryMessage, retryData);
+            sendPostStarted = false;
+            toast.error(retryMessage);
+            setSending(false);
+            return;
+          }
+        } else {
+          const errorMessage = futureReleaseRejected
+            ? t('scheduledSendUnavailableHint')
+            : data.code === 'delay_exceeds_maximum' && data.maxDelayedSend
+              ? t('scheduledTooLate', { seconds: data.maxDelayedSend })
+              : data.error || data.details || t('sendError');
+          console.error('Send error:', errorMessage, data);
+          sendPostStarted = false;
+          toast.error(errorMessage);
+          setSending(false);
+          return;
+        }
+      }
+
+      const responseData = await readJsonObject(res);
+      sendPostStarted = false;
+      if (!responseData) {
+        console.error('Send outcome unknown: unreadable response');
+        reportSendOutcomeUnknown(sendingTabKey);
         setSending(false);
         return;
       }
-
-      const responseData = await res.json();
+      let showedUndoToast = false;
       if (responseData.scheduled) {
         toast.success(
           t('scheduledSuccess', { date: new Date(responseData.sendAt).toLocaleString() })
         );
-        onDraftSent?.(sendTabId);
+        onDraftSent?.(sendingTabKey);
         if (sessionIdRef.current === sendSession) onClose();
         setSending(false);
         return;
+      }
+      if (responseData.undoHoldApplied && responseData.submissionId) {
+        const submissionId = String(responseData.submissionId);
+        showUndoToast(
+          Number(responseData.holdForSeconds) || undoSendSeconds,
+          () => void cancelScheduledSubmission(submissionId),
+          () => void sendScheduledSubmissionNow(submissionId),
+        );
+        showedUndoToast = true;
       }
 
       const allEmails = [
@@ -1272,13 +1600,20 @@ export function Compose({
         if (typeof warningToast === 'function') warningToast(warningMessage);
         else toast.error(warningMessage);
       }
-      toast.success(t('sent'));
-      onDraftSent?.(sendTabId);
+      if (!showedUndoToast) {
+        toast.success(t('sent'));
+      }
+      onDraftSent?.(sendingTabKey);
       if (sessionIdRef.current === sendSession) onClose();
     } catch (error) {
-      console.error('Send error:', error);
-      const errorMessage = error instanceof Error ? error.message : t('sendError');
-      toast.error(errorMessage);
+      if (sendPostStarted) {
+        console.error('Send outcome unknown:', error);
+        reportSendOutcomeUnknown(sendingTabKey);
+      } else {
+        console.error('Send error:', error);
+        const errorMessage = error instanceof Error ? error.message : t('sendError');
+        toast.error(errorMessage);
+      }
     } finally {
       sendInProgressRef.current = false;
       setSending(false);
@@ -2123,6 +2458,11 @@ export function Compose({
                 </div>
               </div>
             )}
+            {scheduledSend && sendCapability && !sendCapability.supported && (
+              <p className="pl-6 text-xs text-[hsl(var(--status-warning))]" role="status">
+                {t('scheduledSendUnavailableHint')}
+              </p>
+            )}
             <div className="flex items-center gap-2">
               <input
                 type="checkbox"
@@ -2142,6 +2482,22 @@ export function Compose({
           </div>
         )}
       </div>
+      {sendOutcomeUnknown && (
+        <div
+          role="alert"
+          className="flex items-start justify-between gap-3 border-t border-[hsl(var(--status-warning)/0.35)] bg-[hsl(var(--status-warning)/0.1)] px-4 py-3 text-sm"
+        >
+          <p>{t('sendOutcomeUnknown')}</p>
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            onClick={acknowledgeUnknownOutcome}
+          >
+            {t('sendOutcomeUnknownAck')}
+          </Button>
+        </div>
+      )}
       <div className="flex flex-shrink-0 items-center gap-2 border-t border-border px-4 py-3">
         <Button
           variant="ghost"
@@ -2165,7 +2521,7 @@ export function Compose({
         </span>
         <Button
           onClick={handleSend}
-          disabled={sending || saving || deleting || senderResolutionPending}
+          disabled={sending || saving || deleting || senderResolutionPending || sendOutcomeUnknown}
           size="sm"
           className="min-w-28 px-5 font-medium"
         >

@@ -133,4 +133,39 @@ describe('Settings page actions', () => {
     fireEvent.change(input, { target: { value: '#123456' } });
     expect(input).toHaveValue('#123456');
   });
+
+  it('saves the undo send window from the advanced mail settings', async () => {
+    pathname = '/en/settings/advanced';
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (String(url) === '/api/mail/forwarding') {
+        return response({
+          enabled: false,
+          email: '',
+          keepCopy: true,
+          activeScript: null,
+          conflict: false,
+        });
+      }
+      if (init?.method === 'POST') {
+        return response({ ...baseSettings({ undoSendSeconds: 10 }) });
+      }
+      return response(baseSettings({ undoSendSeconds: 5 }));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    renderSettings();
+
+    const select = await screen.findByLabelText('settings.advanced.undoSendLabel');
+    expect(select).toHaveValue('5');
+    fireEvent.change(select, { target: { value: '10' } });
+    fireEvent.click(screen.getByRole('button', { name: 'common.save' }));
+
+    await waitFor(() => {
+      const postCall = fetchMock.mock.calls.find(
+        ([url, init]) => String(url) === '/api/settings' && init?.method === 'POST'
+      );
+      expect(postCall).toBeTruthy();
+      expect(JSON.parse(String(postCall![1]?.body))).toMatchObject({ undoSendSeconds: 10 });
+    });
+  });
 });

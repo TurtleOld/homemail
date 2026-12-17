@@ -228,6 +228,7 @@ callback возвращает пользователя на эту страни�
     "enabled": true,
     "sendAt": "2024-12-21T10:00:00Z"
   },
+  "holdForSeconds": 5,
   "attachments": [
     {
       "filename": "file.pdf",
@@ -246,17 +247,32 @@ callback возвращает пользователя на эту страни�
 }
 ```
 
-Если после отправки не удалось перенести письмо в «Отправленные», добавляется `"sentFolderMoveFailed": true`. Отправка выполняется через JMAP `EmailSubmission/set`.
+Если после отправки не удалось перенести письмо в «Отправленные», добавляется `"sentFolderMoveFailed": true`. Отправка выполняется через JMAP `EmailSubmission/set`. При активном окне отмены (`holdForSeconds`) и поддержке `FUTURERELEASE` ответ содержит `"undoHoldApplied": true`, `"submissionId"` и `"holdForSeconds"`.
 
-Или для отложенной отправки:
+Для отложенной отправки (`FUTURERELEASE`, `HOLDUNTIL`):
 ```json
 {
   "success": true,
   "scheduled": true,
-  "scheduledId": "scheduled123",
+  "messageId": "msg123",
+  "submissionId": "submission123",
   "sendAt": "2024-12-21T10:00:00Z"
 }
 ```
+
+Если `FUTURERELEASE` недоступен или задержка превышает `maxDelayedSend`, возвращается 400 с кодом `future_release_unsupported`, `submission_capability_missing` или `delay_exceeds_maximum`.
+
+#### GET /api/mail/scheduled
+
+Список ожидающих отправки писем (`EmailSubmission` с `undoStatus: "pending"`), возможности отложенной отправки аккаунта и записи, перенесённые из старой локальной очереди и требующие решения пользователя.
+
+#### POST /api/mail/scheduled/[id]/cancel
+
+Отмена ожидающей отправки (`EmailSubmission/set` с `undoStatus: "canceled"`) с возвратом письма в черновики.
+
+#### POST /api/mail/scheduled/[id]/send-now
+
+Немедленная отправка удерживаемого письма: отмена ожидающей отправки и повторная отправка того же письма без удержания.
 
 ### Настройки
 
@@ -278,6 +294,7 @@ callback возвращает пользователя на эту страни�
     }
   ],
   "theme": "light",
+  "undoSendSeconds": 5,
   "autoReply": {
     "enabled": false,
     "subject": "",

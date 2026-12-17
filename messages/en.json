@@ -14,7 +14,8 @@
     "no": "No",
     "add": "Add",
     "edit": "Edit",
-    "settings": "Settings"
+    "settings": "Settings",
+    "retry": "Retry"
   },
   "layout": {
     "skipToMain": "Skip to main content",
@@ -262,7 +263,18 @@
     "deleteDraft": "Delete draft",
     "draftDeleteError": "Failed to delete draft",
     "senderIdentityUnavailable": "The selected sender is no longer available. Using the default sender.",
-    "sentFolderMoveFailed": "Message sent, but the copy could not be moved to Sent"
+    "sentFolderMoveFailed": "Message sent, but the copy could not be moved to Sent",
+    "undoSend": "Undo",
+    "sendNow": "Send now",
+    "undoSendToast": "The message will be sent in {seconds}s",
+    "undoSendCanceled": "Send canceled, the message was returned to Drafts",
+    "undoSendCancelError": "Could not cancel the send",
+    "sendNowError": "Could not send the message now",
+    "scheduledSendUnavailableHint": "Scheduled sending is unavailable: enable futureRelease in Stalwart SMTP settings.",
+    "scheduledSendUnavailable": "Scheduled sending is unavailable on this server",
+    "scheduledTooLate": "Too far ahead: the maximum is {seconds}s",
+    "sendOutcomeUnknown": "Send status is unknown — check Sent before sending again.",
+    "sendOutcomeUnknownAck": "I checked Sent"
   },
   "sidebar": {
     "openMenu": "Expand menu",
@@ -291,7 +303,8 @@
     "logoutError": "Could not sign out, please try again",
     "statusUp": "available",
     "statusDown": "unavailable",
-    "statusUnknown": "n/a"
+    "statusUnknown": "n/a",
+    "scheduled": "Scheduled"
   },
   "quickFilters": {
     "button": "Filters",
@@ -740,7 +753,11 @@
       "currentTimezone": "Current time zone: {timezone}",
       "retry": "Try again",
       "saveSuccess": "Settings saved",
-      "saveError": "Failed to save settings"
+      "saveError": "Failed to save settings",
+      "undoSendHeading": "Undo send",
+      "undoSendLabel": "Undo window after pressing Send",
+      "undoSendOff": "No undo window",
+      "undoSendSeconds": "{seconds} seconds"
     },
     "shell": {
       "title": "Settings",
@@ -1064,5 +1081,27 @@
     "usedOf": "{used} of {limit}",
     "available": "{available} available",
     "almostFull": "Almost full"
+  },
+  "scheduled": {
+    "title": "Scheduled messages",
+    "empty": "No scheduled messages",
+    "loadError": "Failed to load scheduled messages",
+    "unavailableHint": "Scheduled sending is unavailable: enable futureRelease in Stalwart SMTP settings.",
+    "cancel": "Cancel send",
+    "canceling": "Canceling...",
+    "cancelSuccess": "Send canceled, the message was returned to Drafts",
+    "cancelError": "Could not cancel the send",
+    "sendNow": "Send now",
+    "sendNowSuccess": "Message sent",
+    "sendNowError": "Could not send the message now",
+    "migratedTitle": "Moved from the local queue",
+    "discard": "Dismiss",
+    "discardSuccess": "Record removed",
+    "retry": "Retry",
+    "retrySuccess": "Record processed",
+    "migratedNeedsReview": "Delivery result is unknown: check Sent",
+    "migratedFailed": "Delivery failed",
+    "migratedRetained": "Retained for rescheduling",
+    "updatedAt": "Send at: {date}"
   }
 }

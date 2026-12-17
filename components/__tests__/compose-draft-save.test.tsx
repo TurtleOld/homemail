@@ -50,10 +50,14 @@ vi.mock('sonner', () => ({
 }));
 
 vi.mock('@tanstack/react-query', () => ({
-  useQuery: ({ queryKey }: { queryKey?: unknown[] }) =>
-    queryKey?.[0] === 'mail-identities'
+  useQuery: ({ queryKey }: { queryKey?: unknown[] }) => {
+    if (queryKey?.[0] === 'send-capability') {
+      return { data: { supported: true, maxDelayedSend: 86_400, futureRelease: true } };
+    }
+    return queryKey?.[0] === 'mail-identities'
       ? { data: queryState.identities, isLoading: queryState.isLoading }
-      : { data: [] },
+      : { data: [] };
+  },
 }));
 
 vi.mock('@/components/contact-autocomplete', () => ({

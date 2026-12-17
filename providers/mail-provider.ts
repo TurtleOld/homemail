@@ -58,9 +58,68 @@ export class SieveStateMismatchError extends Error {
   }
 }
 
+/**
+ * Raised when the server explicitly rejected a submission before SMTP delivery.
+ *
+ * Unlike SendUnknownError, the message provably was not sent, so callers may
+ * discard the draft or report the rejection without reconciliation.
+ */
+export class SendRejectedError extends Error {
+  readonly code?: string;
+
+  constructor(message: string, options?: ErrorOptions & { code?: string }) {
+    super(message, options);
+    this.name = 'SendRejectedError';
+    this.code = options?.code;
+  }
+}
+
 export interface SendMessageResult {
   messageId: string;
+  /** Id of the created EmailSubmission when the send was held or delayed. */
+  submissionId?: string;
   sentFolderMoveFailed?: boolean;
+}
+
+/** Negotiated ability of an account to hold a submission for later delivery. */
+export interface DelayedSendCapability {
+  supported: boolean;
+  maxDelayedSend: number;
+  futureRelease: boolean;
+  reason?: 'capability-missing' | 'future-release-unsupported' | 'delay-exceeds-maximum';
+}
+
+/** A delayed EmailSubmission the server still holds in its queue. */
+export interface ScheduledSubmission {
+  id: string;
+  emailId: string;
+  identityId?: string;
+  sendAt: string;
+  undoStatus: 'pending' | 'final' | 'canceled';
+  subject?: string;
+  to?: Array<{ email: string; name?: string }>;
+}
+
+/**
+ * Raised when an account cannot hold a submission for the requested delay.
+ *
+ * The code matches DelayedSendCapability reasons and maxDelayedSend carries
+ * the account limit so routes can report a useful hint.
+ */
+export class DelayedSendError extends Error {
+  readonly code: NonNullable<DelayedSendCapability['reason']>;
+  readonly maxDelayedSend: number;
+
+  constructor(
+    code: NonNullable<DelayedSendCapability['reason']>,
+    message: string,
+    maxDelayedSend = 0,
+  ) {
+    super(message);
+    this.name = 'DelayedSendError';
+    this.code = code;
+    this.maxDelayedSend = maxDelayedSend;
+  }
 }
 
 /** Raw message handed to a provider's native import operation. */
@@ -157,7 +216,22 @@ export interface MailProvider {
       inReplyTo?: string;
       references?: string[];
       requestReadReceipt?: boolean;
+      /** Absolute release time passed to FUTURERELEASE as HOLDUNTIL. */
+      holdUntil?: string;
+      /** Relative hold duration in seconds passed to FUTURERELEASE as HOLDFOR. */
+      holdForSeconds?: number;
     }
+  ): Promise<string | SendMessageResult>;
+  /** Whether FUTURERELEASE and maxDelayedSend allow holding a submission. */
+  getDelayedSendCapability?(accountId: string): Promise<DelayedSendCapability>;
+  /** Pending delayed submissions the server currently holds for the account. */
+  getScheduledSubmissions?(accountId: string): Promise<ScheduledSubmission[]>;
+  /** Cancels a pending submission and returns its message to Drafts. */
+  cancelScheduledSubmission?(accountId: string, submissionId: string): Promise<void>;
+  /** Cancels a held submission and submits the same message immediately. */
+  sendScheduledSubmissionNow?(
+    accountId: string,
+    submissionId: string
   ): Promise<string | SendMessageResult>;
   saveDraft(accountId: string, draft: ProviderDraft): Promise<SavedDraft>;
   getDraft(accountId: string, draftId: string): Promise<Draft | null>;
