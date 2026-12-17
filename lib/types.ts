@@ -32,7 +32,16 @@ export type Folder = {
   unreadCount: number;
   totalCount: number;
   parentId?: string;
+  sortOrder?: number;
   color?: string;
+};
+
+/** Mailbox storage usage reported by the JMAP Quota capability. */
+export type MailboxQuota = {
+  used: number;
+  hardLimit: number;
+  warnLimit?: number;
+  softLimit?: number;
 };
 
 export type Label = {

@@ -47,6 +47,7 @@
     "labelsUpdateError": "Не удалось обновить метки",
     "labelsLoadedOnly": "Метки можно изменить только у загруженных выбранных писем",
     "notSpam": "Это не спам",
+    "toSpam": "В спам",
     "markRead": "Прочитано",
     "markReadAria": "Отметить как прочитанное",
     "markUnread": "Непрочитано",
@@ -69,6 +70,7 @@
     "selectMessages": "Выберите письма",
     "actionError": "Ошибка выполнения действия",
     "archiveFolderUnavailable": "Не удалось архивировать: папка «Архив» недоступна",
+    "spamFolderUnavailable": "Не удалось переместить в спам: папка «Спам» недоступна",
     "actionPartiallyApplied": "Выполнено для {applied} из {total} писем",
     "actionSuccess": "Действие выполнено",
     "connectionError": "Ошибка соединения",
@@ -272,6 +274,8 @@
     "foldersSection": "Папки",
     "showMoreFolders": "Ещё",
     "showLessFolders": "Скрыть",
+    "expandFolder": "Развернуть {name}",
+    "collapseFolder": "Свернуть {name}",
     "refreshFolders": "Обновить папки",
     "foldersRefreshed": "Папки обновлены",
     "refreshError": "Ошибка обновления",
@@ -615,6 +619,8 @@
       "loading": "Загрузка папок...",
       "empty": "Нет пользовательских папок",
       "subfolder": "(подпапка)",
+      "expandFolder": "Развернуть {name}",
+      "collapseFolder": "Свернуть {name}",
       "nameRequired": "Введите название папки",
       "selfParentError": "Папка не может быть родительской для самой себя",
       "systemDeleteError": "Нельзя удалить системную папку",
@@ -1028,5 +1034,11 @@
       "zh": "中文",
       "ar": "العربية"
     }
+  },
+  "quota": {
+    "label": "Хранилище ящика",
+    "usedOf": "{used} из {limit}",
+    "available": "Свободно {available}",
+    "almostFull": "Почти заполнено"
   }
 }

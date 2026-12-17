@@ -13,6 +13,7 @@ import type {
   OutgoingAttachment,
   SavedDraft,
   SieveScript,
+  MailboxQuota,
 } from '@/lib/types';
 
 /** A draft with attachment content decoded, as a provider stores it. */
@@ -74,6 +75,8 @@ export interface MailProvider {
   getIdentities(accountId: string): Promise<Array<{ id: string; email: string; name?: string }>>;
   /** Number of distinct messages the account holds across all its mailboxes. */
   getAccountMessageTotal(accountId: string): Promise<number>;
+  /** Mailbox storage quota, or null when the server does not report one. */
+  getMailboxQuota?(accountId: string): Promise<MailboxQuota | null>;
   getFolders(accountId: string): Promise<Folder[]>;
   getMessages(
     accountId: string,
@@ -124,7 +127,7 @@ export interface MailProvider {
     accountId: string,
     action: {
       ids: string[];
-      action: 'markRead' | 'markUnread' | 'move' | 'delete' | 'spam' | 'star' | 'unstar' | 'markImportant' | 'unmarkImportant' | 'archive';
+      action: 'markRead' | 'markUnread' | 'move' | 'delete' | 'spam' | 'notSpam' | 'star' | 'unstar' | 'markImportant' | 'unmarkImportant' | 'archive';
       // Folder the action was started from. A delete only destroys messages
       // permanently when it came from the trash itself, so a retried request
       // cannot turn the trash it just filled into a permanent delete.

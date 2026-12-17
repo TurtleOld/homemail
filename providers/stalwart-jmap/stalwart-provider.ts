@@ -22,7 +22,9 @@ import type {
   SourceAuthStatus,
   OutgoingAttachment,
   SavedDraft,
+  MailboxQuota,
 } from '@/lib/types';
+import { selectMailboxQuota } from '@/lib/quota';
 import { draftAttachmentsFromMessage } from '@/lib/draft-attachments';
 import { createInlineContentId } from '@/lib/inline-images';
 import { logger } from '@/lib/logger';
@@ -952,6 +954,19 @@ export class ArchiveFolderUnavailableError extends Error {
   }
 }
 
+/**
+ * Raised when a message cannot be marked as spam because the account has no Spam folder.
+ *
+ * Moving into a missing folder used to be a silent no-op, leaving the user
+ * with a message that never left its mailbox.
+ */
+export class SpamFolderUnavailableError extends Error {
+  constructor() {
+    super('Spam folder is missing; no messages were moved to spam');
+    this.name = 'SpamFolderUnavailableError';
+  }
+}
+
 const ARCHIVE_FOLDER_NAME = 'Archive';
 
 /**
@@ -1072,6 +1087,44 @@ async function resolveArchiveMailbox(
   }
 
   throw new ArchiveFolderUnavailableError();
+}
+
+/**
+ * Maps a JMAP mailbox onto the folder shape of the mail workspace.
+ *
+ * Args:
+ *   mailbox: Mailbox as the server reports it.
+ *
+ * Returns:
+ *   Folder carrying the role, counts, parent id and sort order.
+ */
+function toFolder(mailbox: {
+  id: string;
+  name: string;
+  role?: string | null;
+  unreadEmails?: number;
+  totalEmails?: number;
+  parentId?: string | null;
+  sortOrder?: number;
+}): Folder {
+  let role: Folder['role'] = 'custom';
+  if (mailbox.role) {
+    if (mailbox.role === 'junk') {
+      role = 'spam';
+    } else if (['inbox', 'sent', 'drafts', 'trash', 'spam', 'archive'].includes(mailbox.role)) {
+      role = mailbox.role as Folder['role'];
+    }
+  }
+
+  return {
+    id: mailbox.id,
+    name: mailbox.name,
+    role,
+    unreadCount: mailbox.unreadEmails || 0,
+    totalCount: mailbox.totalEmails || 0,
+    parentId: mailbox.parentId ?? undefined,
+    sortOrder: mailbox.sortOrder,
+  };
 }
 
 const SYSTEM_FOLDER_ROLE_IDS = new Set(['inbox', 'sent', 'drafts', 'trash', 'spam', 'archive']);
@@ -1495,6 +1548,25 @@ export class StalwartJMAPProvider implements MailProvider {
     return result.total;
   }
 
+  /**
+   * Reads the mailbox storage quota of an account.
+   *
+   * Args:
+   *   accountId: Account to inspect.
+   *
+   * Returns:
+   *   The mailbox quota, or null when the server or account has no quota capability.
+   */
+  async getMailboxQuota(accountId: string): Promise<MailboxQuota | null> {
+    const client = await this.getClient(accountId);
+    const session = await client.getSession();
+    const actualAccountId = resolveActualAccountId(session, accountId);
+    if (!resolveJmapCapabilities(session, actualAccountId).quota) {
+      return null;
+    }
+    return selectMailboxQuota(await client.getQuotas(actualAccountId));
+  }
+
   async getFolders(accountId: string): Promise<Folder[]> {
     try {
       const client = await this.getClient(accountId);
@@ -1511,24 +1583,7 @@ export class StalwartJMAPProvider implements MailProvider {
 
       this.rememberMailboxRoles(actualAccountId, mailboxes);
 
-      return mailboxes.map((mb) => {
-        let role: Folder['role'] = 'custom';
-        if (mb.role) {
-          if (mb.role === 'junk') {
-            role = 'spam';
-          } else if (['inbox', 'sent', 'drafts', 'trash', 'spam', 'archive'].includes(mb.role)) {
-            role = mb.role as Folder['role'];
-          }
-        }
-
-        return {
-          id: mb.id,
-          name: mb.name,
-          role,
-          unreadCount: mb.unreadEmails || 0,
-          totalCount: mb.totalEmails || 0,
-        };
-      });
+      return mailboxes.map(toFolder);
     } catch (error) {
       const stalwartUrl = config.baseUrl;
       if (
@@ -2454,6 +2509,7 @@ export class StalwartJMAPProvider implements MailProvider {
         | 'move'
         | 'delete'
         | 'spam'
+        | 'notSpam'
         | 'star'
         | 'unstar'
         | 'markImportant'
@@ -2555,32 +2611,51 @@ export class StalwartJMAPProvider implements MailProvider {
         return;
       }
 
-      if (action.action === 'spam') {
+      if (action.action === 'spam' || action.action === 'notSpam') {
         const mailboxes = await client.getMailboxes(actualAccountId);
         const spamMailbox = mailboxes.find((mb) => mb.role === 'spam' || mb.role === 'junk');
         const inboxMailbox = mailboxes.find((mb) => mb.role === 'inbox');
+        const targetMailbox = action.action === 'spam' ? spamMailbox : inboxMailbox;
 
-        if (spamMailbox) {
-          try {
-            const patch: Record<string, boolean | null> = {
-              [`mailboxIds/${spamMailbox.id}`]: true,
-            };
-            if (inboxMailbox && inboxMailbox.id !== spamMailbox.id) {
-              patch[`mailboxIds/${inboxMailbox.id}`] = null;
-            }
-            const updates: Record<string, Record<string, unknown>> = {};
-            for (const id of action.ids) {
-              updates[id] = patch;
-            }
-            await applyEmailUpdates(updates, actualAccountId);
-          } catch (error) {
-            const { logger } = await import('@/lib/logger');
-            logger.error(
-              `Error in bulk spam for account ${accountId}:`,
-              error instanceof Error ? error.message : error
-            );
-            throw error;
+        if (!targetMailbox) {
+          if (action.action === 'spam') {
+            throw new SpamFolderUnavailableError();
           }
+          throw new Error('Inbox folder is missing; no messages were moved out of spam');
+        }
+
+        const sourceFolder = action.payload?.sourceFolderId;
+        const fallbackSource = action.action === 'spam' ? inboxMailbox : spamMailbox;
+        const sourceMailbox = sourceFolder
+          ? findMailboxForFolder(mailboxes, sourceFolder)
+          : fallbackSource;
+        const patch: Record<string, boolean | null> = {
+          [`mailboxIds/${targetMailbox.id}`]: true,
+        };
+        if (sourceMailbox && sourceMailbox.id !== targetMailbox.id) {
+          patch[`mailboxIds/${sourceMailbox.id}`] = null;
+        }
+        if (action.action === 'spam') {
+          patch['keywords/$junk'] = true;
+          patch['keywords/$notjunk'] = null;
+        } else {
+          patch['keywords/$junk'] = null;
+          patch['keywords/$notjunk'] = true;
+        }
+
+        try {
+          const updates: Record<string, Record<string, unknown>> = {};
+          for (const id of action.ids) {
+            updates[id] = patch;
+          }
+          await applyEmailUpdates(updates, actualAccountId);
+        } catch (error) {
+          const { logger } = await import('@/lib/logger');
+          logger.error(
+            `Error in bulk ${action.action} for account ${accountId}:`,
+            error instanceof Error ? error.message : String(error)
+          );
+          throw error;
         }
         return;
       }
@@ -3414,13 +3489,7 @@ export class StalwartJMAPProvider implements MailProvider {
         throw new Error('Created mailbox not found');
       }
 
-      return {
-        id: newMailbox.id,
-        name: newMailbox.name,
-        role: 'custom',
-        unreadCount: newMailbox.unreadEmails || 0,
-        totalCount: newMailbox.totalEmails || 0,
-      };
+      return toFolder(newMailbox);
     } catch (error) {
       throw error;
     }

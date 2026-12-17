@@ -23,6 +23,7 @@ import type {
   QuickFilterType,
   FilterGroup,
   Label,
+  MailboxQuota,
 } from '@/lib/types';
 import { redirectToLoginAfterReauthorization } from '@/lib/realtime-reauth';
 import { draftFromMessageDetail, isDraftMessage } from '@/lib/draft-message';
@@ -311,6 +312,26 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
     refetchInterval: realtimeConnected ? 30000 : 10000,
     refetchOnWindowFocus: true,
     staleTime: 5000,
+  });
+
+  const { data: mailboxQuota = null } = useQuery<MailboxQuota | null>({
+    queryKey: ['mail-quota'],
+    queryFn: async () => {
+      const res = await fetch('/api/mail/quota');
+      if (!res.ok) return null;
+      const data = await res.json();
+      if (
+        !data ||
+        typeof data !== 'object' ||
+        typeof data.used !== 'number' ||
+        typeof data.hardLimit !== 'number'
+      ) {
+        return null;
+      }
+      return data as MailboxQuota;
+    },
+    retry: false,
+    staleTime: 60000,
   });
 
   const { data: serverStatus, isError: isServerStatusError } = useQuery<ServerStatus>({
@@ -726,11 +747,12 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
     // empties it, one started elsewhere may only move messages into it. A move
     // needs the source folder too to patch the destination and removal atomically.
     const requestPayload =
-      (action === 'delete' || action === 'move') && !payload?.sourceFolderId
+      (action === 'delete' || action === 'move' || action === 'spam' || action === 'notSpam') &&
+      !payload?.sourceFolderId
         ? { ...payload, sourceFolderId: selectedFolderId }
         : payload;
     let applied = 0;
-    let failure: 'error' | 'archive' | null = null;
+    let failure: 'error' | 'archive' | 'spam' | null = null;
 
     try {
       // Select-all can span more messages than one request may carry, so the
@@ -745,7 +767,12 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
 
         if (!res.ok) {
           const errorData: { code?: string } | null = await res.json().catch(() => null);
-          failure = errorData?.code === 'archive_folder_unavailable' ? 'archive' : 'error';
+          failure =
+            errorData?.code === 'archive_folder_unavailable'
+              ? 'archive'
+              : errorData?.code === 'spam_folder_unavailable'
+                ? 'spam'
+                : 'error';
           break;
         }
 
@@ -765,7 +792,13 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
         if (applied > 0) {
           toast.error(t('actionPartiallyApplied', { applied, total: ids.length }));
         } else {
-          toast.error(failure === 'archive' ? t('archiveFolderUnavailable') : t('actionError'));
+          toast.error(
+            failure === 'archive'
+              ? t('archiveFolderUnavailable')
+              : failure === 'spam'
+                ? t('spamFolderUnavailable')
+                : t('actionError')
+          );
         }
         return false;
       }
@@ -1479,11 +1512,15 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end">
           {isSpamFolder && inboxFolder && (
-            <DropdownMenuItem
-              onClick={() => handleBulkAction('move', { folderId: inboxFolder.id })}
-            >
+            <DropdownMenuItem onClick={() => handleBulkAction('notSpam')}>
               <Inbox className="mr-2 h-4 w-4" strokeWidth={1.8} />
               {t('notSpam')}
+            </DropdownMenuItem>
+          )}
+          {!isSpamFolder && (
+            <DropdownMenuItem onClick={() => handleBulkAction('spam')}>
+              <AlertTriangle className="mr-2 h-4 w-4" strokeWidth={1.8} />
+              {t('toSpam')}
             </DropdownMenuItem>
           )}
           <DropdownMenuSub>
@@ -1599,6 +1636,7 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
               <Sidebar
                 folders={folders}
                 selectedFolderId={selectedFolderId}
+                quota={mailboxQuota}
                 onFolderSelect={handleFolderSelect}
                 onCompose={() => {
                   setReplyTo(null);

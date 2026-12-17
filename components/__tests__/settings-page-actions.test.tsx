@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 
 const push = vi.fn();
@@ -91,9 +91,9 @@ describe('Settings page actions', () => {
 
     renderSettings();
 
-    await screen.findAllByText('Work');
-    const editButtons = screen.getAllByRole('button', { name: 'settings.folders.edit' });
-    fireEvent.click(editButtons[0]!);
+    const workLabel = await screen.findByText('Work', { selector: 'span' });
+    const workRow = workLabel.closest('div.rounded-md') as HTMLElement;
+    fireEvent.click(within(workRow).getByRole('button', { name: 'settings.folders.edit' }));
 
     expect(await screen.findByText('settings.folders.editTitle')).toBeInTheDocument();
     const parentSelect = document.getElementById('edit-folder-parent') as HTMLSelectElement;

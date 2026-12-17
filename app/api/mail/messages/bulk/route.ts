@@ -5,13 +5,16 @@ import { getMailProviderForAccount } from '@/lib/get-provider';
 import { checkRateLimit } from '@/lib/rate-limit';
 import { getClientIp } from '@/lib/client-ip';
 import { MAX_BULK_MESSAGE_IDS } from '@/lib/mail-request-limits';
-import { ArchiveFolderUnavailableError } from '@/providers/stalwart-jmap/stalwart-provider';
+import {
+  ArchiveFolderUnavailableError,
+  SpamFolderUnavailableError,
+} from '@/providers/stalwart-jmap/stalwart-provider';
 import { oauthReauthorizationResponse } from '@/lib/mail-route-errors';
 
 const bulkActionSchema = z
   .object({
     ids: z.array(z.string().min(1).max(512)).min(1).max(MAX_BULK_MESSAGE_IDS),
-    action: z.enum(['markRead', 'markUnread', 'move', 'delete', 'spam', 'star', 'unstar', 'markImportant', 'unmarkImportant', 'archive']),
+    action: z.enum(['markRead', 'markUnread', 'move', 'delete', 'spam', 'notSpam', 'star', 'unstar', 'markImportant', 'unmarkImportant', 'archive']),
     payload: z
       .object({
         folderId: z.string().max(512).optional(),
@@ -66,6 +69,19 @@ export async function POST(request: NextRequest) {
           error: 'Archive folder unavailable',
           message: error.message,
           code: 'archive_folder_unavailable',
+        },
+        { status: 409 }
+      );
+    }
+
+    // The account has no Spam folder: the client must know the message never
+    // left its mailbox instead of treating the action as applied.
+    if (error instanceof SpamFolderUnavailableError) {
+      return NextResponse.json(
+        {
+          error: 'Spam folder unavailable',
+          message: error.message,
+          code: 'spam_folder_unavailable',
         },
         { status: 409 }
       );
