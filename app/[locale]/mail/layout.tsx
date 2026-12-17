@@ -643,6 +643,9 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
       eventSource.addEventListener('message.updated', () => {
         queryClient.invalidateQueries({ queryKey: ['messages'] });
         queryClient.invalidateQueries({ queryKey: ['folders'] });
+        queryClient.invalidateQueries({ queryKey: ['message'] });
+        queryClient.invalidateQueries({ queryKey: ['mail-thread'] });
+        queryClient.invalidateQueries({ queryKey: ['thread'] });
         refetchFolders();
       });
 
@@ -900,19 +903,17 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
     const shouldRemove = selectedMessages.every((message) => message.labels?.includes(labelId));
 
     try {
+      const change = shouldRemove
+        ? { removeLabelIds: [labelId] }
+        : { addLabelIds: [labelId] };
       const results = await Promise.all(
-        selectedMessages.map((message) => {
-          const currentLabels = message.labels || [];
-          const labelIds = shouldRemove
-            ? currentLabels.filter((id) => id !== labelId)
-            : Array.from(new Set([...currentLabels, labelId]));
-
-          return fetch(`/api/mail/messages/${message.id}/labels`, {
+        selectedMessages.map((message) =>
+          fetch(`/api/mail/messages/${message.id}/labels`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ labelIds }),
-          });
-        })
+            body: JSON.stringify(change),
+          }),
+        ),
       );
 
       if (results.some((result) => !result.ok)) {
@@ -921,6 +922,8 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
       }
 
       await queryClient.invalidateQueries({ queryKey: ['messages'] });
+      await queryClient.invalidateQueries({ queryKey: ['message'] });
+      await queryClient.invalidateQueries({ queryKey: ['mail-thread'] });
       toast.success(t('labelsUpdated'));
     } catch {
       toast.error(t('labelsUpdateError'));

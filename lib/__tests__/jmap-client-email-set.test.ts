@@ -46,6 +46,27 @@ describe('JMAPClient Email/set notUpdated handling', () => {
     ).resolves.toBeUndefined();
   });
 
+  it('attaches the structured notUpdated map to the thrown error', async () => {
+    const client = clientWithMockedRequest([
+      'Email/set',
+      { updated: {}, notUpdated: { 'message-1': { type: 'notFound' } } },
+      '0',
+    ]);
+
+    let caught: unknown;
+    try {
+      await client.setEmailFlags('message-1', { 'keywords/$label_work': null });
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toEqual(
+      expect.objectContaining({
+        notUpdated: { 'message-1': { type: 'notFound' } },
+      }),
+    );
+  });
+
   it('setEmailFlags throws when the server silently refuses to update the message', async () => {
     const client = clientWithMockedRequest([
       'Email/set',

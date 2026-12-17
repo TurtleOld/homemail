@@ -48,6 +48,10 @@ export type Label = {
   id: string;
   name: string;
   color?: string;
+  /** Native JMAP keyword carrying this label on messages. */
+  keyword?: string;
+  /** Hidden while its keyword is being removed from the mail server. */
+  deleting?: boolean;
   createdAt: Date;
   updatedAt: Date;
 };

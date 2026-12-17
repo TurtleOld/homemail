@@ -290,9 +290,15 @@ function throwIfEmailsRejected(data: unknown, field: 'notUpdated' | 'notDestroye
   if (failedIds.length === 0) return;
   const [firstId] = failedIds;
   const action = field === 'notDestroyed' ? 'destroy' : 'update';
-  throw new Error(
-    `JMAP email set error: server rejected the ${action} of ${failedIds.length} message(s) (e.g. ${firstId}: ${JSON.stringify(rejected[firstId])})`
+  const firstRejection = rejected[firstId!] as { type?: unknown } | undefined;
+  const error = new Error(
+    `JMAP email set error: server rejected the ${action} of ${failedIds.length} message(s) (e.g. ${firstId}: ${JSON.stringify(rejected[firstId!])})`
   );
+  Object.assign(error, { [field]: rejected });
+  if (firstRejection && typeof firstRejection.type === 'string') {
+    Object.assign(error, { code: firstRejection.type, type: firstRejection.type });
+  }
+  throw error;
 }
 
 /**
@@ -992,7 +998,9 @@ export class JMAPClient {
     });
 
     if (!response.ok) {
-      throw new Error(describeHttpFailure('JMAP request failed', response));
+      const error = new Error(describeHttpFailure('JMAP request failed', response));
+      Object.assign(error, { status: response.status });
+      throw error;
     }
 
     const jsonResponse: JMAPResponse = await response.json();

@@ -3,7 +3,8 @@ import path from 'node:path';
 import { NextRequest, NextResponse } from 'next/server';
 import { getSession } from '@/lib/session';
 import { getMailProviderForAccount } from '@/lib/get-provider';
-import { readStorage } from '@/lib/storage';
+import { labelsFromKeywords, loadLabels } from '@/lib/label-store';
+import { waitForLegacyMessageLabelsMigration } from '@/lib/label-migration';
 import { logger } from '@/lib/logger';
 import { oauthReauthorizationResponse } from '@/lib/mail-route-errors';
 
@@ -52,18 +53,15 @@ export async function GET(
     const format = searchParams.get('format') || 'pdf';
 
     const provider = getMailProviderForAccount(session.accountId);
+    await waitForLegacyMessageLabelsMigration(session.accountId, provider);
     const message = await provider.getMessage(session.accountId, id);
 
     if (!message) {
       return NextResponse.json({ error: 'Message not found' }, { status: 404 });
     }
 
-    const messageLabels = await readStorage<Record<string, string[]>>(
-      `messageLabels:${session.accountId}`,
-      {}
-    );
-
-    message.labels = messageLabels[id] || [];
+    const labels = await loadLabels(session.accountId);
+    message.labels = labelsFromKeywords(message.keywords, labels);
 
     if (format === 'pdf') {
       try {
@@ -107,6 +105,16 @@ export async function GET(
         const subjectLines = doc.splitTextToSize(subjectText, maxWidth);
         doc.text(subjectLines, margin, y);
         y += subjectLines.length * 7;
+
+        const assignedLabelNames = (message.labels ?? [])
+          .map((labelId) => labels.find((label) => label.id === labelId)?.name ?? labelId)
+          .filter((name) => name.length > 0);
+        if (assignedLabelNames.length > 0) {
+          const labelsText = `Labels: ${assignedLabelNames.join(', ')}`;
+          const labelsLines = doc.splitTextToSize(labelsText, maxWidth);
+          doc.text(labelsLines, margin, y);
+          y += labelsLines.length * 7;
+        }
 
         doc.text(`Date: ${formatDateForEmail(new Date(message.date))}`, margin, y);
         y += 10;

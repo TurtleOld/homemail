@@ -1,7 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSession } from '@/lib/session';
 import { getMailProviderForAccount } from '@/lib/get-provider';
-import { readStorage } from '@/lib/storage';
+import { labelKeyword, loadLabels } from '@/lib/label-store';
+import { waitForLegacyMessageLabelsMigration } from '@/lib/label-migration';
 import { logger } from '@/lib/logger';
 import { checkRateLimit } from '@/lib/rate-limit';
 import { getClientIp } from '@/lib/client-ip';
@@ -94,14 +95,15 @@ export async function GET(request: NextRequest) {
     );
   }
 
+  const provider = getMailProviderForAccount(session.accountId);
+  await waitForLegacyMessageLabelsMigration(session.accountId, provider);
+
   const cached = readStatisticsCache<StatisticsBody>(session.accountId);
   if (cached) {
     return NextResponse.json(cached);
   }
 
   try {
-    const provider = getMailProviderForAccount(session.accountId);
-
     const folders = await provider.getFolders(session.accountId);
     const inbox = folders.find((f) => f.role === 'inbox');
     const sent = folders.find((f) => f.role === 'sent');
@@ -170,16 +172,14 @@ export async function GET(request: NextRequest) {
     const totalSent = sentMessages.length;
     const totalDrafts = drafts?.totalCount || 0;
 
-    const messageLabels = await readStorage<Record<string, string[]>>(
-      `messageLabels:${session.accountId}`,
-      {}
-    );
-
-    const labels = await readStorage<any[]>(`labels:${session.accountId}`, []);
+    const labels = await loadLabels(session.accountId);
     const labelStats: Record<string, number> = {};
-    labels.forEach((label) => {
-      labelStats[label.id] = Object.values(messageLabels).filter((ids) => ids.includes(label.id)).length;
-    });
+    for (const label of labels) {
+      labelStats[label.id] = await provider.getKeywordMessageCount(
+        session.accountId,
+        labelKeyword(label),
+      );
+    }
 
     const body: StatisticsBody = {
       totalMessages,

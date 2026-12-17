@@ -74,16 +74,38 @@ async function getLabels(): Promise<Label[]> {
   return res.json();
 }
 
-async function updateMessageLabels(messageId: string, labelIds: string[]): Promise<void> {
+type MessageLabelChanges = {
+  addLabelIds?: string[];
+  removeLabelIds?: string[];
+};
+
+async function updateMessageLabels(
+  messageId: string,
+  changes: MessageLabelChanges,
+): Promise<void> {
   const res = await fetch(`/api/mail/messages/${messageId}/labels`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ labelIds }),
+    body: JSON.stringify(changes),
   });
   if (!res.ok) {
     const data = await res.json().catch(() => ({}));
     throw new Error(data.error || 'Failed to update labels');
   }
+}
+
+function applyLabelChanges(
+  labels: string[] | undefined,
+  changes: MessageLabelChanges,
+): string[] {
+  const removed = new Set(changes.removeLabelIds ?? []);
+  const next = (labels ?? []).filter((labelId) => !removed.has(labelId));
+  for (const labelId of changes.addLabelIds ?? []) {
+    if (!next.includes(labelId)) {
+      next.push(labelId);
+    }
+  }
+  return next;
 }
 
 export function MessageViewer({
@@ -128,16 +150,20 @@ export function MessageViewer({
   });
 
   const updateLabelsMutation = useMutation({
-    mutationFn: ({ messageId, labelIds }: { messageId: string; labelIds: string[] }) =>
-      updateMessageLabels(messageId, labelIds),
+    mutationFn: (variables: { messageId: string } & MessageLabelChanges) =>
+      updateMessageLabels(variables.messageId, {
+        addLabelIds: variables.addLabelIds,
+        removeLabelIds: variables.removeLabelIds,
+      }),
     onSuccess: (_, variables) => {
       queryClient.invalidateQueries({ queryKey: ['message', variables.messageId] });
       queryClient.invalidateQueries({ queryKey: ['messages'] });
+      queryClient.invalidateQueries({ queryKey: ['mail-thread'] });
       queryClient.setQueryData(
         ['message', variables.messageId],
         (old: MessageDetail | undefined) => {
           if (!old) return old;
-          return { ...old, labels: variables.labelIds };
+          return { ...old, labels: applyLabelChanges(old.labels, variables) };
         }
       );
       toast.success(t('labelsUpdated'));
@@ -461,18 +487,16 @@ export function MessageViewer({
 
   const handleToggleLabel = (labelId: string) => {
     if (!message) return;
-    const currentLabelIds = message.labels || [];
-    const newLabelIds = currentLabelIds.includes(labelId)
-      ? currentLabelIds.filter((id) => id !== labelId)
-      : [...currentLabelIds, labelId];
-    updateLabelsMutation.mutate({ messageId: message.id, labelIds: newLabelIds });
+    if ((message.labels || []).includes(labelId)) {
+      updateLabelsMutation.mutate({ messageId: message.id, removeLabelIds: [labelId] });
+    } else {
+      updateLabelsMutation.mutate({ messageId: message.id, addLabelIds: [labelId] });
+    }
   };
 
   const handleRemoveLabel = (labelId: string) => {
     if (!message) return;
-    const currentLabelIds = message.labels || [];
-    const newLabelIds = currentLabelIds.filter((id) => id !== labelId);
-    updateLabelsMutation.mutate({ messageId: message.id, labelIds: newLabelIds });
+    updateLabelsMutation.mutate({ messageId: message.id, removeLabelIds: [labelId] });
   };
 
   const handlePrint = () => {

@@ -2,6 +2,12 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getSession } from '@/lib/session';
 import { readStorage, writeStorage } from '@/lib/storage';
 import { getAccountSettings, setAccountSettings } from '@/lib/settings-store';
+import { getMailProviderForAccount } from '@/lib/get-provider';
+import { labelKeyword, loadLabels } from '@/lib/label-store';
+import {
+  ensureLegacyMessageLabelsMigrated,
+  isNotFoundError,
+} from '@/lib/label-migration';
 import { loadRules, saveRules } from '@/lib/filter-rules-store';
 import { loadFilters, saveFilters } from '@/lib/filters-store';
 import type { AutoSortRule, EmailSubscription, SavedFilter } from '@/lib/types';
@@ -88,13 +94,76 @@ const BackupMetadataSchema = z.object({
 interface RestoreSlot<T> {
   filename: string;
   schema: z.ZodType<T>;
-  restore: (accountId: string, value: T) => Promise<void>;
+  restore: (accountId: string, value: T, previousLabelKeywords: readonly string[]) => Promise<void>;
 }
 
 const RESTORE_SLOTS: RestoreSlot<any>[] = [
   { filename: 'contacts.json',       schema: z.array(ContactSchema),       restore: (id, value) => writeStorage(`contacts:${id}`, value) },
   { filename: 'labels.json',         schema: z.array(LabelSchema),         restore: (id, value) => writeStorage(`labels:${id}`, value) },
-  { filename: 'messageLabels.json',  schema: MessageLabelsSchema,          restore: (id, value) => writeStorage(`messageLabels:${id}`, value) },
+  {
+    filename: 'messageLabels.json',
+    schema: MessageLabelsSchema,
+    restore: async (id, value: Record<string, string[]>, previousLabelKeywords) => {
+      const labels = await loadLabels(id);
+      const labelsById = new Map(labels.map((label) => [label.id, label]));
+      const provider = getMailProviderForAccount(id);
+
+      const desiredByKeyword = new Map<string, Set<string>>();
+      for (const [messageId, labelIds] of Object.entries(value)) {
+        for (const labelId of labelIds) {
+          const label = labelsById.get(labelId);
+          if (!label) continue;
+          const keyword = labelKeyword(label);
+          const desiredIds = desiredByKeyword.get(keyword) ?? new Set<string>();
+          desiredIds.add(messageId);
+          desiredByKeyword.set(keyword, desiredIds);
+        }
+      }
+
+      const deltas = new Map<string, { add: Set<string>; remove: Set<string> }>();
+      const deltaFor = (messageId: string) => {
+        let delta = deltas.get(messageId);
+        if (!delta) {
+          delta = { add: new Set<string>(), remove: new Set<string>() };
+          deltas.set(messageId, delta);
+        }
+        return delta;
+      };
+
+      const managedKeywords = new Set([...previousLabelKeywords, ...labels.map(labelKeyword)]);
+      for (const keyword of managedKeywords) {
+        const currentIds = new Set(await provider.getMessageIdsByKeyword(id, keyword));
+        const desiredIds = desiredByKeyword.get(keyword);
+
+        for (const messageId of currentIds) {
+          if (!desiredIds?.has(messageId)) {
+            deltaFor(messageId).remove.add(keyword);
+          }
+        }
+        for (const messageId of desiredIds ?? []) {
+          if (!currentIds.has(messageId)) {
+            deltaFor(messageId).add.add(keyword);
+          }
+        }
+      }
+
+      for (const [messageId, delta] of deltas) {
+        const add = [...delta.add];
+        const remove = [...delta.remove];
+        if (add.length === 0 && remove.length === 0) {
+          continue;
+        }
+        try {
+          await provider.updateMessageKeywords(id, messageId, { add, remove });
+        } catch (error) {
+          if (isNotFoundError(error, messageId)) {
+            continue;
+          }
+          throw error;
+        }
+      }
+    },
+  },
   {
     filename: 'settings.json',
     schema: SettingsSchema,
@@ -128,8 +197,21 @@ export async function GET() {
 
   try {
     const contacts      = await readStorage<unknown[]>(`contacts:${session.accountId}`, []);
-    const labels        = await readStorage<unknown[]>(`labels:${session.accountId}`, []);
-    const messageLabels = await readStorage<Record<string, string[]>>(`messageLabels:${session.accountId}`, {});
+    const labels        = await loadLabels(session.accountId);
+    const provider      = getMailProviderForAccount(session.accountId);
+    await ensureLegacyMessageLabelsMigrated(session.accountId, provider);
+    const messageLabels: Record<string, string[]> = {};
+    for (const label of labels) {
+      const keyword = labelKeyword(label);
+      const ids = await provider.getMessageIdsByKeyword(session.accountId, keyword);
+      for (const messageId of ids) {
+        const assigned = messageLabels[messageId] ?? [];
+        if (!assigned.includes(label.id)) {
+          assigned.push(label.id);
+        }
+        messageLabels[messageId] = assigned;
+      }
+    }
     const settings      = await getAccountSettings(session.accountId);
     const emailTemplates = await readStorage<unknown[]>(`emailTemplates:${session.accountId}`, []);
     const contactGroups = await readStorage<unknown[]>(`contactGroups:${session.accountId}`, []);
@@ -245,7 +327,10 @@ export async function POST(request: NextRequest) {
     // ── Restore each slot with Zod validation ────────────────────────────────
     // Reads and validates every slot before the first write, so a zip bomb
     // rejected half-way cannot leave the account with partially restored data.
-    const pendingWrites: Array<{ filename: string; restore: () => Promise<void> }> = [];
+    const pendingWrites: Array<{
+      filename: string;
+      restore: (previousLabelKeywords: readonly string[]) => Promise<void>;
+    }> = [];
     const errors: string[] = [];
 
     for (const slot of RESTORE_SLOTS) {
@@ -256,7 +341,8 @@ export async function POST(request: NextRequest) {
         const validated = slot.schema.parse(JSON.parse(content.toString('utf8')));
         pendingWrites.push({
           filename: slot.filename,
-          restore: () => slot.restore(session.accountId, validated),
+          restore: (previousLabelKeywords) =>
+            slot.restore(session.accountId, validated, previousLabelKeywords),
         });
       } catch (err) {
         // Log detail server-side, return generic message to client.
@@ -269,10 +355,26 @@ export async function POST(request: NextRequest) {
       }
     }
 
+    let previousLabelKeywords: string[] = [];
+    if (pendingWrites.some((write) => write.filename === 'messageLabels.json')) {
+      try {
+        const provider = getMailProviderForAccount(session.accountId);
+        await ensureLegacyMessageLabelsMigrated(session.accountId, provider);
+        previousLabelKeywords = (await loadLabels(session.accountId)).map(labelKeyword);
+      } catch (error) {
+        logger.error('[Restore] Failed to prepare label restore', {
+          accountId: session.accountId,
+          error: String(error),
+        });
+        return NextResponse.json({ error: 'Failed to prepare message labels for restore' }, { status: 502 });
+      }
+    }
+
     let restoredCount = 0;
+    let messageLabelsError = false;
     for (const write of pendingWrites) {
       try {
-        await write.restore();
+        await write.restore(previousLabelKeywords);
         restoredCount++;
       } catch (err) {
         logger.error('[Restore] Failed to restore slot', {
@@ -281,7 +383,17 @@ export async function POST(request: NextRequest) {
           error: String(err),
         });
         errors.push(`Failed to restore ${write.filename}`);
+        if (write.filename === 'messageLabels.json') {
+          messageLabelsError = true;
+        }
       }
+    }
+
+    if (messageLabelsError) {
+      return NextResponse.json(
+        { error: 'Failed to apply message labels to JMAP', errors },
+        { status: 502 },
+      );
     }
 
     return NextResponse.json({

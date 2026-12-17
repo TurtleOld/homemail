@@ -3,6 +3,8 @@ import { z } from 'zod';
 import { getSession } from '@/lib/session';
 import { getMailProviderForAccount } from '@/lib/get-provider';
 import { FilterQueryParser, resolveQuerySearch } from '@/lib/filter-parser';
+import { hasTagsCondition, loadLabels, resolveLabelSearchFilter } from '@/lib/label-store';
+import { waitForLegacyMessageLabelsMigration } from '@/lib/label-migration';
 import { oauthReauthorizationResponse } from '@/lib/mail-route-errors';
 import type { FilterGroup, MessageFilter } from '@/lib/types';
 
@@ -49,10 +51,18 @@ export async function GET(request: NextRequest) {
 
     const provider =
       getMailProviderForAccount(session.accountId);
+    let resolvedMessageFilter = search.messageFilter;
+    if (hasTagsCondition(resolvedMessageFilter?.filterGroup)) {
+      await waitForLegacyMessageLabelsMigration(session.accountId, provider);
+      resolvedMessageFilter = resolveLabelSearchFilter(
+        resolvedMessageFilter,
+        await loadLabels(session.accountId),
+      );
+    }
 
     const ids = await provider.getMessageIds(session.accountId, params.folderId, {
       q: search.q,
-      messageFilter: search.messageFilter,
+      messageFilter: resolvedMessageFilter,
     });
 
     return NextResponse.json({ ids, total: ids.length });

@@ -1,16 +1,50 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import { getSession } from '@/lib/session';
-import { readStorage, writeStorage, withStorageLock } from '@/lib/storage';
+import { getMailProviderForAccount } from '@/lib/get-provider';
+import {
+  labelKeyword,
+  loadLabels,
+  removeInactiveLabelKeywords,
+  withLabelMutationLock,
+} from '@/lib/label-store';
+import {
+  clearLabelSuppression,
+  confirmLabelSuppression,
+  isConfirmedJmapRejection,
+  leavePendingSuppressionForReconciliation,
+  migrateLegacyMessageLabels,
+  rollbackLabelSuppression,
+  suppressLegacyLabelsForMessage,
+} from '@/lib/label-migration';
+import { oauthReauthorizationResponse } from '@/lib/mail-route-errors';
 
-const updateLabelsSchema = z.object({
-  labelIds: z.array(z.string()),
-});
+const updateLabelsSchema = z
+  .object({
+    labelIds: z.array(z.string()).optional(),
+    addLabelIds: z.array(z.string()).optional(),
+    removeLabelIds: z.array(z.string()).optional(),
+  })
+  .refine(
+    (data) =>
+      data.labelIds !== undefined ||
+      data.addLabelIds !== undefined ||
+      data.removeLabelIds !== undefined,
+    { message: 'labelIds or addLabelIds/removeLabelIds is required' },
+  )
+  .refine(
+    (data) =>
+      data.labelIds === undefined ||
+      (data.addLabelIds === undefined && data.removeLabelIds === undefined),
+    { message: 'labelIds cannot be combined with addLabelIds/removeLabelIds' },
+  );
 
 export async function POST(
   request: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
+  let accountId: string | null = null;
+  let messageId: string | null = null;
   try {
     const session = await getSession();
 
@@ -18,22 +52,117 @@ export async function POST(
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
 
+    accountId = session.accountId;
     const { id } = await params;
+    messageId = id;
     const body = await request.json();
     const data = updateLabelsSchema.parse(body);
+    const provider = getMailProviderForAccount(session.accountId);
+    const suppressedLabelIds = new Set<string>();
+    const initialLabels = await loadLabels(session.accountId);
 
-    const key = `messageLabels:${session.accountId}`;
+    if (data.removeLabelIds && data.removeLabelIds.length > 0) {
+      const wanted = new Set(data.removeLabelIds);
+      const ids = initialLabels
+        .filter((label) => wanted.has(label.id))
+        .map((label) => label.id);
+      if (ids.length > 0) {
+        await suppressLegacyLabelsForMessage(session.accountId, id, ids);
+        ids.forEach((labelId) => suppressedLabelIds.add(labelId));
+      }
+    }
+    if (data.labelIds !== undefined) {
+      const selected = new Set(data.labelIds);
+      const unselected = initialLabels
+        .filter((label) => !selected.has(label.id))
+        .map((label) => label.id);
+      if (unselected.length > 0) {
+        await suppressLegacyLabelsForMessage(session.accountId, id, unselected);
+        unselected.forEach((labelId) => suppressedLabelIds.add(labelId));
+      }
+    }
 
-    return await withStorageLock(key, async () => {
-      const messageLabels = await readStorage<Record<string, string[]>>(key, {});
+    await migrateLegacyMessageLabels(session.accountId, provider);
+    await withLabelMutationLock(session.accountId, async () => {
+      const labels = await loadLabels(session.accountId);
+      const labelsById = new Map(labels.map((label) => [label.id, label]));
+      let addIds: string[];
+      let removeIds: string[];
 
-      messageLabels[id] = data.labelIds;
+      if (data.labelIds !== undefined) {
+        const selected = new Set(data.labelIds);
+        addIds = labels.filter((label) => selected.has(label.id)).map((label) => label.id);
+        removeIds = labels.filter((label) => !selected.has(label.id)).map((label) => label.id);
+      } else {
+        addIds = (data.addLabelIds ?? []).filter((labelId) => labelsById.has(labelId));
+        removeIds = (data.removeLabelIds ?? []).filter((labelId) => labelsById.has(labelId));
+      }
 
-      await writeStorage(key, messageLabels);
+      const newSuppressions = removeIds.filter(
+        (labelId) => !suppressedLabelIds.has(labelId),
+      );
+      if (newSuppressions.length > 0) {
+        await suppressLegacyLabelsForMessage(session.accountId, id, newSuppressions);
+        newSuppressions.forEach((labelId) => suppressedLabelIds.add(labelId));
+      }
 
-      return NextResponse.json({ success: true });
+      const keywordsFor = (labelIds: string[]) =>
+        Array.from(
+          new Set(
+            labelIds
+              .map((labelId) => labelsById.get(labelId))
+              .filter((label): label is NonNullable<typeof label> => Boolean(label))
+              .map((label) => labelKeyword(label)),
+          ),
+        );
+      const add = keywordsFor(addIds);
+      const addSet = new Set(add);
+      const remove = keywordsFor(removeIds).filter((keyword) => !addSet.has(keyword));
+      const suppressedIds = [...suppressedLabelIds];
+
+      if (add.length === 0 && remove.length === 0) {
+        if (suppressedIds.length > 0) {
+          await rollbackLabelSuppression(session.accountId, id, suppressedIds);
+        }
+        return;
+      }
+
+      try {
+        await provider.updateMessageKeywords(session.accountId, id, { add, remove });
+      } catch (error) {
+        if (suppressedIds.length > 0) {
+          if (isConfirmedJmapRejection(error)) {
+            await rollbackLabelSuppression(session.accountId, id, suppressedIds);
+          } else {
+            leavePendingSuppressionForReconciliation(session.accountId, id);
+          }
+        }
+        throw error;
+      }
+
+      if (suppressedIds.length > 0) {
+        await confirmLabelSuppression(session.accountId, id, suppressedIds);
+      }
+      if (addIds.length > 0) {
+        await clearLabelSuppression(session.accountId, id, addIds);
+      }
+      await removeInactiveLabelKeywords(session.accountId, provider, id, add);
     });
+
+    return NextResponse.json({ success: true });
   } catch (error) {
+    const reauthorization = oauthReauthorizationResponse(error);
+    if (reauthorization) {
+      if (accountId && messageId) {
+        leavePendingSuppressionForReconciliation(accountId, messageId);
+      }
+      return reauthorization;
+    }
+
+    if (accountId && messageId) {
+      leavePendingSuppressionForReconciliation(accountId, messageId);
+    }
+
     if (error instanceof z.ZodError) {
       return NextResponse.json({ error: 'Invalid input', details: error.issues }, { status: 400 });
     }

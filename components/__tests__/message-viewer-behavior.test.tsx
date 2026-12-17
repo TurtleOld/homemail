@@ -110,6 +110,49 @@ describe('MessageViewer behaviour', () => {
     ).toEqual(['label-1']);
   });
 
+  it('sends a point label removal so labels added elsewhere are preserved', async () => {
+    const message = detail({ labels: ['label-1', 'label-2'] });
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    queryClient.setQueryData(['message', 'msg-1'], message);
+    const fetchMock = vi.fn(async (url: string, _init?: RequestInit) => {
+      if (String(url).endsWith('/api/mail/labels')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [
+            {
+              id: 'label-1',
+              name: 'Work',
+              color: '#112233',
+              createdAt: new Date(),
+              updatedAt: new Date(),
+            },
+          ],
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ success: true }) };
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    renderViewer(<MessageViewer message={message} />, queryClient);
+
+    expect(await screen.findByText('Work')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'removeLabel' }));
+
+    await waitFor(() => {
+      expect(
+        queryClient.getQueryData<MessageDetail>(['message', 'msg-1'])?.labels,
+      ).toEqual(['label-2']);
+    });
+    const labelCall = fetchMock.mock.calls.find(([url]) =>
+      String(url).endsWith('/api/mail/messages/msg-1/labels'),
+    );
+    expect(labelCall).toBeDefined();
+    expect(JSON.parse(String(labelCall![1]?.body))).toEqual({
+      removeLabelIds: ['label-1'],
+    });
+  });
+
   it('reports a failed flag mutation instead of applying the optimistic star', async () => {
     const onStar = vi.fn();
     vi.stubGlobal(

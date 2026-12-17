@@ -2,6 +2,17 @@ import type { AutoSortRule, MessageListItem, MessageDetail, FilterGroup, FilterC
 import type { MailProvider } from '@/providers/mail-provider';
 import { findArchiveFolder } from './archive-folder';
 import { OAuthReauthorizationRequiredError } from '@/lib/oauth-errors';
+import { labelKeywordFromTagValue } from './label-keywords';
+import { clearLabelSuppression } from './label-migration';
+import {
+  hasTagsCondition,
+  labelKeyword,
+  loadLabels,
+  removeInactiveLabelKeywords,
+  resolveLabelFilterGroup,
+  resolveLabelKeywordValue,
+  withLabelMutationLock,
+} from './label-store';
 
 function isValidFilterGroup(group: FilterGroup | undefined | null): group is FilterGroup {
   if (!group) return false;
@@ -38,6 +49,15 @@ export async function checkMessageMatchesRule(
     return false;
   }
 
+  let conditions = rule.conditions;
+  if (hasTagsCondition(conditions)) {
+    try {
+      conditions = resolveLabelFilterGroup(conditions, await loadLabels(accountId));
+    } catch (error) {
+      console.error('[apply-auto-sort-rules] Failed to load label metadata:', error);
+    }
+  }
+
   let messageToCheck: MessageListItem | MessageDetail = message;
 
   if (!('body' in message) && needsMessageDetail(rule.conditions)) {
@@ -69,7 +89,7 @@ export async function checkMessageMatchesRule(
     }
   }
 
-  return checkMessageMatchesFilterGroup(messageToCheck, rule.conditions, provider, accountId, folderId);
+  return checkMessageMatchesFilterGroup(messageToCheck, conditions, provider, accountId, folderId);
 }
 
 async function checkMessageMatchesFilterGroup(
@@ -203,6 +223,33 @@ async function checkMessageMatchesCondition(
         }
       }
       return false;
+    case 'tags': {
+      const keywords = message.keywords ?? {};
+      const active = new Set(
+        Object.entries(keywords)
+          .filter(([, enabled]) => enabled === true)
+          .map(([keyword]) => keyword.toLowerCase()),
+      );
+      const values = (Array.isArray(value) ? value : [String(value)])
+        .flatMap((entry) => String(entry).split(','))
+        .map((entry) => entry.trim())
+        .filter(Boolean)
+        .map((entry) => labelKeywordFromTagValue(entry).toLowerCase())
+        .filter((keyword) => keyword.startsWith('$label_'));
+      if (values.length === 0) {
+        return false;
+      }
+      if (active.size === 0) {
+        return operator === 'notIn';
+      }
+      if (operator === 'notIn') {
+        return values.every((keyword) => !active.has(keyword));
+      }
+      if (operator === 'in' || operator === 'equals' || operator === 'contains') {
+        return values.some((keyword) => active.has(keyword));
+      }
+      return false;
+    }
     default:
       return false;
   }
@@ -371,8 +418,40 @@ export async function applyRuleActions(
         case 'markImportant':
           await provider.updateMessageFlags(accountId, messageId, { important: true });
           break;
-        case 'label':
+        case 'label': {
+          const labelIds = action.payload?.labelIds ?? [];
+          if (labelIds.length === 0) {
+            break;
+          }
+          await withLabelMutationLock(accountId, async () => {
+            const labels = await loadLabels(accountId);
+            const keywords = Array.from(
+              new Set(
+                labelIds
+                  .map((labelId) => resolveLabelKeywordValue(labelId, labels))
+                  .filter((keyword) => keyword.startsWith('$label_')),
+              ),
+            );
+            if (keywords.length === 0) {
+              return;
+            }
+            const assignedLabelIds = labels
+              .filter((label) =>
+                labelIds.some(
+                  (value) =>
+                    value === label.id ||
+                    resolveLabelKeywordValue(value, labels) === labelKeyword(label),
+                ),
+              )
+              .map((label) => label.id);
+            await provider.updateMessageKeywords(accountId, messageId, { add: keywords });
+            if (assignedLabelIds.length > 0) {
+              await clearLabelSuppression(accountId, messageId, assignedLabelIds);
+            }
+            await removeInactiveLabelKeywords(accountId, provider, messageId, keywords);
+          });
           break;
+        }
         case 'autoArchive': {
           const message = await provider.getMessage(accountId, messageId);
           if (message) {

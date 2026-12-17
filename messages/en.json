@@ -552,7 +552,8 @@
         "bcc": "Bcc",
         "subject": "Subject",
         "body": "Message body",
-        "size": "Size"
+        "size": "Size",
+        "tags": "Label"
       },
       "operator": {
         "contains": "contains",
@@ -563,9 +564,12 @@
         "gt": "greater than",
         "gte": "at least",
         "lt": "less than",
-        "lte": "at most"
+        "lte": "at most",
+        "in": "is one of",
+        "notIn": "is none of"
       },
       "valuePlaceholder": "E.g.: amazon.com",
+      "tagsPlaceholder": "Label names separated by commas",
       "sizePlaceholder": "Size in bytes",
       "addCondition": "Add condition",
       "checkMatches": "Check matches",

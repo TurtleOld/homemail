@@ -21,11 +21,12 @@ interface AutoSortRuleEditorProps {
 }
 
 // The practical field/operator subset actually used by saved rules and
-// correctly handled by every matching path (daemon + Sieve accelerator).
-// Fields like date/tags/folder/messageId/attachment/filename/status exist in
+// correctly handled by the JS matching engine.
+// Fields like date/folder/messageId/attachment/filename/status exist in
 // FilterField but aren't exposed here — see ADR 0011.
-const TEXT_FIELDS: FilterField[] = ['from', 'to', 'cc', 'bcc', 'subject', 'body'];
+const TEXT_FIELDS: FilterField[] = ['from', 'to', 'cc', 'bcc', 'subject', 'body', 'tags'];
 const TEXT_OPERATORS: FilterOperator[] = ['contains', 'equals', 'startsWith', 'endsWith', 'matches'];
+const TAG_OPERATORS: FilterOperator[] = ['contains', 'equals', 'in', 'notIn'];
 const SIZE_OPERATORS: FilterOperator[] = ['gt', 'gte', 'lt', 'lte', 'equals'];
 
 type UiCondition = {
@@ -60,24 +61,48 @@ function conditionsFromFilterGroup(group: FilterGroup | undefined): { logic: 'AN
   };
 }
 
+function parseTagValues(value: string): string[] {
+  return value
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+}
+
 function conditionsToFilterGroup(logic: 'AND' | 'OR', conditions: UiCondition[]): FilterGroup | null {
+  if (conditions.some((c) => c.field === 'tags' && parseTagValues(c.value).length === 0)) {
+    return null;
+  }
   const valid = conditions.filter((c) => c.value.trim().length > 0);
   if (valid.length === 0) {
     return null;
   }
   return {
     logic,
-    conditions: valid.map((c): FilterCondition => ({
-      field: c.field,
-      operator: c.operator,
-      value: c.field === 'size' ? Number(c.value) || 0 : c.value.trim(),
-      caseSensitive: false,
-    })),
+    conditions: valid.map((c): FilterCondition => {
+      let value: FilterCondition['value'] = c.value.trim();
+      if (c.field === 'size') {
+        value = Number(c.value) || 0;
+      } else if (c.field === 'tags') {
+        const tagValues = parseTagValues(c.value);
+        value =
+          c.operator === 'in' || c.operator === 'notIn' || tagValues.length > 1
+            ? tagValues
+            : (tagValues[0] ?? '');
+      }
+      return {
+        field: c.field,
+        operator: c.operator,
+        value,
+        caseSensitive: false,
+      };
+    }),
   };
 }
 
 function operatorsForField(field: FilterField): FilterOperator[] {
-  return field === 'size' ? SIZE_OPERATORS : TEXT_OPERATORS;
+  if (field === 'size') return SIZE_OPERATORS;
+  if (field === 'tags') return TAG_OPERATORS;
+  return TEXT_OPERATORS;
 }
 
 export function AutoSortRuleEditor({
@@ -310,7 +335,13 @@ export function AutoSortRuleEditor({
                 <Input
                   value={condition.value}
                   onChange={(e) => handleConditionChange(condition.key, { value: e.target.value })}
-                  placeholder={condition.field === 'size' ? t('sizePlaceholder') : t('valuePlaceholder')}
+                  placeholder={
+                    condition.field === 'size'
+                      ? t('sizePlaceholder')
+                      : condition.field === 'tags'
+                        ? t('tagsPlaceholder')
+                        : t('valuePlaceholder')
+                  }
                   type={condition.field === 'size' ? 'number' : 'text'}
                   className="flex-1"
                 />
