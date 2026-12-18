@@ -175,6 +175,7 @@ describe('auto-sort daemon account discovery', () => {
 
     expect(deleteSieveScript).toHaveBeenCalledWith('legacy-script', 'first@example.test', {
       state: 'state-1',
+      isActive: true,
     });
     expect(deleteSieveScript.mock.invocationCallOrder[0]).toBeLessThan(
       mocks.subscribeToUpdates.mock.invocationCallOrder[0]

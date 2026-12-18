@@ -14,6 +14,8 @@ import type {
   SavedDraft,
   SieveScript,
   MailboxQuota,
+  VacationResponse,
+  VacationResponseUpdate,
 } from '@/lib/types';
 
 /** A draft with attachment content decoded, as a provider stores it. */
@@ -45,6 +47,14 @@ export class SendUnknownError extends Error {
   constructor(message: string, options?: ErrorOptions) {
     super(message, options);
     this.name = 'SendUnknownError';
+  }
+}
+
+/** Raised when a Sieve script write was rejected because the script state changed. */
+export class SieveStateMismatchError extends Error {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = 'SieveStateMismatchError';
   }
 }
 
@@ -181,13 +191,22 @@ export interface MailProvider {
     name: string | null;
     content: string;
     activate?: boolean;
+    ifInState?: string;
   }): Promise<{ id: string; blobId: string }>;
   deleteSieveScript?(
     id: string,
     accountId: string,
-    options?: { state?: string }
+    options?: { state?: string; isActive?: boolean }
   ): Promise<void>;
   validateSieveScript?(content: string, accountId: string): Promise<{ valid: boolean; error?: string }>;
+  /** Reads the account's native JMAP VacationResponse singleton. */
+  getVacationResponse?(accountId: string): Promise<VacationResponse>;
+  /** Updates the account's native JMAP VacationResponse singleton. */
+  setVacationResponse?(
+    accountId: string,
+    updates: VacationResponseUpdate,
+    options?: { ifInState?: string }
+  ): Promise<void>;
   /** Imports a raw RFC 822 message into the account's mail store. */
   importMessage?(accountId: string, message: ImportMessageInput): Promise<string>;
   /** Synchronises account aliases with the server identities. */

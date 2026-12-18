@@ -373,11 +373,10 @@ export async function cleanupLegacyAutoSortSieve(
   }
 
   try {
-    if (state) {
-      await provider.deleteSieveScript(active.id, accountId, { state });
-    } else {
-      await provider.deleteSieveScript(active.id, accountId);
-    }
+    await provider.deleteSieveScript(active.id, accountId, {
+      ...(state ? { state } : {}),
+      isActive: active.isActive,
+    });
   } catch (error) {
     if (error instanceof UnsupportedCapabilityError) {
       return 'unsupported';

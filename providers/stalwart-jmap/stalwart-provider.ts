@@ -23,6 +23,8 @@ import type {
   OutgoingAttachment,
   SavedDraft,
   MailboxQuota,
+  VacationResponse,
+  VacationResponseUpdate,
 } from '@/lib/types';
 import { selectMailboxQuota } from '@/lib/quota';
 import { draftAttachmentsFromMessage } from '@/lib/draft-attachments';
@@ -37,6 +39,7 @@ import {
 } from './jmap-client';
 import {
   JMAP_SIEVE_CAPABILITY,
+  JMAP_VACATION_RESPONSE_CAPABILITY,
   UnsupportedCapabilityError,
   checkDelayedSubmission,
   resolveJmapCapabilities,
@@ -3926,6 +3929,58 @@ export class StalwartJMAPProvider implements MailProvider {
     return checkDelayedSubmission(await this.getCapabilities(accountId), delaySeconds);
   }
 
+  // ── VacationResponse (RFC 8621 section 7) ─────────────────────────────────
+
+  private assertVacationResponseSupported(session: unknown, accountId: string): void {
+    if (!resolveJmapCapabilities(session, accountId).vacationResponse) {
+      throw new UnsupportedCapabilityError(
+        JMAP_VACATION_RESPONSE_CAPABILITY,
+        'Auto-reply is not supported by this account'
+      );
+    }
+  }
+
+  /**
+   * Reads the account's native auto-reply state.
+   *
+   * Args:
+   *   accountId: Account whose VacationResponse is read.
+   *
+   * Returns:
+   *   The VacationResponse singleton reported by the server.
+   */
+  async getVacationResponse(accountId: string): Promise<VacationResponse> {
+    const client = await this.getClient(accountId);
+    const session = await client.getSession();
+    const actualAccountId = resolveActualAccountId(session, accountId);
+    this.assertVacationResponseSupported(session, actualAccountId);
+    return client.getVacationResponse(actualAccountId);
+  }
+
+  /**
+   * Updates the account's native auto-reply state.
+   *
+   * Args:
+   *   accountId: Account whose VacationResponse is written.
+   *   updates: Properties to change on the singleton.
+   *   options: Optional conditional write guard for the Sieve script state.
+   */
+  async setVacationResponse(
+    accountId: string,
+    updates: VacationResponseUpdate,
+    options?: { ifInState?: string }
+  ): Promise<void> {
+    const client = await this.getClient(accountId);
+    const session = await client.getSession();
+    const actualAccountId = resolveActualAccountId(session, accountId);
+    this.assertVacationResponseSupported(session, actualAccountId);
+    if (options?.ifInState !== undefined) {
+      await client.setVacationResponse(actualAccountId, updates, options);
+    } else {
+      await client.setVacationResponse(actualAccountId, updates);
+    }
+  }
+
   // ── Sieve script management (RFC 9661) ────────────────────────────────────
 
   private assertSieveSupported(session: unknown, accountId: string): void {
@@ -4021,6 +4076,7 @@ export class StalwartJMAPProvider implements MailProvider {
     name: string | null;
     content: string;
     activate?: boolean;
+    ifInState?: string;
   }): Promise<{ id: string; blobId: string }> {
     const client = await this.getClient(params.accountId);
     const session = await client.getSession();
@@ -4035,13 +4091,13 @@ export class StalwartJMAPProvider implements MailProvider {
   async deleteSieveScript(
     id: string,
     accountId: string,
-    options: { state?: string } = {}
+    options: { state?: string; isActive?: boolean } = {}
   ): Promise<void> {
     const client = await this.getClient(accountId);
     const session = await client.getSession();
     const actualAccountId = resolveActualAccountId(session, accountId);
     this.assertSieveSupported(session, actualAccountId);
-    return options.state
+    return options.state !== undefined || options.isActive !== undefined
       ? client.deleteSieveScript(id, actualAccountId, options)
       : client.deleteSieveScript(id, actualAccountId);
   }

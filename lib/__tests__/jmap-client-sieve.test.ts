@@ -192,7 +192,10 @@ describe('JMAPClient SieveScript/set destroy', () => {
         methodResponses: [['SieveScript/set', { destroyed: ['script-active'] }, '0']],
       });
 
-    await client.deleteSieveScript('script-active', 'account-1', { state: 'script-state-1' });
+    await client.deleteSieveScript('script-active', 'account-1', {
+      state: 'script-state-1',
+      isActive: true,
+    });
 
     expect(requestWithUsing).toHaveBeenCalledTimes(2);
     expect(requestWithUsing.mock.calls[0][0]).toEqual([
@@ -219,6 +222,34 @@ describe('JMAPClient SieveScript/set destroy', () => {
     ]);
   });
 
+  it('destroys an inactive script with caller state without deactivating the active script', async () => {
+    const client = sieveClient();
+    const requestWithUsing = vi.spyOn(client, 'requestWithUsing').mockResolvedValue({
+      methodResponses: [['SieveScript/set', { destroyed: ['script-inactive'] }, '0']],
+    });
+
+    await client.deleteSieveScript('script-inactive', 'account-1', {
+      state: 'script-state-1',
+      isActive: false,
+    });
+
+    expect(requestWithUsing).toHaveBeenCalledTimes(1);
+    expect(requestWithUsing.mock.calls[0][0]).toEqual([
+      [
+        'SieveScript/set',
+        {
+          accountId: 'account-1',
+          ifInState: 'script-state-1',
+          destroy: ['script-inactive'],
+        },
+        '0',
+      ],
+    ]);
+    expect(JSON.stringify(requestWithUsing.mock.calls)).not.toContain(
+      'onSuccessDeactivateScript'
+    );
+  });
+
   it('does not destroy when another script becomes active before the destroy step', async () => {
     const client = sieveClient();
     const requestWithUsing = vi
@@ -243,7 +274,10 @@ describe('JMAPClient SieveScript/set destroy', () => {
       });
 
     await expect(
-      client.deleteSieveScript('script-active', 'account-1', { state: 'script-state-1' })
+      client.deleteSieveScript('script-active', 'account-1', {
+        state: 'script-state-1',
+        isActive: true,
+      })
     ).rejects.toThrow(/stateMismatch/);
     expect(requestWithUsing.mock.calls[1][0]).toEqual([
       [
@@ -291,5 +325,67 @@ describe('JMAPClient SieveScript/set destroy', () => {
     );
     expect(requestWithUsing).toHaveBeenCalledTimes(2);
     expect(JSON.stringify(requestWithUsing.mock.calls)).not.toContain('destroy');
+  });
+});
+
+describe('JMAPClient SieveScript/set write state', () => {
+  it('passes ifInState when saving a script', async () => {
+    const client = clientWithUploadedBlob('blob-1');
+    const requestWithUsing = vi.spyOn(client, 'requestWithUsing').mockResolvedValue({
+      methodResponses: [
+        [
+          'SieveScript/set',
+          { created: { script0: { id: 'script-1', blobId: 'blob-1' } } },
+          '0',
+        ],
+      ],
+    });
+
+    await client.setSieveScript({
+      accountId: 'account-1',
+      name: 'homemail-forwarding',
+      content: 'redirect "destination@example.test";',
+      activate: true,
+      ifInState: 'script-state-1',
+    });
+
+    expect(requestWithUsing.mock.calls[0][0]).toEqual([
+      [
+        'SieveScript/set',
+        {
+          accountId: 'account-1',
+          ifInState: 'script-state-1',
+          create: {
+            script0: { name: 'homemail-forwarding', blobId: 'blob-1' },
+          },
+          onSuccessActivateScript: '#script0',
+        },
+        '0',
+      ],
+    ]);
+  });
+
+  it('raises a state mismatch error when the script state changed', async () => {
+    const client = clientWithUploadedBlob('blob-1');
+    vi.spyOn(client, 'requestWithUsing').mockResolvedValue({
+      methodResponses: [
+        [
+          'error',
+          { type: 'stateMismatch', description: 'Sieve script state changed' },
+          '0',
+        ],
+      ],
+    });
+
+    await expect(
+      client.setSieveScript({
+        accountId: 'account-1',
+        existingId: 'script-1',
+        name: 'homemail-forwarding',
+        content: 'keep;',
+        activate: true,
+        ifInState: 'script-state-1',
+      })
+    ).rejects.toMatchObject({ name: 'SieveStateMismatchError' });
   });
 });

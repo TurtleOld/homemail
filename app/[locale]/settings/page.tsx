@@ -11,7 +11,8 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger } from 
 import { toast } from 'sonner';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { ArrowLeft, Mail, FolderPlus, Trash2, Sun, Moon, Filter, Plus, Edit2, Users, Layout, Globe, Clock, Forward, AtSign, Star, Shield, AlertTriangle, CheckCircle2, XCircle, Tag, Upload, FileText, Bell, BarChart3, Database, Archive, Accessibility, Keyboard, ChevronRight, ChevronDown, Rss, HelpCircle, Code2, RotateCcw } from 'lucide-react';
-import type { Folder, SavedFilter, AutoSortRule, SieveScript } from '@/lib/types';
+import type { Folder, SavedFilter, AutoSortRule, SieveScript, VacationResponse } from '@/lib/types';
+import type { ForwardingScriptRef, ForwardingState } from '@/lib/mail-forwarding';
 import { getLocalizedFolderName } from '@/lib/folder-name';
 import { compareFolders } from '@/lib/folder-order';
 import { buildFolderTree, type FolderNode } from '@/lib/folder-tree';
@@ -366,167 +367,347 @@ function SignatureTab({ initialSettings }: { readonly initialSettings: UserSetti
   );
 }
 
-function AutoReplyTab({ initialSettings }: { readonly initialSettings: UserSettings }) {
+
+function splitIsoToLocalInput(value: string | null): { date: string; time: string } {
+  if (!value) return { date: '', time: '' };
+  const parsed = new Date(value);
+  if (Number.isNaN(parsed.getTime())) return { date: '', time: '' };
+  const pad = (part: number) => String(part).padStart(2, '0');
+  return {
+    date: `${parsed.getFullYear()}-${pad(parsed.getMonth() + 1)}-${pad(parsed.getDate())}`,
+    time: `${pad(parsed.getHours())}:${pad(parsed.getMinutes())}`,
+  };
+}
+
+function combineLocalDateTime(date: string, time: string, fallbackTime: string): string | null {
+  if (!date) return null;
+  const parsed = new Date(`${date}T${time || fallbackTime}:00`);
+  return Number.isNaN(parsed.getTime()) ? null : parsed.toISOString();
+}
+
+type VacationQueryResult =
+  | { available: false }
+  | { available: true; response: VacationResponse };
+
+type VacationFormValues = {
+  enabled: boolean;
+  subject: string;
+  message: string;
+  scheduleEnabled: boolean;
+  startDate: string;
+  startTime: string;
+  endDate: string;
+  endTime: string;
+};
+
+type VacationSaveResult =
+  | { status: 'updated' }
+  | { status: 'conflict'; activeScript: ForwardingScriptRef | null }
+  | { status: 'state_mismatch' };
+
+type ForwardingQueryResult = { unavailable: true } | ForwardingState;
+
+type ForwardingSaveResult =
+  | { status: 'updated'; state: ForwardingState }
+  | { status: 'conflict'; activeScript: ForwardingScriptRef | null }
+  | { status: 'state_mismatch' };
+
+function vacationFormValuesFromResponse(response: VacationResponse): VacationFormValues {
+  const from = splitIsoToLocalInput(response.fromDate);
+  const to = splitIsoToLocalInput(response.toDate);
+  return {
+    enabled: response.isEnabled,
+    subject: response.subject ?? '',
+    message: response.textBody ?? '',
+    scheduleEnabled: Boolean(response.fromDate || response.toDate),
+    startDate: from.date,
+    startTime: from.time,
+    endDate: to.date,
+    endTime: to.time,
+  };
+}
+
+function AutoReplyForm({
+  response,
+  canSave,
+}: {
+  readonly response: VacationResponse;
+  readonly canSave: boolean;
+}) {
   const queryClient = useQueryClient();
   const t = useTranslations('settings.autoReply');
-  const signatureT = useTranslations('settings.signature');
   const common = useTranslations('common');
-  const [autoReplyEnabled, setAutoReplyEnabled] = useState(() => initialSettings.autoReply?.enabled || false);
-  const [autoReplySubject, setAutoReplySubject] = useState(() => initialSettings.autoReply?.subject || '');
-  const [autoReplyMessage, setAutoReplyMessage] = useState(() => initialSettings.autoReply?.message || '');
-  const [scheduleEnabled, setScheduleEnabled] = useState(() => initialSettings.autoReply?.schedule?.enabled || false);
-  const [startDate, setStartDate] = useState(() => initialSettings.autoReply?.schedule?.startDate || '');
-  const [endDate, setEndDate] = useState(() => initialSettings.autoReply?.schedule?.endDate || '');
-  const [startTime, setStartTime] = useState(() => initialSettings.autoReply?.schedule?.startTime || '');
-  const [endTime, setEndTime] = useState(() => initialSettings.autoReply?.schedule?.endTime || '');
+  const [draft, setDraft] = useState<Partial<VacationFormValues>>({});
+  const [conflictScript, setConflictScript] = useState<ForwardingScriptRef | null>(null);
+  const values = { ...vacationFormValuesFromResponse(response), ...draft };
+  const update = (patch: Partial<VacationFormValues>) => {
+    setDraft((current) => ({ ...current, ...patch }));
+  };
 
-  const saveMutation = useMutation({
-    mutationFn: () => saveSettings({
-      ...initialSettings,
-      autoReply: {
-        enabled: autoReplyEnabled,
-        subject: autoReplySubject,
-        message: autoReplyMessage,
-        schedule: {
-          enabled: scheduleEnabled,
-          startDate,
-          endDate,
-          startTime,
-          endTime,
-        },
-      },
-    }),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['settings'] });
-      toast.success(signatureT('saveSuccess'));
+  const saveMutation = useMutation<VacationSaveResult, Error, string | undefined>({
+    mutationFn: async (confirmSwitchActiveScriptId) => {
+      const payload = {
+        isEnabled: values.enabled,
+        subject: values.subject,
+        textBody: values.message,
+        fromDate: values.scheduleEnabled
+          ? combineLocalDateTime(values.startDate, values.startTime, '00:00')
+          : null,
+        toDate: values.scheduleEnabled
+          ? combineLocalDateTime(values.endDate, values.endTime, '23:59')
+          : null,
+        ...(confirmSwitchActiveScriptId ? { confirmSwitchActiveScriptId } : {}),
+      };
+      const res = await fetch('/api/mail/vacation', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      if (res.status === 409) {
+        const conflictBody = await res.json().catch(() => ({}));
+        if (conflictBody.code === 'state_mismatch') {
+          return { status: 'state_mismatch' };
+        }
+        return { status: 'conflict', activeScript: conflictBody.activeScript ?? null };
+      }
+      if (!res.ok) {
+        const errorBody = await res.json().catch(() => ({}));
+        throw new Error(errorBody.error || 'vacation_save_failed');
+      }
+      return { status: 'updated' };
+    },
+    onSuccess: async (result) => {
+      if (result.status === 'conflict') {
+        setConflictScript(result.activeScript);
+        return;
+      }
+      if (result.status === 'state_mismatch') {
+        setConflictScript(null);
+        toast.error(t('stateMismatch'));
+        await queryClient.invalidateQueries({ queryKey: ['vacation-response'] });
+        return;
+      }
+      setConflictScript(null);
+      setDraft({});
+      queryClient.invalidateQueries({ queryKey: ['vacation-response'] });
+      toast.success(t('saveSuccess'));
     },
     onError: () => {
-      toast.error(signatureT('saveError'));
+      toast.error(t('saveError'));
     },
   });
 
   const handleSave = () => {
-    saveMutation.mutate();
+    saveMutation.mutate(undefined);
   };
+  const inputsDisabled = saveMutation.isPending || !canSave;
+
+  return (
+    <div className="space-y-6">
+      <div className="space-y-4">
+        <div className="flex items-center gap-2">
+          <input
+            type="checkbox"
+            id="autoReplyEnabled"
+            checked={values.enabled}
+            onChange={(e) => update({ enabled: e.target.checked })}
+            disabled={inputsDisabled}
+            className="h-4 w-4 rounded border-gray-300"
+          />
+          <label htmlFor="autoReplyEnabled" className="text-sm font-medium">
+            {t('enable')}
+          </label>
+        </div>
+
+        {values.enabled && (
+          <div className="space-y-4 pl-6">
+            <div className="space-y-2">
+              <label htmlFor="autoReplySubject" className="text-sm font-medium">{t('subjectLabel')}</label>
+              <Input
+                id="autoReplySubject"
+                value={values.subject}
+                onChange={(e) => update({ subject: e.target.value })}
+                disabled={inputsDisabled}
+                placeholder={t('subjectPlaceholder')}
+              />
+              <p className="text-xs text-muted-foreground">
+                {t('subjectHelp')}
+              </p>
+            </div>
+
+            <div className="space-y-2">
+              <label htmlFor="autoReplyMessage" className="text-sm font-medium">{t('bodyLabel')}</label>
+              <textarea
+                id="autoReplyMessage"
+                value={values.message}
+                onChange={(e) => update({ message: e.target.value })}
+                disabled={inputsDisabled}
+                placeholder={t('bodyPlaceholder')}
+                className="min-h-[150px] w-full rounded-md border border-input bg-background px-3 py-2 text-sm"
+                rows={6}
+              />
+              <p className="text-xs text-muted-foreground">
+                {t('bodyHelp')}
+              </p>
+            </div>
+
+            <div className="space-y-4 pt-4 border-t">
+              <div className="flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  id="scheduleEnabled"
+                  checked={values.scheduleEnabled}
+                  onChange={(e) => update({ scheduleEnabled: e.target.checked })}
+                  disabled={inputsDisabled}
+                  className="h-4 w-4 rounded border-gray-300"
+                />
+                <label htmlFor="scheduleEnabled" className="text-sm font-medium">
+                  {t('schedule')}
+                </label>
+              </div>
+
+              {values.scheduleEnabled && (
+                <div className="space-y-4 pl-6">
+                  <div className="grid grid-cols-2 gap-4">
+                    <div className="space-y-2">
+                      <label htmlFor="startDate" className="text-sm font-medium">{t('startDate')}</label>
+                      <Input
+                        id="startDate"
+                        type="date"
+                        value={values.startDate}
+                        onChange={(e) => update({ startDate: e.target.value })}
+                        disabled={inputsDisabled}
+                      />
+                    </div>
+                    <div className="space-y-2">
+                      <label htmlFor="endDate" className="text-sm font-medium">{t('endDate')}</label>
+                      <Input
+                        id="endDate"
+                        type="date"
+                        value={values.endDate}
+                        onChange={(e) => update({ endDate: e.target.value })}
+                        disabled={inputsDisabled}
+                      />
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-2 gap-4">
+                    <div className="space-y-2">
+                      <label htmlFor="startTime" className="text-sm font-medium">{t('startTime')}</label>
+                      <Input
+                        id="startTime"
+                        type="time"
+                        value={values.startTime}
+                        onChange={(e) => update({ startTime: e.target.value })}
+                        disabled={inputsDisabled}
+                      />
+                    </div>
+                    <div className="space-y-2">
+                      <label htmlFor="endTime" className="text-sm font-medium">{t('endTime')}</label>
+                      <Input
+                        id="endTime"
+                        type="time"
+                        value={values.endTime}
+                        onChange={(e) => update({ endTime: e.target.value })}
+                        disabled={inputsDisabled}
+                      />
+                    </div>
+                  </div>
+                  <p className="text-xs text-muted-foreground">
+                    {t('scheduleHelp')}
+                  </p>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {conflictScript && (
+          <div
+            role="alert"
+            className="rounded-md border border-[hsl(var(--status-warning)/0.35)] bg-[hsl(var(--status-warning)/0.1)] p-4"
+          >
+            <div className="flex items-start gap-3">
+              <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0" />
+              <div className="space-y-3">
+                <div>
+                  <p className="font-medium">{t('conflictTitle')}</p>
+                  <p className="mt-1 text-sm text-muted-foreground">
+                    {t('conflictDescription', {
+                      name: conflictScript.name || t('unnamedScript'),
+                    })}
+                  </p>
+                </div>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => saveMutation.mutate(conflictScript.id)}
+                  disabled={saveMutation.isPending || !canSave}
+                >
+                  {t('conflictConfirm')}
+                </Button>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+      <div className="flex justify-end">
+        <Button onClick={handleSave} disabled={saveMutation.isPending || !canSave}>
+          {saveMutation.isPending ? common('saving') : common('save')}
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+function AutoReplyTab() {
+  const t = useTranslations('settings.autoReply');
+  const { data, isLoading, error, refetch, isFetchedAfterMount, isFetching } =
+    useQuery<VacationQueryResult>({
+    queryKey: ['vacation-response'],
+    staleTime: 0,
+    refetchOnMount: 'always',
+    queryFn: async () => {
+      const res = await fetch('/api/mail/vacation', { cache: 'no-store' });
+      if (res.status === 501) return { available: false };
+      if (!res.ok) throw new Error('vacation_load_failed');
+      return { available: true, response: await res.json() };
+    },
+  });
 
   return (
     <div className="space-y-6">
       <div>
         <h2 className="text-xl font-semibold mb-4">{t('heading')}</h2>
-        <div className="space-y-4">
-          <div className="flex items-center gap-2">
-            <input
-              type="checkbox"
-              id="autoReplyEnabled"
-              checked={autoReplyEnabled}
-              onChange={(e) => setAutoReplyEnabled(e.target.checked)}
-              className="h-4 w-4 rounded border-gray-300"
-            />
-            <label htmlFor="autoReplyEnabled" className="text-sm font-medium">
-              {t('enable')}
-            </label>
-          </div>
-
-          {autoReplyEnabled && (
-            <div className="space-y-4 pl-6">
-              <div className="space-y-2">
-                <label htmlFor="autoReplySubject" className="text-sm font-medium">{t('subjectLabel')}</label>
-                <Input
-                  id="autoReplySubject"
-                  value={autoReplySubject}
-                  onChange={(e) => setAutoReplySubject(e.target.value)}
-                  placeholder={t('subjectPlaceholder')}
-                />
-                <p className="text-xs text-muted-foreground">
-                  {t('subjectHelp')}
-                </p>
-              </div>
-
-              <div className="space-y-2">
-                <label htmlFor="autoReplyMessage" className="text-sm font-medium">{t('bodyLabel')}</label>
-                <textarea
-                  id="autoReplyMessage"
-                  value={autoReplyMessage}
-                  onChange={(e) => setAutoReplyMessage(e.target.value)}
-                  placeholder={t('bodyPlaceholder')}
-                  className="min-h-[150px] w-full rounded-md border border-input bg-background px-3 py-2 text-sm"
-                  rows={6}
-                />
-                <p className="text-xs text-muted-foreground">
-                  {t('bodyHelp')}
-                </p>
-              </div>
-
-              <div className="space-y-4 pt-4 border-t">
-                <div className="flex items-center gap-2">
-                  <input
-                    type="checkbox"
-                    id="scheduleEnabled"
-                    checked={scheduleEnabled}
-                    onChange={(e) => setScheduleEnabled(e.target.checked)}
-                    className="h-4 w-4 rounded border-gray-300"
-                  />
-                  <label htmlFor="scheduleEnabled" className="text-sm font-medium">
-                    {t('schedule')}
-                  </label>
-                </div>
-
-                {scheduleEnabled && (
-                  <div className="space-y-4 pl-6">
-                    <div className="grid grid-cols-2 gap-4">
-                      <div className="space-y-2">
-                        <label htmlFor="startDate" className="text-sm font-medium">{t('startDate')}</label>
-                        <Input
-                          id="startDate"
-                          type="date"
-                          value={startDate}
-                          onChange={(e) => setStartDate(e.target.value)}
-                        />
-                      </div>
-                      <div className="space-y-2">
-                        <label htmlFor="endDate" className="text-sm font-medium">{t('endDate')}</label>
-                        <Input
-                          id="endDate"
-                          type="date"
-                          value={endDate}
-                          onChange={(e) => setEndDate(e.target.value)}
-                        />
-                      </div>
-                    </div>
-                    <div className="grid grid-cols-2 gap-4">
-                      <div className="space-y-2">
-                        <label htmlFor="startTime" className="text-sm font-medium">{t('startTime')}</label>
-                        <Input
-                          id="startTime"
-                          type="time"
-                          value={startTime}
-                          onChange={(e) => setStartTime(e.target.value)}
-                        />
-                      </div>
-                      <div className="space-y-2">
-                        <label htmlFor="endTime" className="text-sm font-medium">{t('endTime')}</label>
-                        <Input
-                          id="endTime"
-                          type="time"
-                          value={endTime}
-                          onChange={(e) => setEndTime(e.target.value)}
-                        />
-                      </div>
-                    </div>
-                    <p className="text-xs text-muted-foreground">
-                      {t('scheduleHelp')}
-                    </p>
-                  </div>
-                )}
+        {isLoading && <SettingsSectionLoading label={t('loading')} />}
+        {!isLoading && error && (
+          <SettingsSectionError
+            title={t('loadError')}
+            description={t('loadErrorDescription')}
+            retryLabel={t('retry')}
+            onRetry={() => void refetch()}
+          />
+        )}
+        {!isLoading && data && !data.available && (
+          <div
+            role="status"
+            className="rounded-md border border-[hsl(var(--status-warning)/0.35)] bg-[hsl(var(--status-warning)/0.1)] p-4"
+          >
+            <div className="flex items-start gap-3">
+              <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0" />
+              <div>
+                <p className="font-medium">{t('unavailable')}</p>
+                <p className="mt-1 text-sm text-muted-foreground">{t('unavailableDescription')}</p>
               </div>
             </div>
-          )}
-        </div>
-      </div>
-      <div className="flex justify-end">
-        <Button onClick={handleSave} disabled={saveMutation.isPending}>
-          {saveMutation.isPending ? common('saving') : common('save')}
-        </Button>
+          </div>
+        )}
+        {!isLoading && data && data.available && (
+          <AutoReplyForm
+            response={data.response}
+            canSave={isFetchedAfterMount && !error && !isFetching}
+          />
+        )}
       </div>
     </div>
   );
@@ -1590,13 +1771,12 @@ function AdvancedTab({ initialSettings, section = 'mail' }: { readonly initialSe
   const t = useTranslations('settings.advanced');
   const languageT = useTranslations('settings.language');
   const common = useTranslations('common');
-  const [forwardingEnabled, setForwardingEnabled] = useState(() => initialSettings.forwarding?.enabled || false);
-  const [forwardingEmail, setForwardingEmail] = useState(() => initialSettings.forwarding?.email || '');
-  const [keepCopy, setKeepCopy] = useState(() => initialSettings.forwarding?.keepCopy ?? true);
   const [language, setLanguage] = useState<'ru' | 'en'>(() => initialSettings.locale?.language || 'ru');
   const [dateFormat, setDateFormat] = useState<'DD.MM.YYYY' | 'MM/DD/YYYY' | 'YYYY-MM-DD'>(() => initialSettings.locale?.dateFormat || 'DD.MM.YYYY');
   const [timeFormat, setTimeFormat] = useState<'24h' | '12h'>(() => initialSettings.locale?.timeFormat || '24h');
   const [timezone, setTimezone] = useState(() => initialSettings.locale?.timezone || Intl.DateTimeFormat().resolvedOptions().timeZone);
+  const [forwardingConflictScript, setForwardingConflictScript] =
+    useState<ForwardingScriptRef | null>(null);
 
   const timezones = useMemo(() => {
     return Intl.supportedValuesOf('timeZone');
@@ -1604,14 +1784,93 @@ function AdvancedTab({ initialSettings, section = 'mail' }: { readonly initialSe
 
   const prevLanguage = initialSettings.locale?.language || 'ru';
 
+  const forwardingQuery = useQuery<ForwardingQueryResult>({
+    queryKey: ['forwarding-state'],
+    enabled: section === 'mail',
+    staleTime: 0,
+    refetchOnMount: 'always',
+    queryFn: async () => {
+      const res = await fetch('/api/mail/forwarding', { cache: 'no-store' });
+      if (res.status === 501) return { unavailable: true };
+      if (!res.ok) throw new Error('forwarding_load_failed');
+      return res.json();
+    },
+  });
+
+  const serverForwarding =
+    forwardingQuery.data && !('unavailable' in forwardingQuery.data)
+      ? forwardingQuery.data
+      : null;
+  const serverForwardingValues = {
+    enabled: serverForwarding?.enabled ?? initialSettings.forwarding?.enabled ?? false,
+    email: serverForwarding?.email ?? initialSettings.forwarding?.email ?? '',
+    keepCopy: serverForwarding?.keepCopy ?? initialSettings.forwarding?.keepCopy ?? true,
+  };
+  const [forwardingDraft, setForwardingDraft] = useState<
+    Partial<typeof serverForwardingValues>
+  >({});
+  const forwardingValues = { ...serverForwardingValues, ...forwardingDraft };
+  const forwardingEnabled = forwardingValues.enabled;
+  const forwardingEmail = forwardingValues.email;
+  const keepCopy = forwardingValues.keepCopy;
+  const updateForwardingDraft = (
+    patch: Partial<typeof serverForwardingValues>
+  ) => {
+    setForwardingDraft((current) => ({ ...current, ...patch }));
+  };
+
+  const forwardingMutation = useMutation<ForwardingSaveResult, Error, string | undefined>({
+    mutationFn: async (confirmSwitchActiveScriptId) => {
+      const res = await fetch('/api/mail/forwarding', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          enabled: forwardingEnabled,
+          email: forwardingEnabled ? forwardingEmail.trim() : '',
+          keepCopy,
+          ...(confirmSwitchActiveScriptId
+            ? { confirmSwitchActiveScriptId }
+            : {}),
+        }),
+      });
+      if (res.status === 409) {
+        const conflictBody = await res.json().catch(() => ({}));
+        if (conflictBody.code === 'state_mismatch') {
+          return { status: 'state_mismatch' };
+        }
+        return { status: 'conflict', activeScript: conflictBody.activeScript ?? null };
+      }
+      if (!res.ok) {
+        const errorBody = await res.json().catch(() => ({}));
+        throw new Error(errorBody.error || 'forwarding_save_failed');
+      }
+      return { status: 'updated', state: await res.json() };
+    },
+    onSuccess: async (result) => {
+      if (result.status === 'conflict') {
+        setForwardingConflictScript(result.activeScript);
+        return;
+      }
+      if (result.status === 'state_mismatch') {
+        setForwardingConflictScript(null);
+        toast.error(t('forwardingStateMismatch'));
+        await queryClient.invalidateQueries({ queryKey: ['forwarding-state'] });
+        return;
+      }
+      setForwardingConflictScript(null);
+      setForwardingDraft({});
+      queryClient.setQueryData(['forwarding-state'], result.state);
+      queryClient.invalidateQueries({ queryKey: ['settings'] });
+      toast.success(t('saveSuccess'));
+    },
+    onError: () => {
+      toast.error(t('saveError'));
+    },
+  });
+
   const saveMutation = useMutation({
     mutationFn: () => saveSettings({
       ...initialSettings,
-      forwarding: {
-        enabled: forwardingEnabled,
-        email: forwardingEnabled ? forwardingEmail.trim() : '',
-        keepCopy,
-      },
       locale: {
         language,
         dateFormat,
@@ -1634,12 +1893,37 @@ function AdvancedTab({ initialSettings, section = 'mail' }: { readonly initialSe
   });
 
   const handleSave = () => {
-    if (section === 'mail' && forwardingEnabled && !forwardingEmail) {
-      toast.error(t('forwardingEmailRequired'));
+    if (section === 'mail') {
+      if (forwardingEnabled && !forwardingEmail.trim()) {
+        toast.error(t('forwardingEmailRequired'));
+        return;
+      }
+      forwardingMutation.mutate(undefined);
       return;
     }
     saveMutation.mutate();
   };
+
+  const forwardingUnavailable = Boolean(
+    section === 'mail' &&
+      forwardingQuery.data &&
+      'unavailable' in forwardingQuery.data
+  );
+  const isSaving =
+    section === 'mail' ? forwardingMutation.isPending : saveMutation.isPending;
+  const saveDisabled =
+    isSaving ||
+    (section === 'mail' &&
+      (forwardingQuery.isLoading ||
+        forwardingQuery.isFetching ||
+        !forwardingQuery.isFetchedAfterMount ||
+        Boolean(forwardingQuery.error) ||
+        forwardingUnavailable));
+  const forwardingInputsDisabled =
+    forwardingMutation.isPending ||
+    forwardingQuery.isFetching ||
+    !forwardingQuery.isFetchedAfterMount ||
+    Boolean(forwardingQuery.error);
 
 
   return (
@@ -1656,45 +1940,120 @@ function AdvancedTab({ initialSettings, section = 'mail' }: { readonly initialSe
               <h3 className="text-lg font-semibold">{t('forwardingHeading')}</h3>
             </div>
             <div className="space-y-4 pl-7">
-              <div className="flex items-center gap-2">
-                <input
-                  type="checkbox"
-                  id="forwardingEnabled"
-                  checked={forwardingEnabled}
-                  onChange={(e) => setForwardingEnabled(e.target.checked)}
-                  className="h-4 w-4 rounded border-gray-300"
-                />
-                <label htmlFor="forwardingEnabled" className="text-sm font-medium">
-                  {t('forwardingEnable')}
-                </label>
-              </div>
-
-              {forwardingEnabled && (
-                <div className="space-y-4 pl-6">
-                  <div className="space-y-2">
-                    <label htmlFor="forwardingEmail" className="text-sm font-medium">{t('forwardingEmail')}</label>
-                    <Input
-                      id="forwardingEmail"
-                      type="email"
-                      value={forwardingEmail}
-                      onChange={(e) => setForwardingEmail(e.target.value)}
-                      placeholder="example@domain.com"
-                    />
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="checkbox"
-                      id="keepCopy"
-                      checked={keepCopy}
-                      onChange={(e) => setKeepCopy(e.target.checked)}
-                      className="h-4 w-4 rounded border-gray-300"
-                    />
-                    <label htmlFor="keepCopy" className="text-sm font-medium">
-                      {t('keepCopy')}
-                    </label>
-                  </div>
-                </div>
+              {forwardingQuery.isLoading && (
+                <SettingsSectionLoading label={t('forwardingLoading')} />
               )}
+
+              {!forwardingQuery.isLoading && forwardingQuery.error && (
+                <SettingsSectionError
+                  title={t('forwardingLoadError')}
+                  description={t('forwardingLoadErrorDescription')}
+                  retryLabel={t('retry')}
+                  onRetry={() => void forwardingQuery.refetch()}
+                />
+              )}
+
+              {!forwardingQuery.isLoading &&
+                !forwardingQuery.error &&
+                forwardingQuery.data &&
+                'unavailable' in forwardingQuery.data && (
+                  <div
+                    role="status"
+                    className="rounded-md border border-[hsl(var(--status-warning)/0.35)] bg-[hsl(var(--status-warning)/0.1)] p-4"
+                  >
+                    <div className="flex items-start gap-3">
+                      <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0" />
+                      <div>
+                        <p className="font-medium">{t('forwardingUnavailable')}</p>
+                        <p className="mt-1 text-sm text-muted-foreground">
+                          {t('forwardingUnavailableDescription')}
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+              {!forwardingQuery.isLoading &&
+                !forwardingQuery.error &&
+                forwardingQuery.data &&
+                !('unavailable' in forwardingQuery.data) && (
+                  <div className="space-y-4">
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="checkbox"
+                        id="forwardingEnabled"
+                        checked={forwardingEnabled}
+                        onChange={(e) => updateForwardingDraft({ enabled: e.target.checked })}
+                        disabled={forwardingInputsDisabled}
+                        className="h-4 w-4 rounded border-gray-300"
+                      />
+                      <label htmlFor="forwardingEnabled" className="text-sm font-medium">
+                        {t('forwardingEnable')}
+                      </label>
+                    </div>
+
+                    {forwardingEnabled && (
+                      <div className="space-y-4 pl-6">
+                        <div className="space-y-2">
+                          <label htmlFor="forwardingEmail" className="text-sm font-medium">{t('forwardingEmail')}</label>
+                          <Input
+                            id="forwardingEmail"
+                            type="email"
+                            value={forwardingEmail}
+                            onChange={(e) => updateForwardingDraft({ email: e.target.value })}
+                            disabled={forwardingInputsDisabled}
+                            placeholder="example@domain.com"
+                          />
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <input
+                            type="checkbox"
+                            id="keepCopy"
+                            checked={keepCopy}
+                            onChange={(e) => updateForwardingDraft({ keepCopy: e.target.checked })}
+                            disabled={forwardingInputsDisabled}
+                            className="h-4 w-4 rounded border-gray-300"
+                          />
+                          <label htmlFor="keepCopy" className="text-sm font-medium">
+                            {t('keepCopy')}
+                          </label>
+                        </div>
+                      </div>
+                    )}
+
+                    {forwardingConflictScript && (
+                      <div
+                        role="alert"
+                        className="rounded-md border border-[hsl(var(--status-warning)/0.35)] bg-[hsl(var(--status-warning)/0.1)] p-4"
+                      >
+                        <div className="flex items-start gap-3">
+                          <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0" />
+                          <div className="space-y-3">
+                            <div>
+                              <p className="font-medium">{t('forwardingConflictTitle')}</p>
+                              <p className="mt-1 text-sm text-muted-foreground">
+                                {t('forwardingConflictDescription', {
+                                  name:
+                                    forwardingConflictScript.name ||
+                                    t('forwardingUnnamedScript'),
+                                })}
+                              </p>
+                            </div>
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              onClick={() => forwardingMutation.mutate(forwardingConflictScript.id)}
+                              disabled={forwardingInputsDisabled}
+                            >
+                              {t('forwardingConflictConfirm')}
+                            </Button>
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
             </div>
           </div>
 
@@ -1795,8 +2154,8 @@ function AdvancedTab({ initialSettings, section = 'mail' }: { readonly initialSe
         </div>
       </div>
       <div className="flex justify-end">
-        <Button onClick={handleSave} disabled={saveMutation.isPending}>
-          {saveMutation.isPending ? common('saving') : common('save')}
+        <Button onClick={handleSave} disabled={saveDisabled}>
+          {isSaving ? common('saving') : common('save')}
         </Button>
       </div>
     </div>
@@ -2424,7 +2783,7 @@ export default function SettingsPage() {
           <div className={`mx-auto max-w-3xl ${routeSection ? '' : 'max-lg:hidden'}`}>
             {activeTab === 'signature' && <SignatureTab initialSettings={settings} />}
             {activeTab === 'theme' && <ThemeTab initialSettings={settings} />}
-            {activeTab === 'autoReply' && <AutoReplyTab initialSettings={settings} />}
+            {activeTab === 'autoReply' && <AutoReplyTab />}
             {activeTab === 'interface' && <InterfaceTab initialSettings={settings} />}
             {activeTab === 'notifications' && <NotificationsTab initialSettings={settings} />}
             {activeTab === 'accessibility' && <AccessibilitySettings />}

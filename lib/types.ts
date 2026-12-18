@@ -309,6 +309,20 @@ export type SieveScript = {
   content?: string;
 };
 
+export type VacationResponse = {
+  id: string;
+  isEnabled: boolean;
+  fromDate: string | null;
+  toDate: string | null;
+  subject: string | null;
+  textBody: string | null;
+  htmlBody: string | null;
+};
+
+export type VacationResponseUpdate = Partial<
+  Pick<VacationResponse, 'isEnabled' | 'fromDate' | 'toDate' | 'subject' | 'textBody' | 'htmlBody'>
+>;
+
 export type EmailTemplate = {
   id: string;
   name: string;
