@@ -177,8 +177,13 @@ describe('StalwartJMAPProvider sendMessage', () => {
 });
 
 describe('StalwartJMAPProvider sendMessage result', () => {
-  it('returns the bare message id when the Sent move succeeds', async () => {
-    const createAndSendEmail = vi.fn().mockResolvedValue('email-1');
+  it('returns the message and the created submission id when the Sent move succeeds', async () => {
+    const createAndSendEmail = vi.fn(
+      async (params: { onSubmissionCreated?: (id: string) => void }) => {
+        params.onSubmissionCreated?.('submission-1');
+        return 'email-1';
+      },
+    );
     const provider = providerWithClient(sendClient(createAndSendEmail));
 
     await expect(
@@ -187,7 +192,7 @@ describe('StalwartJMAPProvider sendMessage result', () => {
         subject: 'Subject',
         html: '<p>Hello</p>',
       })
-    ).resolves.toBe('email-1');
+    ).resolves.toEqual({ messageId: 'email-1', submissionId: 'submission-1' });
   });
 });
 

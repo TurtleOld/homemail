@@ -1,7 +1,10 @@
 import {
   AttachmentMissingError,
+  SendUnknownError,
+  type DelayedSendCapability,
   type MailProvider,
   type ProviderDraft,
+  type ScheduledSubmission,
   type SendMessageResult,
 } from '../mail-provider';
 import { withInProcessLock } from '@/lib/in-process-lock';
@@ -2787,6 +2790,8 @@ export class StalwartJMAPProvider implements MailProvider {
       inReplyTo?: string;
       references?: string[];
       requestReadReceipt?: boolean;
+      holdUntil?: string;
+      holdForSeconds?: number;
     }
   ): Promise<string | SendMessageResult> {
     const client = await this.getClient(accountId);
@@ -2895,18 +2900,28 @@ export class StalwartJMAPProvider implements MailProvider {
     }
 
     let sentFolderMoveFailed = false;
+    let submissionId: string | undefined;
     const emailId = await client.createAndSendEmail({
       accountId: actualAccountId,
       identityId: selectedIdentity?.id,
       fromEmail,
       sentMailboxId: sentMailbox.id,
       email: emailBody,
+      ...(message.holdUntil ? { holdUntil: message.holdUntil } : {}),
+      ...(message.holdForSeconds !== undefined ? { holdForSeconds: message.holdForSeconds } : {}),
+      onSubmissionCreated: (createdId) => {
+        submissionId = createdId;
+      },
       onSentFolderMoveFailed: () => {
         sentFolderMoveFailed = true;
       },
     });
 
-    return sentFolderMoveFailed ? { messageId: emailId, sentFolderMoveFailed: true } : emailId;
+    return {
+      messageId: emailId,
+      ...(submissionId ? { submissionId } : {}),
+      ...(sentFolderMoveFailed ? { sentFolderMoveFailed: true } : {}),
+    };
   }
 
   async importMessage(
@@ -3979,6 +3994,202 @@ export class StalwartJMAPProvider implements MailProvider {
     } else {
       await client.setVacationResponse(actualAccountId, updates);
     }
+  }
+
+  /**
+   * Reports whether the account can hold a submission for later delivery.
+   *
+   * Args:
+   *   accountId: Account to inspect.
+   *
+   * Returns:
+   *   Whether FUTURERELEASE and maxDelayedSend allow delayed sending.
+   */
+  async getDelayedSendCapability(accountId: string): Promise<DelayedSendCapability> {
+    const submission = (await this.getCapabilities(accountId)).submission;
+    if (!submission.supported) {
+      return {
+        supported: false,
+        maxDelayedSend: submission.maxDelayedSend,
+        futureRelease: false,
+        reason: 'capability-missing',
+      };
+    }
+    if (!submission.futureRelease) {
+      return {
+        supported: false,
+        maxDelayedSend: submission.maxDelayedSend,
+        futureRelease: false,
+        reason: 'future-release-unsupported',
+      };
+    }
+    if (submission.maxDelayedSend <= 0) {
+      return {
+        supported: false,
+        maxDelayedSend: 0,
+        futureRelease: true,
+        reason: 'delay-exceeds-maximum',
+      };
+    }
+    return {
+      supported: true,
+      maxDelayedSend: submission.maxDelayedSend,
+      futureRelease: true,
+    };
+  }
+
+  /**
+   * Lists the delayed submissions the server still holds for the account.
+   *
+   * Args:
+   *   accountId: Account to inspect.
+   *
+   * Returns:
+   *   Pending delayed submissions ordered by send time.
+   */
+  async getScheduledSubmissions(accountId: string): Promise<ScheduledSubmission[]> {
+    const client = await this.getClient(accountId);
+    const session = await client.getSession();
+    const actualAccountId = resolveActualAccountId(session, accountId);
+    if (!resolveJmapCapabilities(session, actualAccountId).submission.supported) {
+      return [];
+    }
+    return client.getScheduledSubmissions(actualAccountId);
+  }
+
+  /**
+   * Cancels a pending submission and returns its message to Drafts.
+   *
+   * Args:
+   *   accountId: Account owning the submission.
+   *   submissionId: Id of the submission to cancel.
+   *
+   * Raises:
+   *   Error: The submission no longer exists or can no longer be canceled.
+   */
+  async cancelScheduledSubmission(accountId: string, submissionId: string): Promise<void> {
+    const client = await this.getClient(accountId);
+    const session = await client.getSession();
+    const actualAccountId = resolveActualAccountId(session, accountId);
+    const submission = await client.getEmailSubmission(submissionId, actualAccountId);
+    if (!submission) {
+      throw new Error('Scheduled submission not found');
+    }
+    if (submission.undoStatus !== 'pending') {
+      const conflict = new Error(
+        submission.undoStatus === 'final'
+          ? 'Scheduled message has already been sent'
+          : 'Scheduled message has already been canceled',
+      );
+      conflict.name = 'SubmissionConflictError';
+      throw conflict;
+    }
+    const mailboxes = await client.getMailboxes(actualAccountId);
+    const drafts = mailboxes.find((mailbox) => mailbox.role === 'drafts');
+    if (!drafts) {
+      throw new Error('Drafts mailbox not found');
+    }
+    try {
+      await client.cancelEmailSubmission(submissionId, actualAccountId);
+    } catch (error) {
+      if (error instanceof Error && error.name === 'CannotUnsendError') {
+        const conflict = new Error('Scheduled message has already been sent');
+        conflict.name = 'SubmissionConflictError';
+        throw conflict;
+      }
+      throw error;
+    }
+    await client.setEmailFlags(submission.emailId, {
+      accountId: actualAccountId,
+      mailboxIds: { [drafts.id]: true },
+      'keywords/$draft': true,
+    });
+  }
+
+  /**
+   * Cancels a held submission and submits the same message immediately.
+   *
+   * Only a pending submission may be released; a canceled or finalized
+   * submission is reported as a conflict instead of creating a second
+   * delivery. When the new submission is rejected after the old one was
+   * canceled, the message is moved back to Drafts so the user keeps it.
+   *
+   * Args:
+   *   accountId: Account owning the submission.
+   *   submissionId: Id of the held submission.
+   *
+   * Returns:
+   *   Id of the submitted message.
+   *
+   * Raises:
+   *   Error: The submission is missing, no longer pending, or immediate
+   *     submission failed.
+   */
+  async sendScheduledSubmissionNow(
+    accountId: string,
+    submissionId: string,
+  ): Promise<string | SendMessageResult> {
+    const client = await this.getClient(accountId);
+    const session = await client.getSession();
+    const actualAccountId = resolveActualAccountId(session, accountId);
+    const submission = await client.getEmailSubmission(submissionId, actualAccountId);
+    if (!submission) {
+      throw new Error('Scheduled submission not found');
+    }
+    if (submission.undoStatus !== 'pending') {
+      const conflict = new Error(
+        submission.undoStatus === 'final'
+          ? 'Scheduled message has already been sent'
+          : 'Scheduled message has already been canceled',
+      );
+      conflict.name = 'SubmissionConflictError';
+      throw conflict;
+    }
+    const mailboxes = await client.getMailboxes(actualAccountId);
+    const sent = mailboxes.find((mailbox) => mailbox.role === 'sent');
+    const drafts = mailboxes.find((mailbox) => mailbox.role === 'drafts');
+    if (!sent) {
+      throw new Error('Sent mailbox not found');
+    }
+    if (!drafts) {
+      throw new Error('Drafts mailbox not found');
+    }
+
+    try {
+      await client.cancelEmailSubmission(submissionId, actualAccountId);
+    } catch (error) {
+      if (error instanceof Error && error.name === 'CannotUnsendError') {
+        const conflict = new Error('Scheduled message has already been sent');
+        conflict.name = 'SubmissionConflictError';
+        throw conflict;
+      }
+      throw error;
+    }
+
+    try {
+      await client.sendEmail(submission.emailId, actualAccountId, submission.identityId, {
+        sentMailboxId: sent.id,
+      });
+    } catch (error) {
+      // A SendUnknownError means the server may have accepted the submission;
+      // returning the message to Drafts would invite a duplicate delivery.
+      if (!(error instanceof SendUnknownError)) {
+        try {
+          await client.setEmailFlags(submission.emailId, {
+            accountId: actualAccountId,
+            mailboxIds: { [drafts.id]: true },
+            'keywords/$draft': true,
+          });
+        } catch (restoreError) {
+          logger.error(
+            '[StalwartProvider] Failed to restore a message to Drafts after a rejected immediate submission:',
+            restoreError,
+          );
+        }
+      }
+      throw error;
+    }
+    return submission.emailId;
   }
 
   // ── Sieve script management (RFC 9661) ────────────────────────────────────

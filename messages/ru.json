@@ -14,7 +14,8 @@
     "no": "Нет",
     "add": "Добавить",
     "edit": "Редактировать",
-    "settings": "Настройки"
+    "settings": "Настройки",
+    "retry": "Повторить"
   },
   "layout": {
     "skipToMain": "Перейти к основному содержимому",
@@ -262,7 +263,18 @@
     "deleteDraft": "Удалить черновик",
     "draftDeleteError": "Не удалось удалить черновик",
     "senderIdentityUnavailable": "Выбранный отправитель больше недоступен. Используется отправитель по умолчанию.",
-    "sentFolderMoveFailed": "Письмо отправлено, но копию не удалось перенести в «Отправленные»"
+    "sentFolderMoveFailed": "Письмо отправлено, но копию не удалось перенести в «Отправленные»",
+    "undoSend": "Отменить",
+    "sendNow": "Отправить сейчас",
+    "undoSendToast": "Письмо будет отправлено через {seconds} с",
+    "undoSendCanceled": "Отправка отменена, письмо возвращено в черновики",
+    "undoSendCancelError": "Не удалось отменить отправку",
+    "sendNowError": "Не удалось отправить письмо сразу",
+    "scheduledSendUnavailableHint": "Отложенная отправка недоступна: включите futureRelease в настройках SMTP Stalwart.",
+    "scheduledSendUnavailable": "Отложенная отправка недоступна на этом сервере",
+    "scheduledTooLate": "Слишком далеко: максимум {seconds} с",
+    "sendOutcomeUnknown": "Статус отправки неизвестен — проверьте папку «Отправленные» перед повторной отправкой.",
+    "sendOutcomeUnknownAck": "Проверено"
   },
   "sidebar": {
     "openMenu": "Раскрыть меню",
@@ -291,7 +303,8 @@
     "logoutError": "Не удалось выйти, попробуйте ещё раз",
     "statusUp": "доступен",
     "statusDown": "недоступен",
-    "statusUnknown": "н/д"
+    "statusUnknown": "н/д",
+    "scheduled": "Запланированные"
   },
   "quickFilters": {
     "button": "Фильтры",
@@ -740,7 +753,11 @@
       "currentTimezone": "Текущий часовой пояс: {timezone}",
       "retry": "Повторить",
       "saveSuccess": "Настройки сохранены",
-      "saveError": "Ошибка сохранения настроек"
+      "saveError": "Ошибка сохранения настроек",
+      "undoSendHeading": "Отмена отправки",
+      "undoSendLabel": "Окно отмены после нажатия «Отправить»",
+      "undoSendOff": "Без отмены",
+      "undoSendSeconds": "{seconds} секунд"
     },
     "shell": {
       "title": "Настройки",
@@ -1064,5 +1081,27 @@
     "usedOf": "{used} из {limit}",
     "available": "Свободно {available}",
     "almostFull": "Почти заполнено"
+  },
+  "scheduled": {
+    "title": "Запланированные письма",
+    "empty": "Запланированных писем нет",
+    "loadError": "Не удалось загрузить запланированные письма",
+    "unavailableHint": "Отложенная отправка недоступна: включите futureRelease в настройках SMTP Stalwart.",
+    "cancel": "Отменить отправку",
+    "canceling": "Отмена...",
+    "cancelSuccess": "Отправка отменена, письмо возвращено в черновики",
+    "cancelError": "Не удалось отменить отправку",
+    "sendNow": "Отправить сейчас",
+    "sendNowSuccess": "Письмо отправлено",
+    "sendNowError": "Не удалось отправить письмо сейчас",
+    "migratedTitle": "Перенесённые из локальной очереди",
+    "discard": "Убрать",
+    "discardSuccess": "Запись удалена",
+    "retry": "Повторить",
+    "retrySuccess": "Запись обработана",
+    "migratedNeedsReview": "Результат отправки неизвестен: проверьте «Отправленные»",
+    "migratedFailed": "Отправка не удалась",
+    "migratedRetained": "Запись сохранена для нового планирования",
+    "updatedAt": "Отправка: {date}"
   }
 }

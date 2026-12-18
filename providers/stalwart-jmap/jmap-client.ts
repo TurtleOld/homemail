@@ -2,7 +2,13 @@ import { logger } from '@/lib/logger';
 import { resolveActualAccountId } from '@/lib/jmap-account-id';
 import type { JMAPFilter } from '@/lib/filter-to-jmap';
 import type { VacationResponse, VacationResponseUpdate } from '@/lib/types';
-import { SendUnknownError, SieveStateMismatchError } from '../mail-provider';
+import {
+  DelayedSendError,
+  SendRejectedError,
+  SendUnknownError,
+  SieveStateMismatchError,
+  type ScheduledSubmission,
+} from '../mail-provider';
 import {
   JMAP_CORE_CAPABILITY,
   JMAP_QUOTA_CAPABILITY,
@@ -306,6 +312,110 @@ function formatJmapError(error: unknown): string {
 }
 
 /**
+ * Recognizes a submission rejection caused by SMTP FUTURERELEASE being off.
+ *
+ * Stalwart may advertise FUTURERELEASE in account capabilities while the SMTP
+ * futureRelease option is disabled, so the rejection only appears when the
+ * held submission is created and mentions the extension or its parameters.
+ *
+ * Args:
+ *   failures: Error objects, strings or SetError values to inspect.
+ *
+ * Returns:
+ *   True when the text points at FUTURERELEASE, HOLDUNTIL or HOLDFOR.
+ */
+function isFutureReleaseRejection(...failures: unknown[]): boolean {
+  const text = failures
+    .map((failure) =>
+      failure instanceof Error
+        ? failure.message
+        : typeof failure === 'string'
+          ? failure
+          : formatJmapError(failure),
+    )
+    .join(' ')
+    .toLowerCase();
+  return /future\s*release|holduntil|holdfor/.test(text);
+}
+
+/**
+ * SetError and method-error codes that prove the submission was never sent.
+ *
+ * serverFail, requestTooLarge and any unlisted code are deliberately excluded:
+ * the server may already have handed the message to SMTP before failing.
+ */
+const CONFIRMED_PRE_SEND_REJECTION_CODES = new Set([
+  'invalidArguments',
+  'invalidRequest',
+  'invalidProperties',
+  'forbidden',
+  'forbiddenFrom',
+  'forbiddenToSend',
+  'forbiddenMailFrom',
+  'invalidEmail',
+  'invalidRecipients',
+  'noRecipients',
+  'tooManyRecipients',
+  'tooManyKeywords',
+  'cannotUnsend',
+  'tooLarge',
+  'notFound',
+  'accountNotFound',
+  'invalidAccount',
+  'unknownMethod',
+  'unsupportedSort',
+]);
+
+/**
+ * Reads the structured JMAP error code of a rejection object.
+ *
+ * Args:
+ *   failure: SetError value or method error payload.
+ *
+ * Returns:
+ *   The error type string when present.
+ */
+function rejectionCode(failure: unknown): string | undefined {
+  if (!failure || typeof failure !== 'object') {
+    return undefined;
+  }
+  const type = (failure as { type?: unknown }).type;
+  return typeof type === 'string' ? type : undefined;
+}
+
+/**
+ * Builds the structured error for a rejected submission.
+ *
+ * Args:
+ *   failure: SetError value or method error payload.
+ *   holdParameters: Hold parameters requested for the submission, if any.
+ *   message: Human-readable error message to expose.
+ *
+ * Returns:
+ *   DelayedSendError for a FUTURERELEASE rejection, SendRejectedError for a
+ *   confirmed pre-SMTP refusal, or SendUnknownError otherwise.
+ */
+function buildSubmissionError(
+  failure: unknown,
+  holdParameters: Record<string, string> | null,
+  message: string,
+): Error {
+  const code = rejectionCode(failure);
+  // The structured code decides first: serverFail, requestTooLarge and unknown
+  // errors may have reached SMTP even when their text mentions HOLDFOR/HOLDUNTIL.
+  if (!code || !CONFIRMED_PRE_SEND_REJECTION_CODES.has(code)) {
+    return new SendUnknownError(message, { cause: failure });
+  }
+  if (holdParameters && isFutureReleaseRejection(failure)) {
+    return new DelayedSendError(
+      'future-release-unsupported',
+      'The mail server rejected delayed sending; enable futureRelease in SMTP settings',
+    );
+  }
+  return new SendRejectedError(message, { code, cause: failure });
+}
+
+/**
  * Returns why the implicit Email/set update of a successful submission failed.
  *
  * RFC 8621 section 7.5 appends an implicit Email/set response after the
@@ -347,6 +457,38 @@ function throwIfMethodError(response: JMAPResponse): void {
       `JMAP method error (${errorData.type || 'unknown'}): ${errorData.description || 'no description'}`
     );
   }
+}
+
+
+/**
+ * Builds the envelope recipients of a submission from the message headers.
+ *
+ * RFC 8621 section 7 requires envelope.rcptTo when the envelope is set
+ * explicitly, deduplicated because SMTP recipients are a set.
+ *
+ * Args:
+ *   email: Email body carrying to/cc/bcc address lists.
+ *
+ * Returns:
+ *   Envelope recipient objects for the submission.
+ */
+function dedupeRecipients(email: Record<string, any>): Array<{ email: string }> {
+  const addresses = [
+    ...(Array.isArray(email?.to) ? email.to : []),
+    ...(Array.isArray(email?.cc) ? email.cc : []),
+    ...(Array.isArray(email?.bcc) ? email.bcc : []),
+  ] as Array<{ email?: string }>;
+  const seen = new Set<string>();
+  const recipients: Array<{ email: string }> = [];
+  for (const address of addresses) {
+    const value = typeof address?.email === 'string' ? address.email.trim() : '';
+    if (!value) continue;
+    const key = value.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    recipients.push({ email: value });
+  }
+  return recipients;
 }
 
 export class JMAPClient {
@@ -1865,7 +2007,9 @@ export class JMAPClient {
     }
     if (submissionResponse[0] === 'error') {
       const errorData = submissionResponse[1] as { type?: string; description?: string };
-      throw new Error(
+      throw buildSubmissionError(
+        errorData,
+        null,
         `Email submission rejected: ${errorData.type || 'unknown'}: ${errorData.description || 'no description'}`,
       );
     }
@@ -1879,7 +2023,12 @@ export class JMAPClient {
     };
     if (!data.created || Object.keys(data.created).length === 0) {
       if (data.notCreated && Object.keys(data.notCreated).length > 0) {
-        throw new Error(`Email submission rejected: ${JSON.stringify(data.notCreated)}`);
+        const failure = Object.values(data.notCreated)[0];
+        throw buildSubmissionError(
+          failure,
+          null,
+          `Email submission rejected: ${JSON.stringify(data.notCreated)}`,
+        );
       }
       // A successful response without `created` is malformed, but the server
       // may already have queued the submission. Never invite a blind retry.
@@ -1918,6 +2067,9 @@ export class JMAPClient {
     fromEmail?: string;
     sentMailboxId?: string;
     email: Record<string, any>;
+    holdUntil?: string;
+    holdForSeconds?: number;
+    onSubmissionCreated?: (submissionId: string) => void;
     onSentFolderMoveFailed?: () => void;
   }): Promise<string> {
     const targetAccountId = params.accountId || this.accountId;
@@ -1925,13 +2077,24 @@ export class JMAPClient {
     const identityId =
       params.identityId ?? (await this.resolveIdentityId(targetAccountId, params.fromEmail));
 
+    const holdParameters = await this.buildHoldParameters(params, targetAccountId);
+    const envelope = holdParameters
+      ? {
+          mailFrom: {
+            email: await this.resolveEnvelopeFrom(params, targetAccountId, identityId),
+            parameters: holdParameters,
+          },
+          rcptTo: dedupeRecipients(params.email),
+        }
+      : null;
+
     const setArguments: Record<string, any> = {
       accountId: targetAccountId,
       create: {
         submission1: {
           emailId: '#message1',
           identityId,
-          envelope: null,
+          envelope,
         },
       },
     };
@@ -1961,6 +2124,8 @@ export class JMAPClient {
         ['urn:ietf:params:jmap:core', 'urn:ietf:params:jmap:mail', 'urn:ietf:params:jmap:submission']
       );
     } catch (error) {
+      // A transport failure carries no structured rejection code; its text
+      // must never turn it into a confirmed FUTURERELEASE rejection.
       throw new SendUnknownError('Email submission result is unknown', { cause: error });
     }
 
@@ -2000,14 +2165,18 @@ export class JMAPClient {
       throw new SendUnknownError('Email submission response contained no method response');
     }
     if (submissionResponse[0] === 'error') {
-      await this.discardRejectedDraft(emailId, targetAccountId);
       const errorData = submissionResponse[1] as { type?: string; description?: string };
-      throw new Error(
-        `Email submission rejected: ${errorData.type || 'unknown'}: ${errorData.description || 'no description'}`
+      const rejection = buildSubmissionError(
+        errorData,
+        holdParameters,
+        `Email submission rejected: ${errorData.type || 'unknown'}: ${errorData.description || 'no description'}`,
       );
+      if (!(rejection instanceof SendUnknownError)) {
+        await this.discardRejectedDraft(emailId, targetAccountId);
+      }
+      throw rejection;
     }
     if (submissionResponse[0] !== 'EmailSubmission/set') {
-      await this.discardRejectedDraft(emailId, targetAccountId);
       throw new SendUnknownError('Invalid email submission response');
     }
 
@@ -2017,10 +2186,17 @@ export class JMAPClient {
       notUpdated?: Record<string, unknown>;
     };
     if (submissionData.notCreated && Object.keys(submissionData.notCreated).length > 0) {
-      await this.discardRejectedDraft(emailId, targetAccountId);
       const failure =
         submissionData.notCreated.submission1 ?? Object.values(submissionData.notCreated)[0];
-      throw new Error(`EmailSubmission/set notCreated: ${formatJmapError(failure)}`);
+      const rejection = buildSubmissionError(
+        failure,
+        holdParameters,
+        `EmailSubmission/set notCreated: ${formatJmapError(failure)}`,
+      );
+      if (!(rejection instanceof SendUnknownError)) {
+        await this.discardRejectedDraft(emailId, targetAccountId);
+      }
+      throw rejection;
     }
     if (!submissionData.created || Object.keys(submissionData.created).length === 0) {
       throw new SendUnknownError('Email submission response did not report a created submission');
@@ -2029,6 +2205,7 @@ export class JMAPClient {
     if (!created?.id) {
       throw new SendUnknownError('Email submission response did not include a submission id');
     }
+    params.onSubmissionCreated?.(created.id);
 
     if (params.sentMailboxId) {
       const submissionIndex = responses.indexOf(submissionResponse);
@@ -2195,6 +2372,303 @@ export class JMAPClient {
         throw new SieveStateMismatchError(message);
       }
       throw new Error(message);
+    }
+  }
+
+  /**
+   * Builds the FUTURERELEASE mail-from parameters for a held submission.
+   *
+   * RFC 8621 section 7 passes SMTP submission parameters on the envelope
+   * sender, and RFC 4865 carries the hold time as HOLDUNTIL or HOLDFOR. The
+   * account capabilities are checked here so an unsupported hold never creates
+   * an Email or a submission that the server would reject or deliver early.
+   *
+   * Args:
+   *   params: Hold time requested for the submission.
+   *   accountId: Account owning the submission.
+   *
+   * Returns:
+   *   Mail-from parameters, or null when the submission is immediate.
+   *
+   * Raises:
+   *   DelayedSendError: The account cannot hold the submission for that delay.
+   */
+  private async buildHoldParameters(
+    params: { holdUntil?: string; holdForSeconds?: number },
+    accountId: string,
+  ): Promise<Record<string, string> | null> {
+    let delaySeconds: number | null = null;
+    if (params.holdUntil) {
+      const untilMs = Date.parse(params.holdUntil);
+      if (!Number.isFinite(untilMs) || untilMs <= Date.now()) {
+        throw new DelayedSendError(
+          'delay-exceeds-maximum',
+          'Delayed send time must be in the future',
+        );
+      }
+      delaySeconds = Math.ceil((untilMs - Date.now()) / 1000);
+    } else if (params.holdForSeconds !== undefined) {
+      delaySeconds = Math.ceil(params.holdForSeconds);
+    }
+    if (delaySeconds === null) {
+      return null;
+    }
+
+    const capabilities = await this.getCapabilities(accountId);
+    const check = checkDelayedSubmission(capabilities, delaySeconds);
+    if (!check.supported) {
+      const code = check.reason ?? 'capability-missing';
+      throw new DelayedSendError(
+        code,
+        code === 'delay-exceeds-maximum'
+          ? `Delayed send exceeds the account limit of ${check.maxDelayedSend} seconds`
+          : 'The account does not support delayed sending',
+        check.maxDelayedSend,
+      );
+    }
+
+    return params.holdUntil
+      ? { HOLDUNTIL: new Date(params.holdUntil).toISOString().replace(/\.\d{3}Z$/, 'Z') }
+      : { HOLDFOR: String(Math.max(1, Math.ceil(params.holdForSeconds ?? 0))) };
+  }
+
+  /**
+   * Resolves the envelope sender address for a held submission.
+   *
+   * An omitted envelope makes the server derive mailFrom from the Identity,
+   * which drops the HOLDUNTIL/HOLDFOR parameter, so a held submission must
+   * name its sender explicitly.
+   *
+   * Args:
+   *   params: Send request carrying an explicit or derivable sender address.
+   *   accountId: Account owning the submission.
+   *   identityId: Identity used to submit the message.
+   *
+   * Returns:
+   *   Address to place on the SMTP MAIL FROM command.
+   */
+  private async resolveEnvelopeFrom(
+    params: { fromEmail?: string; email: Record<string, any> },
+    accountId: string,
+    identityId: string,
+  ): Promise<string> {
+    const explicit = params.fromEmail ?? params.email?.from?.[0]?.email;
+    if (explicit) {
+      return explicit;
+    }
+    const identities = await this.getIdentities(accountId);
+    return identities.find((identity) => identity.id === identityId)?.email ?? identities[0]?.email ?? '';
+  }
+
+  /**
+   * Reads the delayed submissions the server still holds for an account.
+   *
+   * The query intentionally does not filter by undoStatus: Stalwart 0.16
+   * indexes held submissions as final, so querying by pending returns nothing.
+   * Pending submissions are selected after EmailSubmission/get instead.
+   *
+   * Args:
+   *   accountId: Account whose submissions are listed.
+   *
+   * Returns:
+   *   Pending delayed submissions with their message subject and recipients.
+   */
+  async getScheduledSubmissions(accountId?: string): Promise<ScheduledSubmission[]> {
+    const targetAccountId = accountId || this.accountId;
+    await this.requireCapability(JMAP_SUBMISSION_CAPABILITY, targetAccountId);
+    const using = [
+      'urn:ietf:params:jmap:core',
+      'urn:ietf:params:jmap:mail',
+      'urn:ietf:params:jmap:submission',
+    ];
+
+    const queryIds: string[] = [];
+    const pageSize = 100;
+    for (let position = 0; ; position += pageSize) {
+      const queryResponse = await this.requestWithUsing(
+        [
+          [
+            'EmailSubmission/query',
+            { accountId: targetAccountId, position, limit: pageSize },
+            '0',
+          ],
+        ],
+        using,
+      );
+      const queryResult = queryResponse.methodResponses[0];
+      if (!queryResult) {
+        throw new Error('Invalid EmailSubmission/query response');
+      }
+      throwIfMethodError(queryResponse);
+      if (queryResult[0] !== 'EmailSubmission/query') {
+        throw new Error('Invalid EmailSubmission/query response');
+      }
+      const data = queryResult[1] as { ids?: string[]; cannotCalculateChanges?: boolean };
+      const ids = Array.isArray(data.ids) ? data.ids : [];
+      queryIds.push(...ids);
+      if (ids.length < pageSize) {
+        break;
+      }
+    }
+    if (queryIds.length === 0) {
+      return [];
+    }
+
+    const maxObjectsInGet = await this.maxObjectsInGet();
+    const submissions: Array<{
+      id: string;
+      emailId: string;
+      identityId?: string;
+      sendAt: string;
+      undoStatus: string;
+    }> = [];
+    for (let i = 0; i < queryIds.length; i += maxObjectsInGet) {
+      const batchIds = queryIds.slice(i, i + maxObjectsInGet);
+      const getResponse = await this.requestWithUsing(
+        [
+          [
+            'EmailSubmission/get',
+            {
+              accountId: targetAccountId,
+              ids: batchIds,
+              properties: ['id', 'emailId', 'identityId', 'sendAt', 'undoStatus'],
+            },
+            '0',
+          ],
+        ],
+        using,
+      );
+      throwIfMethodError(getResponse);
+      const getResult = getResponse.methodResponses[0];
+      if (!getResult || getResult[0] !== 'EmailSubmission/get') {
+        throw new Error('Invalid EmailSubmission/get response');
+      }
+      const list = (getResult[1] as { list?: typeof submissions }).list ?? [];
+      submissions.push(...list);
+    }
+
+    const pending = submissions.filter((submission) => submission.undoStatus === 'pending');
+    if (pending.length === 0) {
+      return [];
+    }
+
+    const emailIds = [...new Set(pending.map((submission) => submission.emailId))];
+    const emails = await this.getEmails(emailIds, {
+      accountId: targetAccountId,
+      properties: ['id', 'subject', 'to', 'cc', 'bcc', 'from'],
+    });
+    const emailById = new Map(emails.map((email) => [email.id, email]));
+
+    return pending
+      .map((submission): ScheduledSubmission => {
+        const email = emailById.get(submission.emailId);
+        return {
+          id: submission.id,
+          emailId: submission.emailId,
+          ...(submission.identityId ? { identityId: submission.identityId } : {}),
+          sendAt: submission.sendAt,
+          undoStatus: 'pending',
+          ...(email?.subject !== undefined ? { subject: email.subject } : {}),
+          ...(email?.to ? { to: email.to.map(({ email: address, name }) => ({ email: address, ...(name ? { name } : {}) })) } : {}),
+        };
+      })
+      .sort((a, b) => Date.parse(a.sendAt) - Date.parse(b.sendAt));
+  }
+
+  /**
+   * Reads one EmailSubmission of an account.
+   *
+   * Args:
+   *   submissionId: Id of the submission.
+   *   accountId: Account owning the submission.
+   *
+   * Returns:
+   *   The submission, or null when it no longer exists.
+   */
+  async getEmailSubmission(
+    submissionId: string,
+    accountId?: string,
+  ): Promise<{
+    id: string;
+    emailId: string;
+    identityId?: string;
+    sendAt: string;
+    undoStatus: 'pending' | 'final' | 'canceled';
+  } | null> {
+    const targetAccountId = accountId || this.accountId;
+    await this.requireCapability(JMAP_SUBMISSION_CAPABILITY, targetAccountId);
+    const response = await this.requestWithUsing(
+      [
+        [
+          'EmailSubmission/get',
+          {
+            accountId: targetAccountId,
+            ids: [submissionId],
+            properties: ['id', 'emailId', 'identityId', 'sendAt', 'undoStatus'],
+          },
+          '0',
+        ],
+      ],
+      ['urn:ietf:params:jmap:core', 'urn:ietf:params:jmap:mail', 'urn:ietf:params:jmap:submission'],
+    );
+    throwIfMethodError(response);
+    const result = response.methodResponses[0];
+    if (!result || result[0] !== 'EmailSubmission/get') {
+      throw new Error('Invalid EmailSubmission/get response');
+    }
+    const list = (result[1] as { list?: Array<{
+      id: string;
+      emailId: string;
+      identityId?: string;
+      sendAt: string;
+      undoStatus: 'pending' | 'final' | 'canceled';
+    }> }).list ?? [];
+    return list[0] ?? null;
+  }
+
+  /**
+   * Cancels a pending EmailSubmission, removing it from the server queue.
+   *
+   * Args:
+   *   submissionId: Id of the submission to cancel.
+   *   accountId: Account owning the submission.
+   *
+   * Raises:
+   *   Error: The server refused the cancellation, for example because the
+   *     message has already left the queue.
+   */
+  async cancelEmailSubmission(submissionId: string, accountId?: string): Promise<void> {
+    const targetAccountId = accountId || this.accountId;
+    await this.requireCapability(JMAP_SUBMISSION_CAPABILITY, targetAccountId);
+    const response = await this.requestWithUsing(
+      [
+        [
+          'EmailSubmission/set',
+          {
+            accountId: targetAccountId,
+            update: { [submissionId]: { undoStatus: 'canceled' } },
+          },
+          '0',
+        ],
+      ],
+      ['urn:ietf:params:jmap:core', 'urn:ietf:params:jmap:mail', 'urn:ietf:params:jmap:submission'],
+    );
+    throwIfMethodError(response);
+    const result = response.methodResponses[0];
+    if (!result || result[0] !== 'EmailSubmission/set') {
+      throw new Error('Invalid EmailSubmission/set response');
+    }
+    const data = result[1] as {
+      updated?: Record<string, unknown>;
+      notUpdated?: Record<string, unknown>;
+    };
+    if (data.notUpdated && Object.keys(data.notUpdated).length > 0) {
+      const failure = data.notUpdated[submissionId] ?? Object.values(data.notUpdated)[0];
+      const error = new Error(`Email submission could not be canceled: ${formatJmapError(failure)}`);
+      if (failure && typeof failure === 'object' && (failure as { type?: string }).type === 'cannotUnsend') {
+        error.name = 'CannotUnsendError';
+      }
+      throw error;
     }
   }
 

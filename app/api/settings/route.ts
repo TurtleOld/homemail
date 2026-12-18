@@ -61,6 +61,7 @@ const settingsSchema = z.object({
       })
     )
     .optional(),
+  undoSendSeconds: z.union([z.literal(0), z.literal(5), z.literal(10), z.literal(15)]).optional(),
   locale: z
     .object({
       language: z.enum(['ru', 'en']).optional(),
@@ -177,6 +178,8 @@ function mergeSettings(current: Record<string, any>, patch: SettingsPatch): Reco
       ? { ...current.forwarding, ...patch.forwarding }
       : current.forwarding,
     aliases: patch.aliases !== undefined ? patch.aliases : current.aliases,
+    undoSendSeconds:
+      patch.undoSendSeconds !== undefined ? patch.undoSendSeconds : current.undoSendSeconds,
     locale: patch.locale ? { ...current.locale, ...patch.locale } : current.locale,
     ui: patch.ui ? { ...current.ui, ...patch.ui } : current.ui,
     notifications: patch.notifications

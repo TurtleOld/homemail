@@ -66,6 +66,7 @@ interface UserSettings {
     email: string;
     keepCopy: boolean;
   };
+  undoSendSeconds?: number;
   aliases?: Array<{
     id: string;
     email: string;
@@ -1771,6 +1772,7 @@ function AdvancedTab({ initialSettings, section = 'mail' }: { readonly initialSe
   const t = useTranslations('settings.advanced');
   const languageT = useTranslations('settings.language');
   const common = useTranslations('common');
+  const [undoSendSeconds, setUndoSendSeconds] = useState(() => initialSettings.undoSendSeconds ?? 5);
   const [language, setLanguage] = useState<'ru' | 'en'>(() => initialSettings.locale?.language || 'ru');
   const [dateFormat, setDateFormat] = useState<'DD.MM.YYYY' | 'MM/DD/YYYY' | 'YYYY-MM-DD'>(() => initialSettings.locale?.dateFormat || 'DD.MM.YYYY');
   const [timeFormat, setTimeFormat] = useState<'24h' | '12h'>(() => initialSettings.locale?.timeFormat || '24h');
@@ -1871,6 +1873,7 @@ function AdvancedTab({ initialSettings, section = 'mail' }: { readonly initialSe
   const saveMutation = useMutation({
     mutationFn: () => saveSettings({
       ...initialSettings,
+      undoSendSeconds,
       locale: {
         language,
         dateFormat,
@@ -1899,6 +1902,7 @@ function AdvancedTab({ initialSettings, section = 'mail' }: { readonly initialSe
         return;
       }
       forwardingMutation.mutate(undefined);
+      saveMutation.mutate();
       return;
     }
     saveMutation.mutate();
@@ -1910,7 +1914,9 @@ function AdvancedTab({ initialSettings, section = 'mail' }: { readonly initialSe
       'unavailable' in forwardingQuery.data
   );
   const isSaving =
-    section === 'mail' ? forwardingMutation.isPending : saveMutation.isPending;
+    section === 'mail'
+      ? forwardingMutation.isPending || saveMutation.isPending
+      : saveMutation.isPending;
   const saveDisabled =
     isSaving ||
     (section === 'mail' &&
@@ -2054,6 +2060,29 @@ function AdvancedTab({ initialSettings, section = 'mail' }: { readonly initialSe
                     )}
                   </div>
                 )}
+            </div>
+          </div>
+
+          <div className="space-y-4">
+            <div className="flex items-center gap-2">
+              <Clock className="h-5 w-5" />
+              <h3 className="text-lg font-semibold">{t('undoSendHeading')}</h3>
+            </div>
+            <div className="space-y-2 pl-7">
+              <label htmlFor="undoSendSeconds" className="text-sm font-medium">
+                {t('undoSendLabel')}
+              </label>
+              <select
+                id="undoSendSeconds"
+                value={undoSendSeconds}
+                onChange={(e) => setUndoSendSeconds(Number(e.target.value))}
+                className="w-full rounded-md border border-input bg-background px-3 py-2 text-sm"
+              >
+                <option value={0}>{t('undoSendOff')}</option>
+                <option value={5}>{t('undoSendSeconds', { seconds: 5 })}</option>
+                <option value={10}>{t('undoSendSeconds', { seconds: 10 })}</option>
+                <option value={15}>{t('undoSendSeconds', { seconds: 15 })}</option>
+              </select>
             </div>
           </div>
 

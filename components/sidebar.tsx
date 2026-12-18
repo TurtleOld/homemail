@@ -10,6 +10,7 @@ import {
   FileText,
   Trash2,
   AlertTriangle,
+  Clock,
   ChevronLeft,
   ChevronRight,
   ChevronDown,
@@ -30,6 +31,7 @@ interface SidebarProps {
   onClose?: () => void;
   onDropMessage?: (messageId: string, folderId: string) => void;
   quota?: MailboxQuota | null;
+  onOpenScheduled?: () => void;
 }
 
 const folderIcons: Record<string, React.ReactNode> = {
@@ -50,6 +52,7 @@ export function Sidebar({
   onClose,
   onDropMessage,
   quota,
+  onOpenScheduled,
 }: SidebarProps) {
   const t = useTranslations('sidebar');
   const tFolderRoles = useTranslations('folderRoles');
@@ -254,6 +257,16 @@ export function Sidebar({
                 )}
               </button>
             )}
+            {onOpenScheduled && (
+              <button
+                onClick={onOpenScheduled}
+                className="flex w-full items-center justify-center rounded-xl p-2 text-sm text-foreground/75 transition-colors hover:mail-hover-surface hover:text-foreground"
+                title={t('scheduled')}
+                aria-label={t('scheduled')}
+              >
+                <Clock className="h-4 w-4" />
+              </button>
+            )}
           </nav>
         </div>
       </aside>
@@ -333,6 +346,15 @@ export function Sidebar({
                 <span>{isCustomFoldersVisible ? t('showLessFolders') : t('showMoreFolders')}</span>
               </button>
             </>
+          )}
+          {onOpenScheduled && (
+            <button
+              onClick={onOpenScheduled}
+              className="flex w-full items-center gap-3 rounded-control px-3 py-2.5 text-left text-sm text-foreground/80 transition-colors duration-150 hover:mail-hover-surface hover:text-foreground"
+            >
+              <Clock className="h-4 w-4" />
+              <span className="flex-1 truncate">{t('scheduled')}</span>
+            </button>
           )}
         </nav>
       </div>

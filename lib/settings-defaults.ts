@@ -24,6 +24,7 @@ export function getDefaultSettings() {
       },
     },
     forwarding: { enabled: false, email: '', keepCopy: true },
+    undoSendSeconds: 5,
     aliases: [],
     locale: {
       language: 'ru' as const,

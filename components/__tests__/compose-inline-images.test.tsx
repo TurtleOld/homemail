@@ -143,7 +143,10 @@ vi.mock('sonner', () => ({
 }));
 
 vi.mock('@tanstack/react-query', () => ({
-  useQuery: () => ({ data: [], isLoading: false }),
+  useQuery: ({ queryKey }: { queryKey?: unknown[] }) =>
+    queryKey?.[0] === 'send-capability'
+      ? { data: { supported: true, maxDelayedSend: 86_400, futureRelease: true } }
+      : { data: [], isLoading: false },
 }));
 
 vi.mock('@/components/contact-autocomplete', () => ({

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { JMAPClient } from '@/providers/stalwart-jmap/jmap-client';
-import { SendUnknownError } from '@/providers/mail-provider';
+import { SendRejectedError, SendUnknownError } from '@/providers/mail-provider';
 
 const SUBMISSION_SESSION = {
   apiUrl: 'https://stalwart.example.test/jmap',
@@ -131,8 +131,27 @@ describe('JMAPClient method errors', () => {
 
     const error = await client.sendEmail('email-1').catch((caught: Error) => caught);
 
-    expect(error).toBeInstanceOf(Error);
+    expect(error).toBeInstanceOf(SendRejectedError);
     expect(error).not.toBeInstanceOf(SendUnknownError);
     expect((error as Error).message).toContain('forbiddenFrom');
+  });
+
+  it('treats a serverFail submission method error as an unknown delivery result', async () => {
+    const client = new JMAPClient(
+      'https://stalwart.example.test',
+      'token',
+      'account-1'
+    );
+    vi.spyOn(client, 'getSession').mockResolvedValue(SUBMISSION_SESSION as never);
+    vi.spyOn(client, 'getIdentities').mockResolvedValue([
+      { id: 'identity-1', email: 'user@example.test' },
+    ]);
+    vi.spyOn(client, 'requestWithUsing').mockResolvedValue({
+      methodResponses: [
+        ['error', { type: 'serverFail', description: 'validation failed' }, '0'],
+      ],
+    } as any);
+
+    await expect(client.sendEmail('email-1')).rejects.toBeInstanceOf(SendUnknownError);
   });
 });

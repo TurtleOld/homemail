@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { JMAPClient, UnsupportedCapabilityError } from '@/providers/stalwart-jmap/jmap-client';
-import { SendUnknownError } from '@/providers/mail-provider';
+import { SendRejectedError, SendUnknownError } from '@/providers/mail-provider';
 import { logger } from '@/lib/logger';
 
 const SUBMISSION = 'urn:ietf:params:jmap:submission';
@@ -158,10 +158,98 @@ describe('JMAPClient createAndSendEmail', () => {
       })
       .catch((caught: Error) => caught);
 
-    expect(error).toBeInstanceOf(Error);
+    expect(error).toBeInstanceOf(SendRejectedError);
     expect(error).not.toBeInstanceOf(SendUnknownError);
     expect((error as Error).message).toContain('forbiddenFrom');
     expect(destroyEmails).toHaveBeenCalledWith(['email-1'], 'account-1');
+  });
+
+  it('keeps the created draft when the submission fails with serverFail', async () => {
+    const client = clientWithIdentity();
+    vi.spyOn(client, 'requestWithUsing').mockResolvedValue({
+      methodResponses: [
+        ['Email/set', { created: { message1: { id: 'email-1' } } }, '0'],
+        [
+          'EmailSubmission/set',
+          {
+            notCreated: {
+              submission1: {
+                type: 'serverFail',
+                description: 'validation failed while saving the submission',
+              },
+            },
+          },
+          '1',
+        ],
+      ],
+    });
+    const destroyEmails = vi.spyOn(client, 'destroyEmails').mockResolvedValue(undefined);
+
+    const error = await client
+      .createAndSendEmail({
+        accountId: 'account-1',
+        fromEmail: 'user@example.test',
+        sentMailboxId: 'sent-1',
+        email: { subject: 'Hello' },
+      })
+      .catch((caught: Error) => caught);
+
+    expect(error).toBeInstanceOf(SendUnknownError);
+    expect((error as Error).message).toContain('validation failed');
+    expect(destroyEmails).not.toHaveBeenCalled();
+  });
+
+  it('keeps the created draft on an unknown submission method error', async () => {
+    const client = clientWithIdentity();
+    vi.spyOn(client, 'requestWithUsing').mockResolvedValue({
+      methodResponses: [
+        ['Email/set', { created: { message1: { id: 'email-1' } } }, '0'],
+        [
+          'error',
+          { type: 'serverFail', description: 'unexpected storage failure' },
+          '1',
+        ],
+      ],
+    });
+    const destroyEmails = vi.spyOn(client, 'destroyEmails').mockResolvedValue(undefined);
+
+    await expect(
+      client.createAndSendEmail({
+        accountId: 'account-1',
+        fromEmail: 'user@example.test',
+        sentMailboxId: 'sent-1',
+        email: { subject: 'Hello' },
+      })
+    ).rejects.toBeInstanceOf(SendUnknownError);
+    expect(destroyEmails).not.toHaveBeenCalled();
+  });
+
+  it('keeps the created draft on requestTooLarge instead of discarding it', async () => {
+    const client = clientWithIdentity();
+    vi.spyOn(client, 'requestWithUsing').mockResolvedValue({
+      methodResponses: [
+        ['Email/set', { created: { message1: { id: 'email-1' } } }, '0'],
+        [
+          'EmailSubmission/set',
+          {
+            notCreated: {
+              submission1: { type: 'requestTooLarge', description: 'request too large' },
+            },
+          },
+          '1',
+        ],
+      ],
+    });
+    const destroyEmails = vi.spyOn(client, 'destroyEmails').mockResolvedValue(undefined);
+
+    await expect(
+      client.createAndSendEmail({
+        accountId: 'account-1',
+        fromEmail: 'user@example.test',
+        email: { subject: 'Hello' },
+      })
+    ).rejects.toBeInstanceOf(SendUnknownError);
+    expect(destroyEmails).not.toHaveBeenCalled();
   });
 
   it('retries only the Sent move when the successful submission cannot update the email', async () => {
