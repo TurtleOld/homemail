@@ -2,6 +2,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { render, screen, waitFor } from '@testing-library/react';
 
 const router = vi.hoisted(() => ({ push: vi.fn(), replace: vi.fn() }));
+const queryClientMock = vi.hoisted(() => ({
+  invalidateQueries: vi.fn(),
+  setQueriesData: vi.fn(),
+  setQueryData: vi.fn(),
+}));
 
 vi.mock('next/navigation', () => ({
   useRouter: () => router,
@@ -65,11 +70,7 @@ vi.mock('@tanstack/react-query', () => ({
     error: null,
     refetch: vi.fn(),
   }),
-  useQueryClient: () => ({
-    invalidateQueries: vi.fn(),
-    setQueriesData: vi.fn(),
-    setQueryData: vi.fn(),
-  }),
+  useQueryClient: () => queryClientMock,
 }));
 
 vi.mock('@/components/sidebar', () => ({ Sidebar: () => <div data-testid="sidebar" /> }));
@@ -88,15 +89,28 @@ vi.mock('react-swipeable', () => ({ useSwipeable: () => ({}) }));
 
 import MailLayout from '../layout';
 
+const eventSources: EventSourceMock[] = [];
+
 class EventSourceMock {
   readyState = 0;
-  addEventListener = vi.fn();
+  listeners: Record<string, Array<(event: unknown) => void>> = {};
+  addEventListener = vi.fn((type: string, handler: (event: unknown) => void) => {
+    (this.listeners[type] ??= []).push(handler);
+  });
   close = vi.fn();
+
+  constructor() {
+    eventSources.push(this);
+  }
 }
 
 describe('MailLayout direct link to a sent message in Drafts', () => {
   beforeEach(() => {
     router.push.mockClear();
+    queryClientMock.invalidateQueries.mockClear();
+    queryClientMock.setQueriesData.mockClear();
+    queryClientMock.setQueryData.mockClear();
+    eventSources.length = 0;
     vi.stubGlobal('EventSource', EventSourceMock);
     vi.stubGlobal(
       'fetch',
@@ -137,5 +151,28 @@ describe('MailLayout direct link to a sent message in Drafts', () => {
 
     expect(screen.getByTestId('message-viewer')).toHaveTextContent('msg-1');
     expect(screen.getByTestId('compose')).toHaveAttribute('data-open', 'false');
+  });
+
+  it('invalidates the open message and thread when message.updated arrives', async () => {
+    render(<MailLayout><div /></MailLayout>);
+
+    await waitFor(() => {
+      expect(fetch).toHaveBeenCalledWith('/api/mail/messages/msg-1');
+    });
+    const handler = eventSources
+      .flatMap((source) => source.listeners['message.updated'] ?? [])[0];
+    expect(handler).toBeDefined();
+
+    handler!({ data: '{}' });
+
+    expect(queryClientMock.invalidateQueries).toHaveBeenCalledWith({
+      queryKey: ['message'],
+    });
+    expect(queryClientMock.invalidateQueries).toHaveBeenCalledWith({
+      queryKey: ['mail-thread'],
+    });
+    expect(queryClientMock.invalidateQueries).toHaveBeenCalledWith({
+      queryKey: ['thread'],
+    });
   });
 });

@@ -6,6 +6,7 @@ const mocks = vi.hoisted(() => ({
   getThread: vi.fn(),
   getMailProviderForAccount: vi.fn(),
   protectMessage: vi.fn((message) => message),
+  readStorage: vi.fn(),
 }));
 
 vi.mock('@/lib/protected-message-content', () => ({
@@ -24,6 +25,8 @@ vi.mock('@/lib/logger', () => ({
   logger: { error: vi.fn(), warn: vi.fn(), info: vi.fn() },
 }));
 
+vi.mock('@/lib/storage', () => ({ readStorage: mocks.readStorage }));
+
 import { GET } from '@/app/api/mail/threads/[threadId]/route';
 
 function request(query = '') {
@@ -33,6 +36,7 @@ function request(query = '') {
 describe('mail thread route', () => {
   beforeEach(() => {
     vi.resetAllMocks();
+    mocks.readStorage.mockResolvedValue({});
     mocks.getSession.mockResolvedValue({ accountId: 'current-account' });
     mocks.getThread.mockResolvedValue({
       id: 'thread-1',

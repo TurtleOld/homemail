@@ -36,6 +36,12 @@ export type ProviderDraft = Omit<Draft, 'attachments'> & {
  * A caller distinguishes this from a failed request: the attachment will not
  * appear again, while a failed download may succeed when retried.
  */
+export type MessageKeywordChanges = {
+  add?: string[];
+  remove?: string[];
+  [keyword: string]: string[] | boolean | null | undefined;
+};
+
 export class AttachmentMissingError extends Error {
   constructor(message: string, options?: ErrorOptions) {
     super(message, options);
@@ -146,6 +152,10 @@ export interface MailProvider {
   getAccountMessageTotal(accountId: string): Promise<number>;
   /** Mailbox storage quota, or null when the server does not report one. */
   getMailboxQuota?(accountId: string): Promise<MailboxQuota | null>;
+  /** Distinct messages across all mailboxes carrying one keyword. */
+  getKeywordMessageCount(accountId: string, keyword: string): Promise<number>;
+  /** Ids of all messages across the account carrying one keyword. */
+  getMessageIdsByKeyword(accountId: string, keyword: string): Promise<string[]>;
   getFolders(accountId: string): Promise<Folder[]>;
   getMessages(
     accountId: string,
@@ -192,6 +202,14 @@ export interface MailProvider {
     messageId: string,
     flags: Partial<{ unread: boolean; starred: boolean; important: boolean }>
   ): Promise<void>;
+  /** Patches native JMAP keywords of one message in one atomic update. */
+  updateMessageKeywords(
+    accountId: string,
+    messageId: string,
+    changes: MessageKeywordChanges
+  ): Promise<void>;
+  /** Removes a keyword from every message of the account that carries it. */
+  removeKeywordFromMessages(accountId: string, keyword: string): Promise<void>;
   bulkUpdateMessages(
     accountId: string,
     action: {

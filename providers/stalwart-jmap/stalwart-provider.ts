@@ -3,6 +3,7 @@ import {
   SendUnknownError,
   type DelayedSendCapability,
   type MailProvider,
+  type MessageKeywordChanges,
   type ProviderDraft,
   type ScheduledSubmission,
   type SendMessageResult,
@@ -60,6 +61,7 @@ import {
 } from '@/lib/filter-to-jmap';
 import { OAuthJMAPClient } from '@/lib/oauth-jmap-client';
 import { readStorage, writeStorage } from '@/lib/storage';
+import { keywordPatchPath } from '@/lib/label-keywords';
 import { OAuthReauthorizationRequiredError } from '@/lib/oauth-errors';
 import {
   subscribeToSharedJmapUpdates,
@@ -1180,8 +1182,8 @@ const LISTING_PROPERTIES = [
   'keywords',
   'bodyStructure',
 ];
-// A counter needs nothing but who sent a message and when it arrived.
-const COUNTER_PROPERTIES = ['id', 'from', 'receivedAt'];
+// A counter needs nothing but who sent a message, when it arrived, and its labels.
+const COUNTER_PROPERTIES = ['id', 'from', 'receivedAt', 'keywords'];
 
 /**
  * Tells whether a quick filter alone may be reapplied on the client.
@@ -1573,6 +1575,82 @@ export class StalwartJMAPProvider implements MailProvider {
     return selectMailboxQuota(await client.getQuotas(actualAccountId));
   }
 
+  /**
+   * Counts distinct messages carrying one keyword across the whole account.
+   *
+   * Args:
+   *   accountId: Account to count.
+   *   keyword: Native JMAP keyword to count.
+   *
+   * Returns:
+   *   The number of messages the server reports for the keyword.
+   *
+   * Raises:
+   *   Error: When the server answers without a usable total.
+   */
+  async getKeywordMessageCount(accountId: string, keyword: string): Promise<number> {
+    const client = await this.getClient(accountId);
+    const session = await client.getSession();
+    const actualAccountId = resolveActualAccountId(session, accountId);
+    const result = await client.queryEmails('', {
+      accountId: actualAccountId,
+      limit: 1,
+      filter: { hasKeyword: keyword },
+      calculateTotal: true,
+    });
+
+    if (typeof result.total !== 'number' || !Number.isFinite(result.total)) {
+      throw new Error('Email/query did not report a keyword message count');
+    }
+
+    return result.total;
+  }
+
+  /**
+   * Lists every message in the account that carries one keyword.
+   *
+   * Args:
+   *   accountId: Account to query.
+   *   keyword: Native JMAP keyword to match.
+   *
+   * Returns:
+   *   Message ids carrying the keyword, newest first.
+   */
+  async getMessageIdsByKeyword(accountId: string, keyword: string): Promise<string[]> {
+    if (!keyword) return [];
+
+    const client = await this.getClient(accountId);
+    const session = await client.getSession();
+    const actualAccountId = resolveActualAccountId(session, accountId);
+    const pageSize = maxObjectsInGetForSession(session, actualAccountId);
+    const ids = new Set<string>();
+    let position = 0;
+
+    for (;;) {
+      const page = await client.queryEmails('', {
+        accountId: actualAccountId,
+        position,
+        limit: pageSize,
+        filter: { hasKeyword: keyword },
+        sort: [{ property: 'receivedAt', isAscending: false }],
+        calculateTotal: true,
+      });
+      const pageIds = page.ids ?? [];
+      if (pageIds.length === 0) break;
+      for (const id of pageIds) ids.add(id);
+      position += pageIds.length;
+      if (
+        typeof page.total === 'number'
+          ? position >= page.total
+          : pageIds.length < pageSize
+      ) {
+        break;
+      }
+    }
+
+    return [...ids];
+  }
+
   async getFolders(accountId: string): Promise<Folder[]> {
     try {
       const client = await this.getClient(accountId);
@@ -1847,6 +1925,7 @@ export class StalwartJMAPProvider implements MailProvider {
           },
           size: email.size || 0,
           attachments,
+          keywords: email.keywords ?? {},
           isDraft: email.keywords?.['$draft'] === true,
         }];
       });
@@ -2301,6 +2380,7 @@ export class StalwartJMAPProvider implements MailProvider {
       authResults,
       headers: listUnsubscribeHeaders(email as unknown as Record<string, unknown>),
       isDraft: email.keywords?.['$draft'] === true,
+      keywords: email.keywords ?? {},
     };
   }
 
@@ -2503,6 +2583,91 @@ export class StalwartJMAPProvider implements MailProvider {
     } catch (error) {
       throw error;
     }
+  }
+
+  /**
+   * Patches added and removed label keywords of one message atomically.
+   *
+   * Args:
+   *   accountId: Account owning the message.
+   *   messageId: Message to patch.
+   *   changes: Keywords to set and keywords to unset.
+   */
+  async updateMessageKeywords(
+    accountId: string,
+    messageId: string,
+    changes: MessageKeywordChanges
+  ): Promise<void> {
+    const client = await this.getClient(accountId);
+    const session = await client.getSession();
+    const actualAccountId = resolveActualAccountId(session, accountId);
+    const patch: Record<string, boolean | null> = {};
+
+    for (const [key, value] of Object.entries(changes)) {
+      if (key === 'add' || key === 'remove') continue;
+      if (value === true || value === false || value === null) {
+        patch[keywordPatchPath(key)] = value;
+      }
+    }
+    for (const keyword of changes.remove ?? []) {
+      if (keyword) patch[keywordPatchPath(keyword)] = null;
+    }
+    for (const keyword of changes.add ?? []) {
+      if (keyword) patch[keywordPatchPath(keyword)] = true;
+    }
+
+    if (Object.keys(patch).length === 0) return;
+
+    await client.setEmailFlags(messageId, { accountId: actualAccountId, ...patch });
+  }
+
+  /**
+   * Removes one keyword from every message of the account that carries it.
+   *
+   * Args:
+   *   accountId: Account to clean up.
+   *   keyword: Keyword to remove.
+   */
+  async removeKeywordFromMessages(accountId: string, keyword: string): Promise<void> {
+    if (!keyword) return;
+
+    const client = await this.getClient(accountId);
+    const session = await client.getSession();
+    const actualAccountId = resolveActualAccountId(session, accountId);
+    const pageSize = maxObjectsInGetForSession(session, actualAccountId);
+    const ids: string[] = [];
+    let position = 0;
+
+    for (;;) {
+      const page = await client.queryEmails('', {
+        accountId: actualAccountId,
+        position,
+        limit: pageSize,
+        filter: { hasKeyword: keyword },
+        sort: [{ property: 'receivedAt', isAscending: false }],
+        calculateTotal: true,
+      });
+      if (!page.ids || page.ids.length === 0) {
+        break;
+      }
+      ids.push(...page.ids);
+      position += page.ids.length;
+      if (
+        typeof page.total === 'number'
+          ? position >= page.total
+          : page.ids.length < pageSize
+      ) {
+        break;
+      }
+    }
+
+    if (ids.length === 0) return;
+
+    const patch = { [keywordPatchPath(keyword)]: null };
+    await client.bulkSetEmails(
+      Object.fromEntries(ids.map((id) => [id, patch])),
+      actualAccountId
+    );
   }
 
   async bulkUpdateMessages(

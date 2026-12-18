@@ -1,4 +1,5 @@
 import type { FilterGroup, FilterCondition, QuickFilterType } from './types';
+import { labelKeywordFromTagValue } from './label-keywords';
 
 /**
  * Conversion of search conditions into the JMAP filter shape of RFC 8621.
@@ -427,6 +428,43 @@ function keywordForStatus(value: string): { keyword?: string; absent?: string } 
 }
 
 /**
+ * Converts a label tag condition into native JMAP keyword checks.
+ *
+ * Args:
+ *   condition: Tag condition from the search box or a saved rule.
+ *
+ * Returns:
+ *   Keyword filter requiring or forbidding the label keywords, or null when
+ *   the operator is not meaningful for an exact label membership.
+ */
+function convertTagCondition(condition: FilterCondition): JMAPFilter | null {
+  const { operator, value } = condition;
+  if (
+    operator !== 'equals' &&
+    operator !== 'contains' &&
+    operator !== 'in' &&
+    operator !== 'notIn'
+  ) {
+    return null;
+  }
+
+  const rawValues = (Array.isArray(value) ? value : [textValue(value)])
+    .map((entry) => String(entry).trim())
+    .filter(Boolean);
+  if (rawValues.length === 0) return null;
+
+  const keywords = Array.from(
+    new Set(rawValues.map((entry) => labelKeywordFromTagValue(entry)))
+  );
+  const negated = operator === 'notIn';
+  const filters = keywords.map(
+    (keyword): JMAPEmailFilter => (negated ? { notKeyword: keyword } : { hasKeyword: keyword })
+  );
+  if (filters.length === 1) return filters[0]!;
+  return { operator: negated ? 'AND' : 'OR', conditions: filters };
+}
+
+/**
  * Converts one search condition into a JMAP condition.
  *
  * Args:
@@ -501,6 +539,8 @@ function convertCondition(condition: FilterCondition): JMAPFilter | null {
       }
       return null;
     }
+    case 'tags':
+      return convertTagCondition(condition);
     default:
       return null;
   }

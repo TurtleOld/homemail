@@ -1,8 +1,14 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import { getSession } from '@/lib/session';
-import { readStorage, writeStorage, withStorageLock } from '@/lib/storage';
+import { getMailProviderForAccount } from '@/lib/get-provider';
 import { getAccountAccentColor } from '@/lib/settings-store';
+import {
+  createLabel,
+  loadLabels,
+  waitForDeletingLabelResume,
+} from '@/lib/label-store';
+import { waitForLegacyMessageLabelsMigration } from '@/lib/label-migration';
 import type { Label } from '@/lib/types';
 
 const labelSchema = z.object({
@@ -18,7 +24,12 @@ export async function GET() {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
 
-    const labels = await readStorage<Label[]>(`labels:${session.accountId}`, []);
+    const provider = getMailProviderForAccount(session.accountId);
+    await Promise.all([
+      waitForLegacyMessageLabelsMigration(session.accountId, provider),
+      waitForDeletingLabelResume(session.accountId, provider),
+    ]);
+    const labels = await loadLabels(session.accountId);
 
     return NextResponse.json(labels);
   } catch (error) {
@@ -37,25 +48,13 @@ export async function POST(request: NextRequest) {
 
     const body = await request.json();
     const data = labelSchema.parse(body);
-
-    const key = `labels:${session.accountId}`;
-
-    return await withStorageLock(key, async () => {
-      const labels = await readStorage<Label[]>(key, []);
-
-      const newLabel: Label = {
-        id: `label_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`,
-        name: data.name,
-        color: data.color || (await getAccountAccentColor(session.accountId)),
-        createdAt: new Date(),
-        updatedAt: new Date(),
-      };
-
-      labels.push(newLabel);
-      await writeStorage(key, labels);
-
-      return NextResponse.json(newLabel);
+    const color = data.color || (await getAccountAccentColor(session.accountId));
+    const newLabel: Label = await createLabel(session.accountId, {
+      name: data.name,
+      color,
     });
+
+    return NextResponse.json(newLabel);
   } catch (error) {
     if (error instanceof z.ZodError) {
       return NextResponse.json({ error: 'Invalid input', details: error.issues }, { status: 400 });
@@ -64,4 +63,3 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
 }
-

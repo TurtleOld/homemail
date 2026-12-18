@@ -3,7 +3,12 @@ import { z } from 'zod';
 import { getSession } from '@/lib/session';
 import { getMailProviderForAccount } from '@/lib/get-provider';
 import { FilterQueryParser, resolveQuerySearch } from '@/lib/filter-parser';
-import { readStorage } from '@/lib/storage';
+import {
+  labelsFromKeywords,
+  loadLabels,
+  resolveLabelSearchFilter,
+} from '@/lib/label-store';
+import { waitForLegacyMessageLabelsMigration } from '@/lib/label-migration';
 import { oauthReauthorizationResponse } from '@/lib/mail-route-errors';
 import type { FilterGroup, MessageFilter } from '@/lib/types';
 
@@ -55,23 +60,21 @@ export async function GET(request: NextRequest) {
       const search = resolveQuerySearch(params.q, messageFilter);
 
       const provider = getMailProviderForAccount(session.accountId);
+      await waitForLegacyMessageLabelsMigration(session.accountId, provider);
+      const labels = await loadLabels(session.accountId);
+      const resolvedMessageFilter = resolveLabelSearchFilter(search.messageFilter, labels);
 
       const result = await provider.getMessages(session.accountId, params.folderId, {
         cursor: params.cursor,
         limit: params.limit,
         q: search.q,
         filter: params.filter,
-        messageFilter: search.messageFilter,
+        messageFilter: resolvedMessageFilter,
       });
-      
-      const messageLabels = await readStorage<Record<string, string[]>>(
-        `messageLabels:${session.accountId}`,
-        {}
-      );
 
       if (result?.messages) {
         for (const message of result.messages) {
-          message.labels = messageLabels[message.id] || [];
+          message.labels = labelsFromKeywords(message.keywords, labels);
         }
       }
       

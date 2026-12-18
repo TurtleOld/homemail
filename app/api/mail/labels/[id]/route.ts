@@ -1,8 +1,16 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import { getSession } from '@/lib/session';
-import { readStorage, writeStorage, withStorageLock } from '@/lib/storage';
-import type { Label } from '@/lib/types';
+import { getMailProviderForAccount } from '@/lib/get-provider';
+import {
+  clearLabelDeleting,
+  labelKeyword,
+  markLabelDeleting,
+  removeLabel,
+  updateLabel,
+  withLabelMutationLock,
+} from '@/lib/label-store';
+import { oauthReauthorizationResponse } from '@/lib/mail-route-errors';
 
 const updateLabelSchema = z.object({
   name: z.string().min(1).max(100).optional(),
@@ -23,27 +31,13 @@ export async function PUT(
     const { id } = await params;
     const body = await request.json();
     const data = updateLabelSchema.parse(body);
+    const updated = await updateLabel(session.accountId, id, data);
 
-    const key = `labels:${session.accountId}`;
+    if (!updated) {
+      return NextResponse.json({ error: 'Label not found' }, { status: 404 });
+    }
 
-    return await withStorageLock(key, async () => {
-      const labels = await readStorage<Label[]>(key, []);
-      const labelIndex = labels.findIndex((l) => l.id === id);
-
-      if (labelIndex === -1) {
-        return NextResponse.json({ error: 'Label not found' }, { status: 404 });
-      }
-
-      labels[labelIndex] = {
-        ...labels[labelIndex]!,
-        ...data,
-        updatedAt: new Date(),
-      };
-
-      await writeStorage(key, labels);
-
-      return NextResponse.json(labels[labelIndex]);
-    });
+    return NextResponse.json(updated);
   } catch (error) {
     if (error instanceof z.ZodError) {
       return NextResponse.json({ error: 'Invalid input', details: error.issues }, { status: 400 });
@@ -65,17 +59,33 @@ export async function DELETE(
     }
 
     const { id } = await params;
-    const key = `labels:${session.accountId}`;
+    await withLabelMutationLock(session.accountId, async () => {
+      const label = await markLabelDeleting(session.accountId, id);
+      if (!label) {
+        return;
+      }
 
-    return await withStorageLock(key, async () => {
-      const labels = await readStorage<Label[]>(key, []);
-      const filteredLabels = labels.filter((l) => l.id !== id);
-
-      await writeStorage(key, filteredLabels);
-
-      return NextResponse.json({ success: true });
+      try {
+        const provider = getMailProviderForAccount(session.accountId);
+        await provider.removeKeywordFromMessages(session.accountId, labelKeyword(label));
+        await removeLabel(session.accountId, id);
+      } catch (error) {
+        try {
+          await clearLabelDeleting(session.accountId, id);
+        } catch (restoreError) {
+          console.error('Error restoring label after failed deletion:', restoreError);
+        }
+        throw error;
+      }
     });
+
+    return NextResponse.json({ success: true });
   } catch (error) {
+    const reauthorization = oauthReauthorizationResponse(error);
+    if (reauthorization) {
+      return reauthorization;
+    }
+
     console.error('Error deleting label:', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }

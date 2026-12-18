@@ -4,6 +4,8 @@ import { getMailProviderForAccount } from '@/lib/get-provider';
 import { getSession } from '@/lib/session';
 import { logger } from '@/lib/logger';
 import { protectMessageForDelivery } from '@/lib/protected-message-content';
+import { labelsFromKeywords, loadLabels } from '@/lib/label-store';
+import { waitForLegacyMessageLabelsMigration } from '@/lib/label-migration';
 import { oauthReauthorizationResponse } from '@/lib/mail-route-errors';
 
 const paramsSchema = z.object({
@@ -34,7 +36,10 @@ export async function GET(
   const provider = getMailProviderForAccount(session.accountId);
 
   let thread;
+  let labels: Awaited<ReturnType<typeof loadLabels>> = [];
   try {
+    await waitForLegacyMessageLabelsMigration(session.accountId, provider);
+    labels = await loadLabels(session.accountId);
     thread = await provider.getThread(
       session.accountId,
       parsedParams.data.threadId,
@@ -59,8 +64,9 @@ export async function GET(
 
   return NextResponse.json({
     ...thread,
-    messages: thread.messages.map((message) =>
-      protectMessageForDelivery(message, session.accountId, { remoteImagesEnabled: true })
-    ),
+    messages: thread.messages.map((message) => {
+      message.labels = labelsFromKeywords(message.keywords, labels);
+      return protectMessageForDelivery(message, session.accountId, { remoteImagesEnabled: true });
+    }),
   });
 }
