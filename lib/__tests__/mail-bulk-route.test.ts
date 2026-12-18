@@ -20,7 +20,10 @@ vi.mock('@/lib/get-provider', () => ({
 }));
 
 import { POST } from '@/app/api/mail/messages/bulk/route';
-import { ArchiveFolderUnavailableError } from '@/providers/stalwart-jmap/stalwart-provider';
+import {
+  ArchiveFolderUnavailableError,
+  SpamFolderUnavailableError,
+} from '@/providers/stalwart-jmap/stalwart-provider';
 
 /**
  * Builds a POST request for the bulk action route.
@@ -59,6 +62,36 @@ describe('bulk message route', () => {
       error: 'Archive folder unavailable',
       message: 'Archive folder is missing and could not be created; no messages were archived',
       code: 'archive_folder_unavailable',
+    });
+  });
+
+  it('reports a spam folder the account does not have', async () => {
+    mocks.bulkUpdateMessages.mockRejectedValue(new SpamFolderUnavailableError());
+
+    const response = await POST(bulkRequest({ ids: ['msg-1'], action: 'spam' }));
+
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({
+      error: 'Spam folder unavailable',
+      message: 'Spam folder is missing; no messages were moved to spam',
+      code: 'spam_folder_unavailable',
+    });
+  });
+
+  it('applies the not-spam action', async () => {
+    const response = await POST(
+      bulkRequest({
+        ids: ['msg-1'],
+        action: 'notSpam',
+        payload: { sourceFolderId: 'spam-1' },
+      })
+    );
+
+    expect(response.status).toBe(200);
+    expect(mocks.bulkUpdateMessages).toHaveBeenCalledWith('account-1', {
+      ids: ['msg-1'],
+      action: 'notSpam',
+      payload: { sourceFolderId: 'spam-1' },
     });
   });
 

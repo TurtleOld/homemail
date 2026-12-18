@@ -10,9 +10,11 @@ import { Skeleton } from '@/components/ui/skeleton';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger } from '@/components/ui/dialog';
 import { toast } from 'sonner';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { ArrowLeft, Mail, FolderPlus, Trash2, Sun, Moon, Filter, Plus, Edit2, Users, Layout, Globe, Clock, Forward, AtSign, Star, Shield, AlertTriangle, CheckCircle2, XCircle, Tag, Upload, FileText, Bell, BarChart3, Database, Archive, Accessibility, Keyboard, ChevronRight, Rss, HelpCircle, Code2, RotateCcw } from 'lucide-react';
+import { ArrowLeft, Mail, FolderPlus, Trash2, Sun, Moon, Filter, Plus, Edit2, Users, Layout, Globe, Clock, Forward, AtSign, Star, Shield, AlertTriangle, CheckCircle2, XCircle, Tag, Upload, FileText, Bell, BarChart3, Database, Archive, Accessibility, Keyboard, ChevronRight, ChevronDown, Rss, HelpCircle, Code2, RotateCcw } from 'lucide-react';
 import type { Folder, SavedFilter, AutoSortRule, SieveScript } from '@/lib/types';
 import { getLocalizedFolderName } from '@/lib/folder-name';
+import { compareFolders } from '@/lib/folder-order';
+import { buildFolderTree, type FolderNode } from '@/lib/folder-tree';
 import type { FilterJob } from '@/lib/filter-job-queue';
 import { AutoSortRuleEditor } from '@/components/auto-sort-rule-editor';
 import { SieveScriptEditor } from '@/components/sieve-script-editor';
@@ -1962,6 +1964,7 @@ function FoldersTab() {
   const [editingFolder, setEditingFolder] = useState<Folder | null>(null);
   const [editFolderName, setEditFolderName] = useState('');
   const [editFolderParentId, setEditFolderParentId] = useState<string>('');
+  const [collapsedFolderIds, setCollapsedFolderIds] = useState<Set<string>>(new Set());
   const { data: folders = [], isLoading } = useQuery({
     queryKey: ['folders'],
     queryFn: getFolders,
@@ -1985,31 +1988,28 @@ function FoldersTab() {
     return editingFolder ? collect(editingFolder.id) : new Set<string>();
   }, [editingFolder, folders]);
 
+  const sortedFolders = useMemo(() => [...folders].sort(compareFolders), [folders]);
+
   const parentOptions = useMemo(
-    () => folders.filter((folder) => folder.id !== editingFolder?.id && !descendantIds.has(folder.id)),
-    [descendantIds, editingFolder?.id, folders]
+    () => sortedFolders.filter((folder) => folder.id !== editingFolder?.id && !descendantIds.has(folder.id)),
+    [descendantIds, editingFolder?.id, sortedFolders]
   );
 
-  const organizedFolders = useMemo(() => {
-    const folderMap = new Map<string, Folder & { children: Folder[] }>();
-    const rootFolders: (Folder & { children: Folder[] })[] = [];
+  // The archive folder is a system folder, but renaming it is safe and the
+  // archive lookup prefers its role, so it is listed next to the custom ones.
+  const folderTree = useMemo(() => buildFolderTree(folders), [folders]);
 
-    folders.forEach((folder) => {
-      folderMap.set(folder.id, { ...folder, children: [] });
-    });
-
-    folders.forEach((folder) => {
-      const folderWithChildren = folderMap.get(folder.id)!;
-      if (folder.parentId && folderMap.has(folder.parentId)) {
-        const parent = folderMap.get(folder.parentId)!;
-        parent.children.push(folderWithChildren);
+  const toggleFolderCollapsed = (folderId: string) => {
+    setCollapsedFolderIds((current) => {
+      const next = new Set(current);
+      if (next.has(folderId)) {
+        next.delete(folderId);
       } else {
-        rootFolders.push(folderWithChildren);
+        next.add(folderId);
       }
+      return next;
     });
-
-    return rootFolders;
-  }, [folders]);
+  };
 
   const createMutation = useMutation({
     mutationFn: (data: { name: string; parentId?: string }) => createFolder(data.name, data.parentId),
@@ -2093,7 +2093,13 @@ function FoldersTab() {
     });
   };
 
-  const renderFolderTree = (folder: Folder & { children?: Folder[] }, level = 0): React.ReactNode => {
+  const renderFolderTree = (folder: FolderNode, level = 0): React.ReactNode => {
+    const hasChildren = folder.children.length > 0;
+    const isFolderCollapsed = collapsedFolderIds.has(folder.id);
+    const folderName = getLocalizedFolderName(folder, tFolderRoles);
+    const canEdit = folder.role === 'custom' || folder.role === 'archive';
+    const canDelete = folder.role === 'custom';
+
     return (
       <div key={folder.id}>
         <div
@@ -2102,25 +2108,43 @@ function FoldersTab() {
           }`}
         >
           <div className="flex items-center gap-2 flex-1 min-w-0">
-            {folder.children && folder.children.length > 0 && (
-              <ChevronRight className="h-4 w-4 text-muted-foreground" />
+            {hasChildren && (
+              <button
+                type="button"
+                onClick={() => toggleFolderCollapsed(folder.id)}
+                aria-expanded={!isFolderCollapsed}
+                aria-label={
+                  isFolderCollapsed
+                    ? t('expandFolder', { name: folderName })
+                    : t('collapseFolder', { name: folderName })
+                }
+                className="flex h-8 w-6 shrink-0 items-center justify-center text-muted-foreground hover:text-foreground"
+              >
+                {isFolderCollapsed ? (
+                  <ChevronRight className="h-4 w-4" />
+                ) : (
+                  <ChevronDown className="h-4 w-4" />
+                )}
+              </button>
             )}
-            <span className="font-medium truncate">{getLocalizedFolderName(folder, tFolderRoles)}</span>
+            <span className="font-medium truncate">{folderName}</span>
             {folder.parentId && (
               <span className="text-xs text-muted-foreground">{t('subfolder')}</span>
             )}
           </div>
           <div className="flex items-center gap-2">
-            <Button
-              variant="ghost"
-              size="sm"
-              onClick={() => handleEdit(folder)}
-              aria-label={t('edit')}
-              title={t('edit')}
-            >
-              <Edit2 className="h-4 w-4" />
-            </Button>
-            {folder.role !== 'archive' && (
+            {canEdit && (
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => handleEdit(folder)}
+                aria-label={t('edit')}
+                title={t('edit')}
+              >
+                <Edit2 className="h-4 w-4" />
+              </Button>
+            )}
+            {canDelete && (
               <Button
                 variant="ghost"
                 size="sm"
@@ -2134,7 +2158,9 @@ function FoldersTab() {
             )}
           </div>
         </div>
-        {folder.children?.map((child) => renderFolderTree(child, level + 1))}
+        {hasChildren &&
+          !isFolderCollapsed &&
+          folder.children.map((child) => renderFolderTree(child, level + 1))}
       </div>
     );
   };
@@ -2148,12 +2174,6 @@ function FoldersTab() {
       deleteMutation.mutate(folderId);
     }
   };
-
-  // The archive folder is a system folder, but renaming it is safe and the
-  // archive lookup prefers its role, so it is listed next to the custom ones.
-  const editableFolders = organizedFolders.filter(
-    (f) => f.role === 'custom' || f.role === 'archive'
-  );
 
   return (
     <div className="space-y-6">
@@ -2188,7 +2208,7 @@ function FoldersTab() {
                   className="w-full rounded-md border border-input bg-background px-3 py-2 text-sm"
                 >
                   <option value="">{t('noParent')}</option>
-                  {folders.map((folder) => (
+                  {sortedFolders.map((folder) => (
                     <option key={folder.id} value={folder.id}>
                       {getLocalizedFolderName(folder, tFolderRoles)}
                     </option>
@@ -2199,12 +2219,12 @@ function FoldersTab() {
           </div>
 
           {isLoading && <p className="text-sm text-muted-foreground">{t('loading')}</p>}
-          {!isLoading && editableFolders.length === 0 && (
+          {!isLoading && folderTree.length === 0 && (
             <p className="text-sm text-muted-foreground">{t('empty')}</p>
           )}
-          {!isLoading && editableFolders.length > 0 && (
+          {!isLoading && folderTree.length > 0 && (
             <div className="space-y-2">
-              {editableFolders.map((folder) => renderFolderTree(folder))}
+              {folderTree.map((folder) => renderFolderTree(folder))}
             </div>
           )}
         </div>

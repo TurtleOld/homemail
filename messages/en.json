@@ -47,6 +47,7 @@
     "labelsUpdateError": "Could not update labels",
     "labelsLoadedOnly": "Labels can only be changed for loaded selected messages",
     "notSpam": "Not spam",
+    "toSpam": "To spam",
     "markRead": "Read",
     "markReadAria": "Mark as read",
     "markUnread": "Unread",
@@ -69,6 +70,7 @@
     "selectMessages": "Select messages",
     "actionError": "Action failed",
     "archiveFolderUnavailable": "Could not archive: the Archive folder is unavailable",
+    "spamFolderUnavailable": "Could not move to spam: the Spam folder is unavailable",
     "actionPartiallyApplied": "Applied to {applied} of {total} messages",
     "actionSuccess": "Action completed",
     "connectionError": "Connection error",
@@ -272,6 +274,8 @@
     "foldersSection": "Folders",
     "showMoreFolders": "More",
     "showLessFolders": "Less",
+    "expandFolder": "Expand {name}",
+    "collapseFolder": "Collapse {name}",
     "refreshFolders": "Refresh folders",
     "foldersRefreshed": "Folders refreshed",
     "refreshError": "Refresh error",
@@ -615,6 +619,8 @@
       "loading": "Loading folders...",
       "empty": "No custom folders",
       "subfolder": "(subfolder)",
+      "expandFolder": "Expand {name}",
+      "collapseFolder": "Collapse {name}",
       "nameRequired": "Enter a folder name",
       "selfParentError": "A folder cannot be its own parent",
       "systemDeleteError": "System folders cannot be deleted",
@@ -1028,5 +1034,11 @@
       "zh": "中文",
       "ar": "العربية"
     }
+  },
+  "quota": {
+    "label": "Mailbox storage",
+    "usedOf": "{used} of {limit}",
+    "available": "{available} available",
+    "almostFull": "Almost full"
   }
 }

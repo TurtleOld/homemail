@@ -3,6 +3,7 @@ import { resolveActualAccountId } from '@/lib/jmap-account-id';
 import type { JMAPFilter } from '@/lib/filter-to-jmap';
 import { SendUnknownError } from '../mail-provider';
 import {
+  JMAP_QUOTA_CAPABILITY,
   JMAP_SIEVE_CAPABILITY,
   JMAP_SUBMISSION_CAPABILITY,
   UnsupportedCapabilityError,
@@ -158,6 +159,18 @@ interface JMAPIdentity {
   name?: string;
   email: string;
   mayDelete?: boolean;
+}
+
+export interface JMAPQuota {
+  id: string;
+  resourceType: string;
+  used: number;
+  hardLimit: number;
+  scope: string;
+  name: string;
+  types: string[];
+  warnLimit?: number | null;
+  softLimit?: number | null;
 }
 
 export interface JMAPBodyPart {
@@ -889,6 +902,44 @@ export class JMAPClient {
   async getMailboxes(accountId?: string): Promise<JMAPMailbox[]> {
     const { mailboxes } = await this.getMailboxesWithState(accountId);
     return mailboxes;
+  }
+
+  /**
+   * Lists the quotas of an account through the JMAP Quota capability.
+   *
+   * RFC 9425 filters quota types by the capabilities listed in `using`, so
+   * the mail capability travels with the quota capability to keep mail
+   * storage quotas visible.
+   *
+   * Args:
+   *   accountId: JMAP account to query.
+   *
+   * Returns:
+   *   Quota objects as the server reports them.
+   *
+   * Raises:
+   *   UnsupportedCapabilityError: The server or account does not advertise quota.
+   */
+  async getQuotas(accountId?: string): Promise<JMAPQuota[]> {
+    const targetAccountId = accountId || this.accountId;
+    await this.requireCapability(JMAP_QUOTA_CAPABILITY, targetAccountId);
+    const response = await this.requestWithUsing(
+      [['Quota/get', { accountId: targetAccountId, ids: null }, '0']],
+      ['urn:ietf:params:jmap:core', 'urn:ietf:params:jmap:mail', JMAP_QUOTA_CAPABILITY]
+    );
+    const quotaResponse = response.methodResponses[0];
+    if (!quotaResponse) {
+      throw new Error('Invalid quota response');
+    }
+    if (quotaResponse[0] === 'error') {
+      const errorData = quotaResponse[1] as { description?: string };
+      throw new Error(`Quota/get error: ${errorData.description || 'unknown'}`);
+    }
+    if (quotaResponse[0] !== 'Quota/get') {
+      throw new Error('Invalid quota response');
+    }
+    const data = quotaResponse[1] as { list?: JMAPQuota[] };
+    return data.list || [];
   }
 
   async getMailboxesWithState(
