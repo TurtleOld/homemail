@@ -66,6 +66,61 @@ describe('StalwartJMAPProvider authentication', () => {
     expect(mocks.handleJMAPRequest).not.toHaveBeenCalled();
   });
 
+  it('resolves OAuth discovery through the shared resolver for a public stalwart host', async () => {
+    vi.stubEnv('STALWART_BASE_URL', 'https://stalwart.example.com');
+    vi.stubEnv('STALWART_PUBLIC_URL', 'https://mail.example.test');
+    vi.stubEnv('OAUTH_DISCOVERY_URL', '');
+    mocks.hasValidToken.mockResolvedValue(true);
+    mocks.handleJMAPRequest.mockImplementation(
+      async (requestFn: (client: unknown) => Promise<unknown>) =>
+        requestFn({
+          getSession: async () => ({
+            primaryAccounts: { mail: 'user@example.test' },
+            accounts: { 'user@example.test': { id: 'user@example.test', name: 'user@example.test' } },
+          }),
+        })
+    );
+    const StalwartJMAPProvider = await loadProvider();
+
+    await expect(new StalwartJMAPProvider().getAccount('user@example.test')).resolves.toEqual({
+      id: 'user@example.test',
+      email: 'user@example.test',
+      displayName: 'user@example.test',
+    });
+    expect(mocks.oauthConfigs[0]).toMatchObject({
+      discoveryUrl: 'https://mail.example.test/.well-known/oauth-authorization-server',
+    });
+  });
+
+  it('uses the shared discovery candidate order for an explicit public stalwart host', async () => {
+    vi.stubEnv(
+      'OAUTH_DISCOVERY_URL',
+      'https://stalwart.example.com/.well-known/oauth-authorization-server'
+    );
+    vi.stubEnv('STALWART_BASE_URL', 'http://stalwart:8080');
+    vi.stubEnv('STALWART_PUBLIC_URL', 'https://mail.example.test');
+    mocks.hasValidToken.mockResolvedValue(true);
+    mocks.handleJMAPRequest.mockImplementation(
+      async (requestFn: (client: unknown) => Promise<unknown>) =>
+        requestFn({
+          getSession: async () => ({
+            primaryAccounts: { mail: 'user@example.test' },
+            accounts: { 'user@example.test': { id: 'user@example.test', name: 'user@example.test' } },
+          }),
+        })
+    );
+    const StalwartJMAPProvider = await loadProvider();
+
+    await expect(new StalwartJMAPProvider().getAccount('user@example.test')).resolves.toEqual({
+      id: 'user@example.test',
+      email: 'user@example.test',
+      displayName: 'user@example.test',
+    });
+    expect(mocks.oauthConfigs[0]).toMatchObject({
+      discoveryUrl: 'https://stalwart.example.com/.well-known/oauth-authorization-server',
+    });
+  });
+
   it('serves the account through the OAuth client', async () => {
     mocks.hasValidToken.mockResolvedValue(true);
     mocks.handleJMAPRequest.mockImplementation(

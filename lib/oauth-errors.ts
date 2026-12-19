@@ -15,6 +15,27 @@ export class OAuthReauthorizationRequiredError extends Error {
 }
 
 /**
+ * Tell whether an error carries a structured HTTP 401 or 403 status.
+ *
+ * Free-form messages can mention Unauthorized or 401 while parsing a broken
+ * payload; only the status attached by the HTTP layer proves the credential
+ * was rejected.
+ *
+ * Args:
+ *   error: Failure raised while talking to the provider.
+ *
+ * Returns:
+ *   True when the error carries HTTP status 401 or 403.
+ */
+export function isHttpCredentialRejection(error: unknown): boolean {
+  if (!(error instanceof Error)) {
+    return false;
+  }
+  const status = (error as { status?: unknown }).status;
+  return status === 401 || status === 403;
+}
+
+/**
  * Tell whether a JMAP or token-endpoint failure means the credential is dead.
  *
  * Args:
@@ -24,13 +45,5 @@ export class OAuthReauthorizationRequiredError extends Error {
  *   True when the server definitively rejected the credential.
  */
 export function isCredentialRejection(error: unknown): boolean {
-  if (!(error instanceof Error)) {
-    return false;
-  }
-
-  if (/\b401\b|\b403\b|Unauthorized|invalid_grant|invalid_token|invalid_client|unauthorized_client/i.test(error.message)) {
-    return true;
-  }
-
-  return (error as { status?: number }).status === 401 || (error as { status?: number }).status === 403;
+  return isHttpCredentialRejection(error);
 }

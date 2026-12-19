@@ -8,6 +8,7 @@
 
 import { logger } from '@/lib/logger';
 import { OAuthReauthorizationRequiredError } from '@/lib/oauth-errors';
+import { EVENT_SOURCE_PING_SECONDS, isEventStreamContentType } from './jmap-event-source';
 
 export interface JmapSubscriptionEvent {
   type: string;
@@ -60,9 +61,10 @@ interface SharedSubscription {
 
 export const FALLBACK_POLL_INTERVAL_MS = 15_000;
 export const SSE_OPEN_TIMEOUT_MS = 10_000;
-export const SSE_ACTIVITY_TIMEOUT_MS = 30_000;
+export const SSE_ACTIVITY_TIMEOUT_MS = EVENT_SOURCE_PING_SECONDS * 2 * 1000 + 5_000;
 export const SSE_RETRY_INTERVAL_MS = 30_000;
 export const SYNC_RETRY_INTERVAL_MS = 15_000;
+export const SSE_MAX_BUFFER_CHARS = 1024 * 1024;
 
 declare global {
   var __jmapSubscriptionEntries: Map<string, SharedSubscription> | undefined;
@@ -219,6 +221,39 @@ interface ParsedSseEvent {
   data: string;
 }
 
+/**
+ * Normalizes SSE line endings across chunk boundaries.
+ *
+ * A CRLF pair split between two reads looks like two line breaks unless the
+ * trailing CR is remembered, which drops the blank line separating events.
+ *
+ * Args:
+ *   state: Pending-CR flag carried between chunks.
+ *   text: Decoded text of the latest chunk.
+ *
+ * Returns:
+ *   Text with CRLF and CR line endings converted to LF.
+ */
+function normalizeSseLineEndings(
+  state: { pendingCR: boolean },
+  text: string
+): string {
+  const out: string[] = [];
+  for (const character of text) {
+    if (state.pendingCR) {
+      state.pendingCR = false;
+      if (character === '\n') continue;
+    }
+    if (character === '\r') {
+      out.push('\n');
+      state.pendingCR = true;
+    } else {
+      out.push(character);
+    }
+  }
+  return out.join('');
+}
+
 function parseSseBlock(block: string): ParsedSseEvent | null {
   let event = 'message';
   const data: string[] = [];
@@ -282,25 +317,51 @@ function consumeEventStream(
   void (async () => {
     const reader = body.getReader();
     const decoder = new TextDecoder();
+    const lineEndings = { pendingCR: false };
     let buffer = '';
     armActivityWatchdog(entry, abortController);
 
+    /**
+     * Dispatches every complete SSE block currently buffered.
+     */
+    const dispatchCompleteBlocks = (): void => {
+      let separator = buffer.indexOf('\n\n');
+      while (separator !== -1) {
+        const block = buffer.slice(0, separator);
+        buffer = buffer.slice(separator + 2);
+        const parsed = parseSseBlock(block);
+        if (parsed && isStateChangeEvent(parsed)) {
+          void runSync(entry);
+        }
+        separator = buffer.indexOf('\n\n');
+      }
+    };
+
+    let overflowed = false;
     try {
       while (!entry.stopped && entry.mode === 'sse') {
         const { done, value } = await reader.read();
         if (done) break;
         armActivityWatchdog(entry, abortController);
-        buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
-
-        let separator = buffer.indexOf('\n\n');
-        while (separator !== -1) {
-          const block = buffer.slice(0, separator);
-          buffer = buffer.slice(separator + 2);
-          const parsed = parseSseBlock(block);
-          if (parsed && isStateChangeEvent(parsed)) {
-            void runSync(entry);
-          }
-          separator = buffer.indexOf('\n\n');
+        buffer += normalizeSseLineEndings(lineEndings, decoder.decode(value, { stream: true }));
+        if (buffer.length > SSE_MAX_BUFFER_CHARS) {
+          overflowed = true;
+          logger.warn('[jmap-subscriptions] Event source event exceeded the buffer limit; falling back to polling');
+          await reader.cancel().catch(() => {});
+          break;
+        }
+        dispatchCompleteBlocks();
+      }
+      if (!overflowed && !entry.stopped && entry.mode === 'sse') {
+        const tail = decoder.decode();
+        if (tail) {
+          buffer += normalizeSseLineEndings(lineEndings, tail);
+        }
+        if (buffer.length > SSE_MAX_BUFFER_CHARS) {
+          logger.warn('[jmap-subscriptions] Event source event exceeded the buffer limit; falling back to polling');
+          await reader.cancel().catch(() => {});
+        } else {
+          dispatchCompleteBlocks();
         }
       }
     } catch (error) {
@@ -327,7 +388,8 @@ function consumeEventStream(
 
 function withOpenTimeout<T>(
   promise: Promise<T>,
-  onTimeout: () => void
+  onTimeout: () => void,
+  onLateValue?: (value: T) => void
 ): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     let settled = false;
@@ -340,7 +402,10 @@ function withOpenTimeout<T>(
 
     promise.then(
       (value) => {
-        if (settled) return;
+        if (settled) {
+          onLateValue?.(value);
+          return;
+        }
         settled = true;
         clearTimeout(timer);
         resolve(value);
@@ -366,12 +431,39 @@ async function connectEntry(entry: SharedSubscription): Promise<void> {
   try {
     const response = await withOpenTimeout(
       entry.source.openEvents(entry.accountId, abortController.signal),
-      () => abortController.abort(new Error('Event source connection timed out'))
+      () => abortController.abort(new Error('Event source connection timed out')),
+      (lateResponse) => {
+        void lateResponse?.body?.cancel().catch(() => {});
+      }
     );
 
     if (entry.stopped) {
       await response?.body?.cancel().catch(() => {});
       return;
+    }
+
+    if (response === null) {
+      startPolling(entry);
+      return;
+    }
+
+    if (response && !response.ok) {
+      await response.body?.cancel().catch(() => {});
+      if (entry.stopped) return;
+      startPolling(entry);
+      scheduleSseRetry(entry);
+      return;
+    }
+
+    if (response) {
+      const contentType = response.headers?.get?.('content-type') ?? '';
+      if (!isEventStreamContentType(contentType)) {
+        await response.body?.cancel().catch(() => {});
+        if (entry.stopped) return;
+        startPolling(entry);
+        scheduleSseRetry(entry);
+        return;
+      }
     }
 
     if (response && response.body) {
@@ -432,11 +524,12 @@ export function subscribeToSharedJmapUpdates(
       connecting: false,
       syncQueued: false,
     };
+    entry.subscribers.add(callback);
     entries.set(accountId, entry);
     void connectEntry(entry);
+  } else {
+    entry.subscribers.add(callback);
   }
-
-  entry.subscribers.add(callback);
   let active = true;
 
   return () => {

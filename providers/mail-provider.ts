@@ -56,6 +56,19 @@ export class SendUnknownError extends Error {
   }
 }
 
+/** Reports the mailbox recovery result after canceling a scheduled send. */
+export class ScheduledSendRecoveryError extends Error {
+  constructor(readonly restoredToDrafts: boolean, options?: ErrorOptions) {
+    super(
+      restoredToDrafts
+        ? 'Scheduled send canceled. The message is in Drafts.'
+        : 'Scheduled send canceled. Could not restore the message to Drafts. Check Drafts and Sent.',
+      options
+    );
+    this.name = 'ScheduledSendRecoveryError';
+  }
+}
+
 /** Raised when a Sieve script write was rejected because the script state changed. */
 export class SieveStateMismatchError extends Error {
   constructor(message: string, options?: ErrorOptions) {

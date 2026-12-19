@@ -26,6 +26,7 @@ type CachedToken = {
 
 let cachedToken: CachedToken | null = null;
 let warnedMissingConfig = false;
+const tokenRequests = new Map<string, Promise<string>>();
 
 function readServiceAccount(): FirebaseServiceAccount | null {
   const raw = process.env.FIREBASE_SERVICE_ACCOUNT_JSON?.trim();
@@ -103,35 +104,56 @@ async function getAccessToken(serviceAccount: FirebaseServiceAccount): Promise<s
     return cachedToken.token;
   }
 
-  const response = await fetch(TOKEN_URL, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/x-www-form-urlencoded',
-    },
-    body: new URLSearchParams({
-      grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
-      assertion: createAssertion(serviceAccount),
-    }),
-    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-  });
-
-  if (!response.ok) {
-    const body = typeof response.text === 'function' ? await response.text().catch(() => '') : '';
-    throw new Error(`[fcm] OAuth token request failed: ${response.status}${body ? ` ${body}` : ''}`);
+  const pending = tokenRequests.get(key);
+  if (pending) {
+    return pending;
   }
 
-  const data = (await response.json()) as TokenResponse;
-  if (!data.access_token) {
-    throw new Error('[fcm] OAuth token response is missing access_token');
-  }
+  const request = (async () => {
+    const response = await fetch(TOKEN_URL, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+      },
+      body: new URLSearchParams({
+        grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+        assertion: createAssertion(serviceAccount),
+      }),
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    });
 
-  const expiresIn = typeof data.expires_in === 'number' ? data.expires_in : TOKEN_LIFETIME_SECONDS;
-  cachedToken = {
-    key,
-    token: data.access_token,
-    expiresAt: Date.now() + expiresIn * 1000,
-  };
-  return data.access_token;
+    if (!response.ok) {
+      const body = typeof response.text === 'function' ? await response.text().catch(() => '') : '';
+      throw new Error(`[fcm] OAuth token request failed: ${response.status}${body ? ` ${body}` : ''}`);
+    }
+
+    const data = (await response.json()) as TokenResponse;
+    if (!data.access_token) {
+      throw new Error('[fcm] OAuth token response is missing access_token');
+    }
+
+    const expiresIn =
+      typeof data.expires_in === 'number' &&
+      Number.isFinite(data.expires_in) &&
+      data.expires_in > 0
+        ? data.expires_in
+        : TOKEN_LIFETIME_SECONDS;
+    cachedToken = {
+      key,
+      token: data.access_token,
+      expiresAt: Date.now() + expiresIn * 1000,
+    };
+    return data.access_token;
+  })();
+
+  tokenRequests.set(key, request);
+  try {
+    return await request;
+  } finally {
+    if (tokenRequests.get(key) === request) {
+      tokenRequests.delete(key);
+    }
+  }
 }
 
 /**
@@ -180,6 +202,12 @@ export async function sendWakeUpPing({ topic }: { topic: string }): Promise<void
   );
 
   if (!response.ok) {
+    if (response.status === 401) {
+      const key = credentialsKey(serviceAccount);
+      if (cachedToken?.key === key && cachedToken.token === accessToken) {
+        cachedToken = null;
+      }
+    }
     const body = typeof response.text === 'function' ? await response.text().catch(() => '') : '';
     throw new Error(`[fcm] Send failed: ${response.status}${body ? ` ${body}` : ''}`);
   }

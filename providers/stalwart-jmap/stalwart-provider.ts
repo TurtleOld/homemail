@@ -1,6 +1,5 @@
 import {
   AttachmentMissingError,
-  SendUnknownError,
   type DelayedSendCapability,
   type MailProvider,
   type MessageKeywordChanges,
@@ -63,6 +62,8 @@ import { OAuthJMAPClient } from '@/lib/oauth-jmap-client';
 import { readStorage, writeStorage } from '@/lib/storage';
 import { keywordPatchPath } from '@/lib/label-keywords';
 import { OAuthReauthorizationRequiredError } from '@/lib/oauth-errors';
+import { resolveOAuthDiscoveryUrls } from '@/lib/oauth-discovery-url';
+import { EVENT_SOURCE_PING_SECONDS, isEventStreamContentType } from './jmap-event-source';
 import {
   subscribeToSharedJmapUpdates,
   type JmapSubscriptionEvent,
@@ -135,57 +136,17 @@ interface StalwartConfig {
 }
 
 const baseUrl = process.env.STALWART_BASE_URL || 'http://stalwart:8080';
-const isInternalBaseUrl =
-  baseUrl.includes('stalwart') ||
-  baseUrl.includes('localhost') ||
-  baseUrl.includes('127.0.0.1') ||
-  /^http:\/\/\d+\.\d+\.\d+\.\d+/.test(baseUrl);
-
-let oauthDiscoveryUrl = process.env.OAUTH_DISCOVERY_URL;
-let isPublicDiscoveryUrl = false;
-
+const oauthDiscoveryUrl = resolveOAuthDiscoveryUrls({
+  STALWART_BASE_URL: baseUrl,
+  STALWART_PUBLIC_URL: process.env.STALWART_PUBLIC_URL,
+  OAUTH_DISCOVERY_URL: process.env.OAUTH_DISCOVERY_URL,
+})[0];
 if (oauthDiscoveryUrl) {
-  try {
-    const url = new URL(oauthDiscoveryUrl);
-    isPublicDiscoveryUrl =
-      url.protocol === 'https:' &&
-      !url.hostname.includes('localhost') &&
-      !url.hostname.includes('127.0.0.1') &&
-      !/^\d+\.\d+\.\d+\.\d+$/.test(url.hostname);
-  } catch {}
-}
-
-if (!oauthDiscoveryUrl || oauthDiscoveryUrl.includes('example.com')) {
-  if (isInternalBaseUrl) {
-    oauthDiscoveryUrl = baseUrl.replace(/\/$/, '') + '/.well-known/oauth-authorization-server';
-    logger.debug(
-      `[StalwartProvider] Using internal discovery URL from STALWART_BASE_URL: ${oauthDiscoveryUrl}`
-    );
-  } else {
-    const publicUrl = process.env.STALWART_PUBLIC_URL;
-    if (publicUrl) {
-      oauthDiscoveryUrl = publicUrl.replace(/\/$/, '') + '/.well-known/oauth-authorization-server';
-      logger.debug(
-        `[StalwartProvider] OAuth discovery URL determined from STALWART_PUBLIC_URL: ${oauthDiscoveryUrl}`
-      );
-    } else {
-      logger.error(
-        `[StalwartProvider] OAuth discovery URL not configured. OAUTH_DISCOVERY_URL: ${process.env.OAUTH_DISCOVERY_URL || 'not set'}, STALWART_PUBLIC_URL: ${process.env.STALWART_PUBLIC_URL || 'not set'}, STALWART_BASE_URL: ${baseUrl}`
-      );
-    }
-  }
-} else if (isPublicDiscoveryUrl && isInternalBaseUrl) {
-  const internalDiscoveryUrl =
-    baseUrl.replace(/\/$/, '') + '/.well-known/oauth-authorization-server';
-  logger.debug(
-    `[StalwartProvider] OAUTH_DISCOVERY_URL is public (${process.env.OAUTH_DISCOVERY_URL}), but STALWART_BASE_URL is internal. Using internal URL for request: ${internalDiscoveryUrl}`
-  );
-  logger.debug(
-    `[StalwartProvider] Public URL will be used for normalizing endpoints in discovery response`
-  );
-  oauthDiscoveryUrl = internalDiscoveryUrl;
+  logger.debug(`[StalwartProvider] Using OAuth discovery URL: ${oauthDiscoveryUrl}`);
 } else {
-  logger.debug(`[StalwartProvider] Using explicit OAUTH_DISCOVERY_URL: ${oauthDiscoveryUrl}`);
+  logger.error(
+    `[StalwartProvider] OAuth discovery URL not configured. OAUTH_DISCOVERY_URL: ${process.env.OAUTH_DISCOVERY_URL || 'not set'}, STALWART_PUBLIC_URL: ${process.env.STALWART_PUBLIC_URL || 'not set'}, STALWART_BASE_URL: ${baseUrl}`
+  );
 }
 
 const config: StalwartConfig = {
@@ -224,7 +185,7 @@ function keywordPatchForChanges(changes: MessageKeywordChanges): Record<string, 
   for (const [key, value] of Object.entries(changes)) {
     if (key === 'add' || key === 'remove') continue;
     if (value === true || value === false || value === null) {
-      patch[keywordPatchPath(key)] = value;
+      patch[keywordPatchPath(key)] = value === false ? null : value;
     }
   }
   for (const keyword of changes.remove ?? []) {
@@ -648,16 +609,43 @@ function buildBodyStructure(
   const inlineParts = attachmentParts.filter((part) => part.disposition === 'inline');
   const regularParts = attachmentParts.filter((part) => part.disposition !== 'inline');
   // Inline images referenced from the HTML belong in multipart/related next to
-  // the body, or clients show them as separate attachments instead of in place.
-  // RFC 2387 section 3.1 requires the type parameter naming the root part.
-  const rootType = typeof bodyPart.type === 'string' ? bodyPart.type : 'text/html';
-  const bodyWithInline =
-    inlineParts.length > 0
-      ? {
-          type: `multipart/related; type="${rootType}"`,
-          subParts: [bodyPart, ...inlineParts],
-        }
-      : bodyPart;
+  // the HTML part, or clients show them as separate attachments instead of in
+  // place. RFC 8621 EmailBodyPart.type carries only the media type.
+  let bodyWithInline = bodyPart;
+  if (inlineParts.length > 0) {
+    const mediaType =
+      typeof bodyPart.type === 'string'
+        ? bodyPart.type.split(';')[0].trim().toLowerCase()
+        : '';
+    const alternativeParts = Array.isArray(bodyPart.subParts)
+      ? (bodyPart.subParts as Array<Record<string, unknown>>)
+      : undefined;
+    if (mediaType === 'multipart/alternative' && alternativeParts && alternativeParts.length > 0) {
+      const htmlIndex = alternativeParts.findIndex(
+        (part) =>
+          typeof part.type === 'string' &&
+          part.type.split(';')[0].trim().toLowerCase() === 'text/html'
+      );
+      const index = htmlIndex >= 0 ? htmlIndex : alternativeParts.length - 1;
+      const related = {
+        type: 'multipart/related',
+        subParts: [alternativeParts[index]!, ...inlineParts],
+      };
+      bodyWithInline = {
+        ...bodyPart,
+        subParts: [
+          ...alternativeParts.slice(0, index),
+          related,
+          ...alternativeParts.slice(index + 1),
+        ],
+      };
+    } else {
+      bodyWithInline = {
+        type: 'multipart/related',
+        subParts: [bodyPart, ...inlineParts],
+      };
+    }
+  }
 
   if (regularParts.length === 0) {
     return bodyWithInline;
@@ -2707,7 +2695,8 @@ export class StalwartJMAPProvider implements MailProvider {
     const patch = { [keywordPatchPath(keyword)]: null };
     await client.bulkSetEmails(
       Object.fromEntries(ids.map((id) => [id, patch])),
-      actualAccountId
+      actualAccountId,
+      { ignoreNotFound: true }
     );
   }
 
@@ -2766,11 +2755,18 @@ export class StalwartJMAPProvider implements MailProvider {
         const trashMailbox = mailboxes.find((mb) => mb.role === 'trash');
 
         if (trashMailbox) {
-          const deletingFromTrash = action.payload?.sourceFolderId === trashMailbox.id;
+          const sourceFolderId = action.payload?.sourceFolderId
+            ? await this.cachedMailboxId(
+                client,
+                actualAccountId,
+                action.payload.sourceFolderId,
+                { fresh: true }
+              )
+            : undefined;
+          const deletingFromTrash = sourceFolderId === trashMailbox.id;
 
           try {
             if (!deletingFromTrash) {
-              const sourceFolderId = action.payload?.sourceFolderId;
               const updates: Record<string, Record<string, unknown>> = {};
               for (const id of action.ids) {
                 updates[id] =
@@ -3156,9 +3152,7 @@ export class StalwartJMAPProvider implements MailProvider {
 
       const mailboxes = await client.getMailboxes(actualAccountId);
       const targetFolderId = message.folderId || 'inbox';
-      const targetMailbox = mailboxes.find(
-        (mb) => mb.id === targetFolderId || mb.role === targetFolderId
-      );
+      const targetMailbox = findMailboxForFolder(mailboxes, targetFolderId);
 
       if (!targetMailbox) {
         throw new Error(`Target folder ${targetFolderId} not found`);
@@ -3994,7 +3988,7 @@ export class StalwartJMAPProvider implements MailProvider {
         signal,
         types: ['Email', 'EmailDelivery', 'Mailbox'],
         closeafter: 'no',
-        ping: 10,
+        ping: EVENT_SOURCE_PING_SECONDS,
       });
     }
 
@@ -4007,12 +4001,12 @@ export class StalwartJMAPProvider implements MailProvider {
         ? client.buildEventSourceUrl(session.eventSourceUrl, {
             types: ['Email', 'EmailDelivery', 'Mailbox'],
             closeafter: 'no',
-            ping: 10,
+            ping: EVENT_SOURCE_PING_SECONDS,
           })
         : expandEventSourceUrl(session.eventSourceUrl, {
             types: ['Email', 'EmailDelivery', 'Mailbox'],
             closeafter: 'no',
-            ping: 10,
+            ping: EVENT_SOURCE_PING_SECONDS,
           });
     const authorization = (client as unknown as { authHeader?: string }).authHeader;
     const response = await fetch(url, {
@@ -4023,7 +4017,15 @@ export class StalwartJMAPProvider implements MailProvider {
       signal,
     });
     if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
       throw new Error(`Event source failed: ${response.status} ${response.statusText}`);
+    }
+    const contentType = response.headers?.get?.('content-type') ?? '';
+    if (!isEventStreamContentType(contentType)) {
+      await response.body?.cancel().catch(() => {});
+      throw new Error(
+        `Event source returned unexpected Content-Type: ${contentType || 'missing'}`
+      );
     }
     return response;
   }
@@ -4184,7 +4186,7 @@ export class StalwartJMAPProvider implements MailProvider {
    * Args:
    *   accountId: Account whose VacationResponse is written.
    *   updates: Properties to change on the singleton.
-   *   options: Optional conditional write guard for the Sieve script state.
+   *   options: Optional conditional write guard from VacationResponse/get.
    */
   async setVacationResponse(
     accountId: string,
@@ -4317,8 +4319,9 @@ export class StalwartJMAPProvider implements MailProvider {
    *
    * Only a pending submission may be released; a canceled or finalized
    * submission is reported as a conflict instead of creating a second
-   * delivery. When the new submission is rejected after the old one was
-   * canceled, the message is moved back to Drafts so the user keeps it.
+   * delivery. The cancellation also moves the message to Drafts through
+   * `onSuccessUpdateEmail`, so the retry can move it back to Sent only when it
+   * succeeds and a failed retry leaves it in Drafts.
    *
    * Args:
    *   accountId: Account owning the submission.
@@ -4362,7 +4365,10 @@ export class StalwartJMAPProvider implements MailProvider {
     }
 
     try {
-      await client.cancelEmailSubmission(submissionId, actualAccountId);
+      await client.cancelEmailSubmission(submissionId, actualAccountId, {
+        emailId: submission.emailId,
+        moveToMailboxId: drafts.id,
+      });
     } catch (error) {
       if (error instanceof Error && error.name === 'CannotUnsendError') {
         const conflict = new Error('Scheduled message has already been sent');
@@ -4372,29 +4378,9 @@ export class StalwartJMAPProvider implements MailProvider {
       throw error;
     }
 
-    try {
-      await client.sendEmail(submission.emailId, actualAccountId, submission.identityId, {
-        sentMailboxId: sent.id,
-      });
-    } catch (error) {
-      // A SendUnknownError means the server may have accepted the submission;
-      // returning the message to Drafts would invite a duplicate delivery.
-      if (!(error instanceof SendUnknownError)) {
-        try {
-          await client.setEmailFlags(submission.emailId, {
-            accountId: actualAccountId,
-            mailboxIds: { [drafts.id]: true },
-            'keywords/$draft': true,
-          });
-        } catch (restoreError) {
-          logger.error(
-            '[StalwartProvider] Failed to restore a message to Drafts after a rejected immediate submission:',
-            restoreError,
-          );
-        }
-      }
-      throw error;
-    }
+    await client.sendEmail(submission.emailId, actualAccountId, submission.identityId, {
+      sentMailboxId: sent.id,
+    });
     return submission.emailId;
   }
 

@@ -119,6 +119,24 @@ describe('StalwartJMAPProvider importMessage', () => {
     );
   });
 
+  it('resolves the spam role to the junk mailbox', async () => {
+    const client = importClient();
+    client.getMailboxes.mockResolvedValue([
+      { id: 'inbox-1', role: 'inbox', name: 'Inbox' },
+      { id: 'junk-1', role: 'junk', name: 'Junk' },
+    ]);
+
+    await providerWithClient(client).importMessage('account-1', {
+      emlContent: RAW_EML,
+      folderId: 'spam',
+    });
+
+    const [methodCalls] = client.request.mock.calls[0] as [
+      Array<[string, Record<string, any>, string]>,
+    ];
+    expect(methodCalls[0]![1].emails.message1.mailboxIds).toEqual({ 'junk-1': true });
+  });
+
   it('reports the server refusal from Email/import', async () => {
     const client = importClient();
     client.request.mockResolvedValue({

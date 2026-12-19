@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { JMAPClient } from '@/providers/stalwart-jmap/jmap-client';
 import { StalwartJMAPProvider } from '@/providers/stalwart-jmap/stalwart-provider';
+import { SendUnknownError } from '@/providers/mail-provider';
 
 function providerWithClient(client: unknown) {
   const provider = new StalwartJMAPProvider();
@@ -128,21 +129,21 @@ describe('StalwartJMAPProvider sendMessage', () => {
       type: 'multipart/mixed',
       subParts: [
         {
-          type: 'multipart/related; type="multipart/alternative"',
+          type: 'multipart/alternative',
           subParts: [
+            { partId: 'plain', type: 'text/plain' },
             {
-              type: 'multipart/alternative',
+              type: 'multipart/related',
               subParts: [
-                { partId: 'plain', type: 'text/plain' },
                 { partId: 'html', type: 'text/html' },
+                {
+                  blobId: 'blob-logo',
+                  type: 'image/png',
+                  name: 'logo.png',
+                  disposition: 'inline',
+                  cid: 'logo@homemail',
+                },
               ],
-            },
-            {
-              blobId: 'blob-logo',
-              type: 'image/png',
-              name: 'logo.png',
-              disposition: 'inline',
-              cid: 'logo@homemail',
             },
           ],
         },
@@ -151,6 +152,48 @@ describe('StalwartJMAPProvider sendMessage', () => {
           type: 'application/pdf',
           name: 'report.pdf',
           disposition: 'attachment',
+        },
+      ],
+    });
+  });
+
+  it('sends inline images inside the HTML branch of the alternative body', async () => {
+    const createAndSendEmail = vi.fn().mockResolvedValue('email-1');
+    const uploadBlob = vi.fn().mockResolvedValue('blob-logo');
+    const provider = providerWithClient({ ...sendClient(createAndSendEmail), uploadBlob });
+
+    await provider.sendMessage('account-1', {
+      to: ['recipient@example.test'],
+      subject: 'Inline image',
+      html: '<p><img src="cid:logo@homemail"></p>',
+      attachments: [
+        {
+          filename: 'logo.png',
+          mime: 'image/png',
+          data: Buffer.from('png-bytes'),
+          disposition: 'inline',
+          contentId: 'logo@homemail',
+        },
+      ],
+    });
+
+    const sent = createAndSendEmail.mock.calls[0]![0] as { email: Record<string, any> };
+    expect(sent.email.bodyStructure).toEqual({
+      type: 'multipart/alternative',
+      subParts: [
+        { partId: 'plain', type: 'text/plain' },
+        {
+          type: 'multipart/related',
+          subParts: [
+            { partId: 'html', type: 'text/html' },
+            {
+              blobId: 'blob-logo',
+              type: 'image/png',
+              name: 'logo.png',
+              disposition: 'inline',
+              cid: 'logo@homemail',
+            },
+          ],
         },
       ],
     });
@@ -229,6 +272,68 @@ describe('JMAPClient sendEmail', () => {
         keywords: { $seen: true },
       },
     });
+  });
+
+  it('rethrows a credential rejection from sendEmail without wrapping it in SendUnknownError', async () => {
+    const client = new JMAPClient('https://stalwart.example.test', 'token', 'account-1');
+    vi.spyOn(client, 'getSession').mockResolvedValue(SUBMISSION_SESSION as never);
+    vi.spyOn(client, 'getIdentities').mockResolvedValue([
+      { id: 'identity-main', email: 'user@example.test' },
+    ]);
+    const rejection = Object.assign(new Error('JMAP request failed: 401'), { status: 401 });
+    vi.spyOn(client, 'requestWithUsing').mockRejectedValue(rejection);
+
+    const failure = await client
+      .sendEmail('email-1', 'account-1', 'identity-main')
+      .catch((caught: unknown) => caught);
+
+    expect(failure).toBe(rejection);
+    expect(failure).not.toBeInstanceOf(SendUnknownError);
+  });
+
+  it('rethrows a credential rejection from createAndSendEmail without wrapping it in SendUnknownError', async () => {
+    const client = new JMAPClient('https://stalwart.example.test', 'token', 'account-1');
+    vi.spyOn(client, 'getSession').mockResolvedValue(SUBMISSION_SESSION as never);
+    const rejection = Object.assign(new Error('JMAP request failed: 403'), { status: 403 });
+    vi.spyOn(client, 'requestWithUsing').mockRejectedValue(rejection);
+
+    const failure = await client
+      .createAndSendEmail({
+        accountId: 'account-1',
+        identityId: 'identity-main',
+        email: { to: [{ email: 'recipient@example.test' }] },
+      })
+      .catch((caught: unknown) => caught);
+
+    expect(failure).toBe(rejection);
+    expect(failure).not.toBeInstanceOf(SendUnknownError);
+  });
+
+  it('treats malformed JSON mentioning Unauthorized as an unknown send outcome', async () => {
+    const client = new JMAPClient('https://stalwart.example.test', 'token', 'account-1');
+    vi.spyOn(client, 'getSession').mockResolvedValue(SUBMISSION_SESSION as never);
+    vi.spyOn(client, 'getIdentities').mockResolvedValue([
+      { id: 'identity-main', email: 'user@example.test' },
+    ]);
+    const fetchMock = vi.fn(
+      async () =>
+        new Response('Unauthorized', {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    try {
+      const failure = await client
+        .sendEmail('email-1', 'account-1', 'identity-main')
+        .catch((caught: unknown) => caught);
+
+      expect(failure).toBeInstanceOf(SendUnknownError);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it('refuses to submit from an address the account has no identity for', async () => {

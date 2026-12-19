@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import { OAuthDiscovery, resolveOAuthDiscoveryUrls } from '@/lib/oauth-discovery';
+import { fetchOAuthEndpoint } from '@/lib/oauth-http';
 import { consumeOAuthState, isStateRecentlyConsumed } from '@/lib/oauth-state-store';
 import { OAuthTokenStore, withAccountTokenLock } from '@/lib/oauth-token-store';
 import { clearRefreshFailureCache } from '@/lib/oauth-jmap-client';
@@ -288,7 +289,7 @@ export async function GET(request: NextRequest) {
     tokenBody.append('client_id', clientId);
     tokenBody.append('code_verifier', codeVerifier); // PKCE proof
 
-    const tokenResponse = await fetch(endpoints.token_endpoint, {
+    const tokenResponse = await fetchOAuthEndpoint(endpoints.token_endpoint, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/x-www-form-urlencoded',

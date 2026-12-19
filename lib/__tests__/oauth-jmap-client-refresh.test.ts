@@ -158,6 +158,67 @@ describe('OAuthJMAPClient.refreshToken', () => {
     expect(redeemedRefreshTokens).toEqual(['refresh-token-v1']);
   });
 
+  it('refuses a token endpoint redirect to another origin', async () => {
+    const fetchMock = vi.fn(async (url: string | URL, _init?: RequestInit) => {
+      if (String(url) === 'https://idp.example.test/token') {
+        return new Response('', {
+          status: 307,
+          headers: { Location: 'https://evil.example.test/token' },
+        });
+      }
+      return new Response(
+        JSON.stringify({ access_token: 'leaked-token', expires_in: 3600 }),
+        { status: 200 }
+      );
+    });
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+    const client = new OAuthJMAPClient({
+      discoveryUrl: 'https://idp.example.test/.well-known/oauth-authorization-server',
+      clientId: 'client-1',
+      baseUrl: 'https://stalwart.example.test',
+      accountId: 'account-redirect',
+    });
+
+    await expect(client.refreshToken()).rejects.toThrow(/origin|redirect/i);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect((fetchMock.mock.calls[0]?.[1] as RequestInit).redirect).toBe('manual');
+    expect(mocks.saveRefreshedToken).not.toHaveBeenCalled();
+  });
+
+  it('follows a same-origin redirect of the token endpoint', async () => {
+    const fetchMock = vi.fn(async (url: string | URL, _init?: RequestInit) => {
+      if (String(url) === 'https://idp.example.test/token') {
+        return new Response('', {
+          status: 307,
+          headers: { Location: '/token-v2' },
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          access_token: 'new-access-token',
+          refresh_token: 'refresh-token-v2',
+          expires_in: 3600,
+        }),
+        { status: 200 }
+      );
+    });
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+    const client = new OAuthJMAPClient({
+      discoveryUrl: 'https://idp.example.test/.well-known/oauth-authorization-server',
+      clientId: 'client-1',
+      baseUrl: 'https://stalwart.example.test',
+      accountId: 'account-same-origin',
+    });
+
+    await client.refreshToken();
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(String(fetchMock.mock.calls[1]?.[0])).toBe('https://idp.example.test/token-v2');
+    expect(mocks.saveRefreshedToken).toHaveBeenCalledTimes(1);
+  });
+
   it('stops hitting the token endpoint for a confirmed-dead refresh token until the cooldown elapses', async () => {
     let fetchCalls = 0;
     globalThis.fetch = vi.fn(async () => {

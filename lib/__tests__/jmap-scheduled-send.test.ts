@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { JMAPClient } from '@/providers/stalwart-jmap/jmap-client';
+import { JMAPClient, MAX_SCHEDULED_SUBMISSION_PAGES } from '@/providers/stalwart-jmap/jmap-client';
 import { StalwartJMAPProvider } from '@/providers/stalwart-jmap/stalwart-provider';
 import { resolveJmapCapabilities } from '@/providers/stalwart-jmap/jmap-capabilities';
 import { DelayedSendError, SendRejectedError, SendUnknownError } from '@/providers/mail-provider';
@@ -365,6 +365,131 @@ describe('JMAPClient delayed submissions', () => {
     expect(getEmails).toHaveBeenCalledWith(['email-pending'], expect.any(Object));
   });
 
+  it('queries delayed submissions newest first and stops after the page limit', async () => {
+    const client = clientWithSession();
+    let queryCalls = 0;
+    const requestWithUsing = vi.spyOn(client, 'requestWithUsing').mockImplementation(async (calls) => {
+      const method = calls[0]![0];
+      if (method === 'EmailSubmission/query') {
+        queryCalls += 1;
+        const position = (queryCalls - 1) * 100;
+        return {
+          methodResponses: [
+            [
+              'EmailSubmission/query',
+              {
+                ids: Array.from({ length: 100 }, (_, index) => `sub-${position + index}`),
+                position,
+                total: 100_000,
+              },
+              '0',
+            ],
+          ],
+        };
+      }
+      return { methodResponses: [['EmailSubmission/get', { list: [] }, '0']] };
+    });
+
+    await expect(client.getScheduledSubmissions('account-1')).resolves.toEqual([]);
+
+    expect(queryCalls).toBe(MAX_SCHEDULED_SUBMISSION_PAGES);
+    const firstQueryArguments = requestWithUsing.mock.calls[0]![0][0]![1];
+    expect(firstQueryArguments.sort).toEqual([{ property: 'sentAt', isAscending: false }]);
+  });
+
+  it('cancels a held submission and moves its message to Drafts in one request', async () => {
+    const client = clientWithSession();
+    const requestWithUsing = vi.spyOn(client, 'requestWithUsing').mockResolvedValue({
+      methodResponses: [
+        ['EmailSubmission/set', { updated: { 'sub-1': null } }, '0'],
+        ['Email/set', { updated: { 'email-1': null } }, '0'],
+      ],
+    });
+
+    await client.cancelEmailSubmission('sub-1', 'account-1', {
+      emailId: 'email-1',
+      moveToMailboxId: 'drafts-1',
+    });
+
+    const [methodCalls] = requestWithUsing.mock.calls[0]!;
+    expect(methodCalls).toHaveLength(1);
+    expect(methodCalls[0]![0]).toBe('EmailSubmission/set');
+    expect(methodCalls[0]![1]).toMatchObject({
+      accountId: 'account-1',
+      update: { 'sub-1': { undoStatus: 'canceled' } },
+      onSuccessUpdateEmail: {
+        'sub-1': {
+          mailboxIds: { 'drafts-1': true },
+          keywords: { $draft: true },
+        },
+      },
+    });
+  });
+
+  it.each([true, false])(
+    'retries a rejected move after canceling a submission (recovery succeeds: %s)',
+    async (recoverySucceeds) => {
+      const client = clientWithSession();
+      vi.spyOn(client, 'requestWithUsing').mockResolvedValue({
+        methodResponses: [
+          ['EmailSubmission/set', { updated: { 'sub-1': null } }, '0'],
+          [
+            'Email/set',
+            { notUpdated: { 'email-1': { type: 'forbidden', description: 'mailbox locked' } } },
+            '0',
+          ],
+        ],
+      });
+      const request = vi.spyOn(client, 'request').mockResolvedValue({
+        methodResponses: [[
+          'Email/set',
+          recoverySucceeds
+            ? { updated: { 'email-1': null } }
+            : { notUpdated: { 'email-1': { type: 'forbidden' } } },
+          '0',
+        ]],
+      });
+
+      await expect(
+        client.cancelEmailSubmission('sub-1', 'account-1', {
+          emailId: 'email-1',
+          moveToMailboxId: 'drafts-1',
+        })
+      ).rejects.toMatchObject({
+        name: 'ScheduledSendRecoveryError',
+        restoredToDrafts: recoverySucceeds,
+      });
+      expect(request).toHaveBeenCalledOnce();
+      expect(request.mock.calls[0]?.[0]).toEqual([[
+        'Email/set',
+        {
+          accountId: 'account-1',
+          update: {
+            'email-1': { mailboxIds: { 'drafts-1': true }, 'keywords/$draft': true },
+          },
+        },
+        '0',
+      ]]);
+    }
+  );
+
+  it('reports a missing implicit Email/set response when canceling a submission', async () => {
+    const client = clientWithSession();
+    vi.spyOn(client, 'requestWithUsing').mockResolvedValue({
+      methodResponses: [['EmailSubmission/set', { updated: { 'sub-1': null } }, '0']],
+    });
+    vi.spyOn(client, 'request').mockResolvedValue({
+      methodResponses: [['Email/set', { updated: { 'email-1': null } }, '0']],
+    });
+
+    await expect(
+      client.cancelEmailSubmission('sub-1', 'account-1', {
+        emailId: 'email-1',
+        moveToMailboxId: 'drafts-1',
+      })
+    ).rejects.toMatchObject({ restoredToDrafts: true });
+  });
+
   it('reports cannotUnsend when the server refuses to cancel a submission', async () => {
     const client = clientWithSession();
     vi.spyOn(client, 'requestWithUsing').mockResolvedValue({
@@ -548,7 +673,7 @@ describe('StalwartJMAPProvider delayed sending', () => {
     },
   );
 
-  it('sends a held message immediately by canceling and resubmitting it', async () => {
+  it('moves the message out of Sent atomically with the cancellation before resubmitting', async () => {
     const order: string[] = [];
     const client = {
       getSession: vi.fn().mockResolvedValue({
@@ -572,21 +697,29 @@ describe('StalwartJMAPProvider delayed sending', () => {
       cancelEmailSubmission: vi.fn(async () => {
         order.push('cancel');
       }),
-      sendEmail: vi.fn().mockResolvedValue('submission-2'),
+      setEmailFlags: vi.fn(),
+      sendEmail: vi.fn(async () => {
+        order.push('send');
+        return 'submission-2';
+      }),
     };
     const provider = providerWithClient(client);
 
     await expect(provider.sendScheduledSubmissionNow('account-1', 'sub-1')).resolves.toBe(
       'email-1'
     );
-    expect(order).toEqual(['mailboxes', 'cancel']);
-    expect(client.cancelEmailSubmission).toHaveBeenCalledWith('sub-1', 'account-1');
+    expect(order).toEqual(['mailboxes', 'cancel', 'send']);
+    expect(client.cancelEmailSubmission).toHaveBeenCalledWith('sub-1', 'account-1', {
+      emailId: 'email-1',
+      moveToMailboxId: 'drafts-1',
+    });
+    expect(client.setEmailFlags).not.toHaveBeenCalled();
     expect(client.sendEmail).toHaveBeenCalledWith('email-1', 'account-1', 'identity-main', {
       sentMailboxId: 'sent-1',
     });
   });
 
-  it('does not restore the message to Drafts when the immediate submission result is unknown', async () => {
+  it('keeps the message in Drafts when the immediate submission result is unknown', async () => {
     const client = {
       getSession: vi.fn().mockResolvedValue({
         primaryAccounts: { mail: 'account-1' },
@@ -605,14 +738,21 @@ describe('StalwartJMAPProvider delayed sending', () => {
         { id: 'sent-1', role: 'sent' },
       ]),
       sendEmail: vi.fn().mockRejectedValue(new SendUnknownError('connection reset')),
-      setEmailFlags: vi.fn().mockResolvedValue(undefined),
+      setEmailFlags: vi.fn(),
     };
     const provider = providerWithClient(client);
 
     await expect(
       provider.sendScheduledSubmissionNow('account-1', 'sub-1')
     ).rejects.toBeInstanceOf(SendUnknownError);
+    expect(client.cancelEmailSubmission).toHaveBeenCalledWith('sub-1', 'account-1', {
+      emailId: 'email-1',
+      moveToMailboxId: 'drafts-1',
+    });
     expect(client.setEmailFlags).not.toHaveBeenCalled();
+    expect(client.cancelEmailSubmission.mock.invocationCallOrder[0]).toBeLessThan(
+      client.sendEmail.mock.invocationCallOrder[0]
+    );
   });
 
   it('rejects send-now for a finalized submission without resubmitting', async () => {
@@ -668,7 +808,7 @@ describe('StalwartJMAPProvider delayed sending', () => {
     expect(client.sendEmail).not.toHaveBeenCalled();
   });
 
-  it('restores the message to Drafts when the immediate submission is rejected', async () => {
+  it('keeps the message in Drafts when the immediate submission is rejected', async () => {
     const client = {
       getSession: vi.fn().mockResolvedValue({
         primaryAccounts: { mail: 'account-1' },
@@ -689,22 +829,21 @@ describe('StalwartJMAPProvider delayed sending', () => {
       sendEmail: vi.fn().mockRejectedValue(
         new SendRejectedError('Email submission rejected: forbiddenFrom', { code: 'forbiddenFrom' }),
       ),
-      setEmailFlags: vi.fn().mockResolvedValue(undefined),
+      setEmailFlags: vi.fn(),
     };
     const provider = providerWithClient(client);
 
     await expect(
       provider.sendScheduledSubmissionNow('account-1', 'sub-1')
     ).rejects.toThrow('forbiddenFrom');
-    expect(client.cancelEmailSubmission).toHaveBeenCalledWith('sub-1', 'account-1');
-    expect(client.setEmailFlags).toHaveBeenCalledWith('email-1', {
-      accountId: 'account-1',
-      mailboxIds: { 'drafts-1': true },
-      'keywords/$draft': true,
+    expect(client.cancelEmailSubmission).toHaveBeenCalledWith('sub-1', 'account-1', {
+      emailId: 'email-1',
+      moveToMailboxId: 'drafts-1',
     });
+    expect(client.setEmailFlags).not.toHaveBeenCalled();
   });
 
-  it('does not restore Drafts when JMAP EmailSubmission/set answers serverFail', async () => {
+  it('moves to Drafts before resubmitting and does not restore again on serverFail', async () => {
     const sessionWithSubmission = {
       apiUrl: 'https://stalwart.example.test/jmap',
       downloadUrl: 'https://stalwart.example.test/jmap/download/{accountId}/{blobId}/{name}',
@@ -763,6 +902,10 @@ describe('StalwartJMAPProvider delayed sending', () => {
     await expect(
       provider.sendScheduledSubmissionNow('account-1', 'sub-1')
     ).rejects.toBeInstanceOf(SendUnknownError);
+    expect(jmapClient.cancelEmailSubmission).toHaveBeenCalledWith('sub-1', 'account-1', {
+      emailId: 'email-1',
+      moveToMailboxId: 'drafts-1',
+    });
     expect(setEmailFlags).not.toHaveBeenCalled();
   });
 })

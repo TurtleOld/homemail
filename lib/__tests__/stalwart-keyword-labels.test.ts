@@ -116,6 +116,43 @@ describe('StalwartJMAPProvider native label keywords', () => {
     });
   });
 
+  it('writes null instead of false when removing a keyword through a direct patch', async () => {
+    const setEmailFlags = vi.fn().mockResolvedValue(undefined);
+    const provider = providerWithClient({
+      getSession: vi.fn().mockResolvedValue(SESSION),
+      setEmailFlags,
+    });
+
+    await provider.updateMessageKeywords('account-1', 'message-1', { $label_work: false });
+
+    expect(setEmailFlags).toHaveBeenCalledWith('message-1', {
+      accountId: 'jmap-account',
+      'keywords/$label_work': null,
+    });
+  });
+
+  it('still reports other keyword removal failures', async () => {
+    const queryEmails = vi.fn().mockResolvedValue({
+      ids: ['message-1'],
+      position: 0,
+      total: 1,
+    });
+    const bulkSetEmails = vi.fn().mockRejectedValue(
+      Object.assign(new Error('JMAP email set error: message-1 forbidden'), {
+        notUpdated: { 'message-1': { type: 'forbidden' } },
+      })
+    );
+    const provider = providerWithClient({
+      getSession: vi.fn().mockResolvedValue(SESSION),
+      queryEmails,
+      bulkSetEmails,
+    });
+
+    await expect(
+      provider.removeKeywordFromMessages('account-1', '$label_work')
+    ).rejects.toThrow(/forbidden/i);
+  });
+
   it('removes a deleted label keyword from every message that carries it', async () => {
     const queryEmails = vi
       .fn()
@@ -145,6 +182,7 @@ describe('StalwartJMAPProvider native label keywords', () => {
         'message-3': { 'keywords/$label_work': null },
       },
       'jmap-account',
+      { ignoreNotFound: true },
     );
   });
 

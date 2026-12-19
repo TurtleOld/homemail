@@ -154,6 +154,23 @@ describe('GET /api/auth/oauth/callback destination', () => {
     expect(response.headers.get('location')).toBe('https://mail.example.test/en/mail');
   });
 
+  it('refuses a token exchange redirect to another origin', async () => {
+    mocks.consumeOAuthState.mockResolvedValue({ codeVerifier: 'verifier-1' });
+    mocks.fetch.mockReset();
+    mocks.fetch.mockResolvedValue(
+      new Response('', {
+        status: 307,
+        headers: { Location: 'https://evil.example.test/token' },
+      })
+    );
+
+    const response = await GET(callbackRequest());
+
+    expect(response.headers.get('location')).toContain('error_code=oauth_failed');
+    expect(mocks.fetch).toHaveBeenCalledTimes(1);
+    expect((mocks.fetch.mock.calls[0]?.[1] as RequestInit).redirect).toBe('manual');
+  });
+
   it('gives the token exchange request an explicit timeout', async () => {
     mocks.consumeOAuthState.mockResolvedValue({ codeVerifier: 'verifier-1' });
     const timeoutSpy = vi.spyOn(AbortSignal, 'timeout');

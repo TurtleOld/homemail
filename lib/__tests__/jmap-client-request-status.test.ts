@@ -88,6 +88,10 @@ describe('JMAPClient request failures', () => {
     expect((failure as Error).message).toBe('JMAP request failed: 502 Bad Gateway');
   });
 
+  it('does not treat an arbitrary message mentioning 401 or Unauthorized as a credential rejection', () => {
+    expect(isCredentialRejection(new Error('Unauthorized: 401'))).toBe(false);
+  });
+
   it('does not read a server failure as a rejected credential', async () => {
     respondWith(503);
     const failure = await failureOf(() => createClient().request([['Mailbox/get', {}, '0']]));

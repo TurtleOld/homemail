@@ -123,6 +123,31 @@ describe('OAuthJMAPClient.revokeToken', () => {
     });
   });
 
+  it('does not follow a revocation redirect to another origin', async () => {
+    mocks.fetch.mockReset();
+    mocks.fetch.mockImplementation(
+      async () =>
+        new Response('', {
+          status: 302,
+          headers: { Location: 'https://evil.example.test/revoke' },
+        })
+    );
+
+    await client().revokeToken(token());
+
+    expect(mocks.fetch).toHaveBeenCalled();
+    expect(
+      mocks.fetch.mock.calls.every(
+        ([url]) => String(url) === 'https://mail.example.test/oauth/revoke'
+      )
+    ).toBe(true);
+    expect((mocks.fetch.mock.calls[0]?.[1] as RequestInit).redirect).toBe('manual');
+    expect(mocks.warn).toHaveBeenCalledWith(
+      '[OAuth] Token revocation failed',
+      expect.objectContaining({ hint: expect.any(String) })
+    );
+  });
+
   it('does nothing when the server advertises no revocation endpoint', async () => {
     mocks.getDiscovery.mockResolvedValue({
       issuer: 'https://mail.example.test',

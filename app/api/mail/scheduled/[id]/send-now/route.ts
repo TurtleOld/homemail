@@ -3,6 +3,7 @@ import { getSession } from '@/lib/session';
 import { getMailProviderForAccount } from '@/lib/get-provider';
 import { logger } from '@/lib/logger';
 import { oauthReauthorizationResponse } from '@/lib/mail-route-errors';
+import { ScheduledSendRecoveryError, SendUnknownError } from '@/providers/mail-provider';
 
 /**
  * Releases a held submission immediately.
@@ -32,6 +33,23 @@ export async function POST(
     const reauthorization = oauthReauthorizationResponse(error);
     if (reauthorization) {
       return reauthorization;
+    }
+    if (error instanceof ScheduledSendRecoveryError) {
+      logger.error('[scheduled] Could not release the message:', error);
+      return NextResponse.json(
+        { error: error.message, code: 'scheduled_send_canceled' },
+        { status: 502 }
+      );
+    }
+    if (error instanceof SendUnknownError) {
+      logger.error('[scheduled] Send outcome unknown:', error);
+      return NextResponse.json(
+        {
+          error: 'Send outcome is unknown; check Sent before retrying',
+          code: 'send_outcome_unknown',
+        },
+        { status: 502 },
+      );
     }
     const message = error instanceof Error ? error.message : '';
     if (message.includes('not found')) {

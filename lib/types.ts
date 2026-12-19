@@ -315,6 +315,7 @@ export type SieveScript = {
 
 export type VacationResponse = {
   id: string;
+  state?: string;
   isEnabled: boolean;
   fromDate: string | null;
   toDate: string | null;

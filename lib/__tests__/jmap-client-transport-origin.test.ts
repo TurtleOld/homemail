@@ -372,6 +372,111 @@ describe('JMAP client redirect origin pinning', () => {
   });
 });
 
+describe('JMAP event source redirects and response handling', () => {
+  it('follows a trusted same-origin redirect of the event source', async () => {
+    const client = newClient();
+    vi.spyOn(client, 'getSession').mockResolvedValue(ACCOUNT_SESSION as never);
+    const fetchMock = vi.fn(async (url: string | URL) => {
+      if (String(url).includes('/jmap/events/')) {
+        return new Response('', {
+          status: 302,
+          headers: { Location: '/jmap/events-v2/?types=Email' },
+        });
+      }
+      if (String(url).includes('/jmap/events-v2/')) {
+        return new Response('event: state\ndata: {}\n\n', {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        });
+      }
+      return new Response('unexpected request', { status: 500 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const response = await client.openEventSource();
+
+    expect(response?.ok).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(String(fetchMock.mock.calls[1]?.[0])).toBe(
+      'https://mail.example.test/jmap/events-v2/?types=Email'
+    );
+    expect(fetchInit(fetchMock, 0).redirect).toBe('manual');
+  });
+
+  it('rejects an event source redirect outside the trusted origins', async () => {
+    const client = newClient();
+    vi.spyOn(client, 'getSession').mockResolvedValue(ACCOUNT_SESSION as never);
+    let cancelled = false;
+    const fetchMock = vi.fn(async () => {
+      const body = new ReadableStream<Uint8Array>({
+        cancel() {
+          cancelled = true;
+        },
+      });
+      return new Response(body, {
+        status: 302,
+        headers: { Location: 'https://evil.example.test/events' },
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(client.openEventSource()).rejects.toBeInstanceOf(UntrustedOriginError);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(cancelled).toBe(true);
+  });
+
+  it('cancels the response body when the event source answers with an error status', async () => {
+    const client = newClient();
+    vi.spyOn(client, 'getSession').mockResolvedValue(ACCOUNT_SESSION as never);
+    let cancelled = false;
+    const body = new ReadableStream<Uint8Array>({
+      cancel() {
+        cancelled = true;
+      },
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(body, { status: 500, statusText: 'Server Error' }))
+    );
+
+    await expect(client.openEventSource()).rejects.toThrow(/500/);
+    expect(cancelled).toBe(true);
+  });
+
+  it.each([401, 403])('preserves HTTP %i from event source and blob upload', async (status) => {
+    const client = newClient();
+    vi.spyOn(client, 'getSession').mockResolvedValue(ACCOUNT_SESSION as never);
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(null, { status })));
+
+    await expect(client.openEventSource()).rejects.toMatchObject({ status });
+    await expect(client.uploadBlob(Buffer.from('data'))).rejects.toMatchObject({ status });
+  });
+
+  it('cancels the response body when the event source is not a text event stream', async () => {
+    const client = newClient();
+    vi.spyOn(client, 'getSession').mockResolvedValue(ACCOUNT_SESSION as never);
+    let cancelled = false;
+    const body = new ReadableStream<Uint8Array>({
+      cancel() {
+        cancelled = true;
+      },
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(body, {
+            status: 200,
+            headers: { 'Content-Type': 'application/json; note=text/event-stream' },
+          })
+      )
+    );
+
+    await expect(client.openEventSource()).rejects.toThrow(/content-type/i);
+    expect(cancelled).toBe(true);
+  });
+});
+
 describe('JMAP event source opening timeout', () => {
   it('aborts a hung event source connection', async () => {
     vi.useFakeTimers();

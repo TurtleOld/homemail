@@ -143,6 +143,103 @@ describe('sendWakeUpPing', () => {
     expect(calls.filter((call) => call.url.endsWith('/messages:send'))).toHaveLength(2);
   });
 
+  it('drops the cached token when FCM answers 401 and uses a fresh one next time', async () => {
+    const calls: FetchCall[] = [];
+    const tokens = ['access-1', 'access-2'];
+    let sends = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init?: RequestInit) => {
+        calls.push({ url, init });
+        if (url === TOKEN_URL) {
+          const token = tokens.shift();
+          const payload = { access_token: token, expires_in: 3600, token_type: 'Bearer' };
+          return {
+            ok: true,
+            status: 200,
+            json: async () => payload,
+            text: async (): Promise<string> => JSON.stringify(payload),
+          };
+        }
+        sends += 1;
+        if (sends === 1) {
+          return {
+            ok: false,
+            status: 401,
+            json: async () => ({}),
+            text: async () => 'unauthorized',
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ name: 'projects/homemail-test/messages/2' }),
+          text: async (): Promise<string> => '',
+        };
+      })
+    );
+    const { sendWakeUpPing } = await loadFcm();
+
+    await expect(sendWakeUpPing({ topic: 'homemail-user-acc-1' })).rejects.toThrow(/401/);
+    await sendWakeUpPing({ topic: 'homemail-user-acc-1' });
+
+    expect(calls.filter((call) => call.url === TOKEN_URL)).toHaveLength(2);
+    const lastSend = calls.filter((call) => call.url.endsWith('/messages:send')).at(-1)!;
+    expect(new Headers(lastSend.init?.headers).get('authorization')).toBe('Bearer access-2');
+  });
+
+  it('deduplicates concurrent token requests', async () => {
+    const calls: FetchCall[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init?: RequestInit) => {
+        calls.push({ url, init });
+        if (url === TOKEN_URL) {
+          await new Promise((resolve) => setTimeout(resolve, 10));
+          const payload = { access_token: 'shared-token', expires_in: 3600, token_type: 'Bearer' };
+          return {
+            ok: true,
+            status: 200,
+            json: async () => payload,
+            text: async (): Promise<string> => JSON.stringify(payload),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ name: 'projects/homemail-test/messages/1' }),
+          text: async (): Promise<string> => '',
+        };
+      })
+    );
+    const { sendWakeUpPing } = await loadFcm();
+
+    await Promise.all([
+      sendWakeUpPing({ topic: 'homemail-user-acc-1' }),
+      sendWakeUpPing({ topic: 'homemail-user-acc-2' }),
+    ]);
+
+    expect(calls.filter((call) => call.url === TOKEN_URL)).toHaveLength(1);
+    const sends = calls.filter((call) => call.url.endsWith('/messages:send'));
+    expect(sends).toHaveLength(2);
+    expect(
+      sends.every(
+        (call) => new Headers(call.init?.headers).get('authorization') === 'Bearer shared-token'
+      )
+    ).toBe(true);
+  });
+
+  it('falls back to the default lifetime when expires_in is not a positive finite number', async () => {
+    const calls = stubFcmFetch({ access_token: 'access-token', expires_in: 0, token_type: 'Bearer' });
+    const { sendWakeUpPing } = await loadFcm();
+
+    await sendWakeUpPing({ topic: 'homemail-user-acc-1' });
+    await sendWakeUpPing({ topic: 'homemail-user-acc-2' });
+
+    expect(calls.filter((call) => call.url === TOKEN_URL)).toHaveLength(1);
+    expect(calls.filter((call) => call.url.endsWith('/messages:send'))).toHaveLength(2);
+  });
+
   it('sends nothing for an empty topic', async () => {
     const calls = stubFcmFetch();
     const { sendWakeUpPing } = await loadFcm();
