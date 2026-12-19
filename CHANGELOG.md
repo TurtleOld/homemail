@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.10.1](https://github.com/TurtleOld/homemail/compare/v0.10.0...v0.10.1) (2026-12-19)
+
+
+### Continuous Integration
+
+* **docker:** убрать сборку linux/arm64 под QEMU ([#263](https://github.com/TurtleOld/homemail/issues/263)) ([a918fcd](https://github.com/TurtleOld/homemail/commit/a918fcd31ee7d124c09f8146efe336cc3f5bc0e6))
+
 ## [0.10.0](https://github.com/TurtleOld/homemail/compare/v0.9.1...v0.10.0) (2026-12-19)
 
 
