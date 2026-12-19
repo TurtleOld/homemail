@@ -76,7 +76,8 @@ describe('POST /api/mail/filters/rules/auto-sort/run', () => {
     expect(mocks.checkRateLimit).toHaveBeenCalledWith(
       'account-1:203.0.113.10',
       'auto_sort_run',
-      expect.anything()
+      expect.anything(),
+      '203.0.113.10'
     );
     expect(mocks.processAutoSortRules).toHaveBeenCalledWith('account-1');
     release?.();

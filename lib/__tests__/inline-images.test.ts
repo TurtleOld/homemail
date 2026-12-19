@@ -138,6 +138,81 @@ describe('resolveInlineImageSources', () => {
     );
   });
 
+  it('rewrites an image tag whose attribute value contains a closing angle bracket', () => {
+    const attachments: DraftAttachment[] = [
+      {
+        filename: 'inline.png',
+        mime: 'image/png',
+        disposition: 'inline',
+        contentId: 'inline@homemail',
+        previewSrc: preview,
+      },
+    ];
+    const html = `<img alt=">" src="${preview}" data-cid="inline@homemail">`;
+
+    expect(resolveInlineImageSources(html, attachments)).toBe(
+      '<img alt=">" src="cid:inline@homemail">'
+    );
+  });
+
+  it('rewrites an unquoted src attribute', () => {
+    const attachments: DraftAttachment[] = [
+      {
+        filename: 'inline.png',
+        mime: 'image/png',
+        disposition: 'inline',
+        contentId: 'inline@homemail',
+        previewSrc: preview,
+      },
+    ];
+
+    expect(resolveInlineImageSources(`<img src=${preview}>`, attachments)).toBe(
+      '<img src="cid:inline@homemail">'
+    );
+  });
+
+  it('rewrites src without touching data-src when both attributes are present', () => {
+    const attachments: DraftAttachment[] = [
+      {
+        filename: 'inline.png',
+        mime: 'image/png',
+        disposition: 'inline',
+        contentId: 'inline@homemail',
+        previewSrc: preview,
+      },
+    ];
+    const html = `<img data-src="${preview}" src="${preview}">`;
+
+    expect(resolveInlineImageSources(html, attachments)).toBe(
+      `<img data-src="${preview}" src="cid:inline@homemail">`
+    );
+  });
+
+  it('escapes attribute values written into an image tag', () => {
+    const src = '/api/mail/resources/image/new" onerror="alert(1)';
+
+    const refreshed = refreshInlinePreviewSources(
+      '<img data-cid="logo@homemail" src="old">',
+      new Map([['logo@homemail', src]])
+    );
+
+    expect(refreshed).toBe(
+      '<img data-cid="logo@homemail" src="/api/mail/resources/image/new&quot; onerror=&quot;alert(1)">'
+    );
+  });
+
+  it('updates the image source while preserving markup examples in its alt text', () => {
+    const alt = `alt='Example: src="sample.png" > preview'`;
+    const html = `<img ${alt} src="old.png" data-cid="logo@homemail">`;
+
+    const refreshed = refreshInlinePreviewSources(
+      html,
+      new Map([['logo@homemail', 'new.png']])
+    );
+
+    expect(refreshed).toBe(`<img ${alt} src="new.png" data-cid="logo@homemail">`);
+  });
+
   it('keeps matching cid references and drops raw data URLs without a backing part', () => {
     const html = '<img src="cid:already@homemail"><img src="data:image/png;base64,AAAA">';
 
@@ -363,6 +438,19 @@ describe('preview and paste helpers', () => {
     });
     expect(content).toBe('png-bytes');
     expect(extracted.html).toBe('<p>Text</p>');
+  });
+
+  it('removes an unsafe image tag whose alt attribute contains a closing angle bracket', () => {
+    const html =
+      '<p>Before</p><img alt=">" src="data:image/png;base64,cG5nLWJ5dGVz"><p>After</p>';
+
+    expect(stripUnsafeInlineImageTags(html)).toBe('<p>Before</p><p>After</p>');
+    expect(extractInlineImageFilesFromHtml(html).html).toBe('<p>Before</p><p>After</p>');
+    const prepared = preparePastedHtmlInlineImages(html);
+    expect(prepared.images).toHaveLength(1);
+    expect(prepared.html).toBe(
+      `<p>Before</p><img data-cid="${prepared.images[0]!.contentId}" alt=">" src="data:image/png;base64,cG5nLWJ5dGVz"><p>After</p>`
+    );
   });
 
   it('uses the shared inline image size limit', () => {

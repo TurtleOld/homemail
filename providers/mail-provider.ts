@@ -208,6 +208,11 @@ export interface MailProvider {
     messageId: string,
     changes: MessageKeywordChanges
   ): Promise<void>;
+  /** Patches native JMAP keywords of several messages in batched updates. */
+  updateMessagesKeywords?(
+    accountId: string,
+    updates: Record<string, MessageKeywordChanges>
+  ): Promise<void>;
   /** Removes a keyword from every message of the account that carries it. */
   removeKeywordFromMessages(accountId: string, keyword: string): Promise<void>;
   bulkUpdateMessages(

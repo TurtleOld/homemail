@@ -34,6 +34,9 @@ describe('buildPrintDocument', () => {
     });
 
     expect(document).toContain('<title>Quarterly report</title>');
+    expect(document).toContain(
+      '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; img-src \'self\' data:; style-src \'unsafe-inline\'">'
+    );
     expect(document).toContain('Alice &lt;alice@example.test&gt;');
     expect(document).toContain('Bob &lt;bob@example.test&gt;');
     expect(document).toContain('Carol &lt;carol@example.test&gt;');

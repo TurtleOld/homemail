@@ -34,6 +34,56 @@ describe('JMAPClient Email/set notUpdated handling', () => {
     );
   });
 
+  it('continues applying later batches when the first batch reports a notFound rejection', async () => {
+    const client = clientWithMockedRequest(['Email/set', {}, '0'], 1);
+    const request = (
+      client as unknown as {
+        request: {
+          mockImplementation: (
+            fn: (methodCalls: Array<[string, Record<string, any>, string]>) => Promise<unknown>
+          ) => void;
+          mock: { calls: Array<[Array<[string, Record<string, any>, string]>]> };
+        };
+      }
+    ).request;
+    request.mockImplementation(async (methodCalls) => {
+      const update = methodCalls[0]?.[1]?.update ?? {};
+      const ids = Object.keys(update);
+      if (ids.includes('message-1')) {
+        return {
+          methodResponses: [
+            ['Email/set', { updated: {}, notUpdated: { 'message-1': { type: 'notFound' } } }, '0'],
+          ],
+        };
+      }
+      return {
+        methodResponses: [
+          [
+            'Email/set',
+            {
+              updated: Object.fromEntries(ids.map((id) => [id, null])),
+            },
+            '0',
+          ],
+        ],
+      };
+    });
+
+    await expect(
+      client.bulkSetEmails({
+        'message-1': { 'keywords/$label_work': true },
+        'message-2': { 'keywords/$label_work': true },
+      })
+    ).rejects.toMatchObject({
+      notUpdated: { 'message-1': { type: 'notFound' } },
+    });
+
+    const sentBatches = request.mock.calls.map(([calls]) =>
+      Object.keys(calls[0]?.[1]?.update ?? {})
+    );
+    expect(sentBatches).toEqual([['message-1'], ['message-2']]);
+  });
+
   it('bulkSetEmails resolves when every message was actually updated', async () => {
     const client = clientWithMockedRequest([
       'Email/set',

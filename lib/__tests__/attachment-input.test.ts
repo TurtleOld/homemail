@@ -78,6 +78,30 @@ describe('attachmentInputSchema', () => {
     ).toBe(true);
   });
 
+  it('rejects content ids with characters that can break markup', () => {
+    for (const contentId of ['a"b@homemail', "a'b@homemail", 'a>b@homemail', 'a<b@homemail', 'a b@homemail']) {
+      expect(
+        attachmentInputSchema.safeParse({
+          filename: 'inline.png',
+          mime: 'image/png',
+          disposition: 'inline',
+          contentId,
+          data: 'cG5n',
+        }).success,
+        `contentId ${JSON.stringify(contentId)} should be rejected`
+      ).toBe(false);
+    }
+    expect(
+      attachmentInputSchema.safeParse({
+        filename: 'inline.png',
+        mime: 'image/png',
+        disposition: 'inline',
+        contentId: 'inline+tag@homemail',
+        data: 'cG5n',
+      }).success
+    ).toBe(true);
+  });
+
   it('rejects an unknown disposition', () => {
     expect(
       attachmentInputSchema.safeParse({

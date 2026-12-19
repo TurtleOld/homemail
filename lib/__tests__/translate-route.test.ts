@@ -21,10 +21,33 @@ const ENV_KEYS = [
 
 const originalEnv = Object.fromEntries(ENV_KEYS.map((key) => [key, process.env[key]]));
 
-function post(body: unknown) {
+/**
+ * Builds a GET request for the translate route.
+ *
+ * Args:
+ *   headers: Additional request headers.
+ *
+ * Returns:
+ *   The request handed to the route handler.
+ */
+function get(headers: Record<string, string> = {}) {
+  return new NextRequest('https://app.example.test/api/translate', { headers });
+}
+
+/**
+ * Builds a POST request for the translate route.
+ *
+ * Args:
+ *   body: JSON payload to translate.
+ *   headers: Additional request headers.
+ *
+ * Returns:
+ *   The request handed to the route handler.
+ */
+function post(body: unknown, headers: Record<string, string> = {}) {
   return new NextRequest('https://app.example.test/api/translate', {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: { 'content-type': 'application/json', ...headers },
     body: JSON.stringify(body),
   });
 }
@@ -34,6 +57,7 @@ describe('/api/translate provider routing', () => {
     for (const key of ENV_KEYS) {
       delete process.env[key];
     }
+    vi.clearAllMocks();
     mocks.getSession.mockResolvedValue({ accountId: 'account-1' });
     mocks.checkRateLimit.mockReturnValue({ allowed: true, remaining: 29, resetAt: 0 });
   });
@@ -55,7 +79,7 @@ describe('/api/translate provider routing', () => {
     const fetchMock = vi.fn();
     vi.stubGlobal('fetch', fetchMock);
 
-    const response = await GET();
+    const response = await GET(get());
 
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({
@@ -79,7 +103,7 @@ describe('/api/translate provider routing', () => {
     });
     vi.stubGlobal('fetch', fetchMock);
 
-    const response = await GET();
+    const response = await GET(get());
 
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({
@@ -99,7 +123,7 @@ describe('/api/translate provider routing', () => {
     const fetchMock = vi.fn().mockRejectedValue(new Error('unreachable'));
     vi.stubGlobal('fetch', fetchMock);
 
-    const response = await GET();
+    const response = await GET(get());
 
     expect(response.status).toBe(200);
     expect(response.headers.get('cache-control')).toBe('no-store');
@@ -109,6 +133,52 @@ describe('/api/translate provider routing', () => {
       external: false,
       languages: [],
     });
+  });
+
+  it('rejects an unauthenticated status request before reading translation config', async () => {
+    process.env.TRANSLATE_PROVIDER = 'libretranslate';
+    process.env.LIBRETRANSLATE_URL = 'http://route-unauthorized.example.test:5000';
+    mocks.getSession.mockResolvedValue(null);
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+
+    const response = await GET(get({ cookie: 'mail_session=1' }));
+
+    expect(response.status).toBe(401);
+    expect(await response.json()).toEqual({ error: 'Unauthorized' });
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(mocks.checkRateLimit).not.toHaveBeenCalled();
+  });
+
+  it('rate limits the status endpoint for a signed-in member', async () => {
+    mocks.checkRateLimit.mockReturnValue({ allowed: false, remaining: 0, resetAt: 1234 });
+    const request = get();
+
+    const response = await GET(request);
+
+    expect(response.status).toBe(429);
+    expect(await response.json()).toEqual({ error: 'Too many requests', resetAt: 1234 });
+    expect(mocks.checkRateLimit).toHaveBeenCalledWith(
+      'account-1:unknown',
+      'translate',
+      request,
+      'unknown'
+    );
+  });
+
+  it('rejects an unauthenticated translation request before reporting provider status', async () => {
+    mocks.getSession.mockResolvedValue(null);
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+
+    const response = await POST(
+      post({ text: 'привет', targetLang: 'en', provider: 'libretranslate' }, { cookie: 'mail_session=1' })
+    );
+
+    expect(response.status).toBe(401);
+    expect(await response.json()).toEqual({ error: 'Unauthorized' });
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(mocks.checkRateLimit).not.toHaveBeenCalled();
   });
 
   it('rejects translation with a disabled status and no outbound request', async () => {
