@@ -5,24 +5,18 @@ services:
       dockerfile: Dockerfile
     container_name: homemail-webclient-dev
     restart: unless-stopped
-    environment:
-      - NODE_ENV=production
-      - PORT=3000
-      - STALWART_BASE_URL=http://stalwart:8080
-      - STALWART_SMTP_HOST=stalwart
-      - STALWART_SMTP_PORT=465
-      - STALWART_SMTP_SECURE=true
     env_file:
       - ./config/translate.env
       - .env
     depends_on:
+      - stalwart
       - libretranslate
     volumes:
       - ./data:/app/data
     networks:
       - homemail-network
     healthcheck:
-      test: ['CMD', 'wget', '--quiet', '--tries=1', '--spider', 'http://localhost:3000/api/health']
+      test: ['CMD', 'wget', '--quiet', '--tries=1', '--spider', 'http://127.0.0.1:3000/api/health']
       interval: 30s
       timeout: 10s
       retries: 5
@@ -56,6 +50,8 @@ services:
     restart: unless-stopped
     environment:
       - LT_LOAD_ONLY=ru,en
+    volumes:
+      - libretranslate-models:/home/libretranslate/.local
     networks:
       - homemail-network
     healthcheck:
@@ -83,7 +79,6 @@ services:
     restart: unless-stopped
     ports:
       - '127.0.0.1:1080:80'
-      - '1443:443'
     volumes:
       - ./config/nginx/default.conf:/etc/nginx/conf.d/default.conf:ro
     depends_on:
@@ -92,7 +87,7 @@ services:
     networks:
       - homemail-network
     healthcheck:
-      test: ['CMD', 'wget', '--quiet', '--tries=1', '--spider', 'http://localhost/api/health']
+      test: ['CMD', 'wget', '--quiet', '--tries=1', '--spider', 'http://127.0.0.1/api/health']
       interval: 30s
       timeout: 10s
       retries: 3
@@ -101,6 +96,8 @@ volumes:
   stalwart-etc:
     driver: local
   stalwart-data:
+    driver: local
+  libretranslate-models:
     driver: local
 
 networks:

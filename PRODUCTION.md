@@ -8,6 +8,9 @@
 - Nginx (рекомендуется) или другой reverse proxy
 - SSL сертификат (Let's Encrypt)
 - Доступ к Stalwart Mail Server 0.16
+- RAM: не менее 6 GB для Docker-стека с LibreTranslate (суммарные лимиты compose —
+  около 5.25 GB: webmail 1 GB, Stalwart 2 GB, LibreTranslate 2 GB, Nginx 256 MB);
+  без перевода достаточно 4 GB
 
 ## Варианты развертывания
 
@@ -44,6 +47,14 @@
    docker compose -f docker-compose.production.yml up -d
    ```
 
+   Стек включает Stalwart 0.16, `webmail`, локальный `libretranslate` и Nginx.
+   Перевод по умолчанию настроен в `config/translate.env`
+   (`TRANSLATE_PROVIDER=libretranslate`, `TRANSLATE_API_URL=http://libretranslate:5000`)
+   и может быть переопределён в `.env.production` (вплоть до `disabled` или
+   `google`). Модели ru/en хранятся в именованном томе `libretranslate-models`
+   (`/home/libretranslate/.local`) и скачиваются при первом старте; суммарные
+   лимиты памяти стека с LibreTranslate — около 5.25 GB.
+
 5. **Проверка статуса:**
 
    ```bash
@@ -63,12 +74,15 @@ git pull
 ./deploy.sh production
 ```
 
-`deploy.sh` скачивает только образ веб-клиента, обновляет только сервис `webmail`
-(`up -d --no-deps webmail`) без `down` (работающий Stalwart не останавливается),
-перезапускает nginx и передаёт
-`docker-compose.migrate.yml` в каждый вызов compose, если файл лежит рядом. Скрипт
-также отказывается запускать Stalwart, в томе которого нет отметки `.migrated-v016`.
-Для Docker-обновления Node.js на хосте не нужен.
+`deploy.sh` скачивает образы `webmail` и `libretranslate`, обновляет эти два
+сервиса (`up -d --no-deps webmail libretranslate`) без `down` (работающий Stalwart
+не останавливается), перезапускает nginx и передаёт
+`docker-compose.migrate.yml` в каждый вызов compose, если файл лежит рядом. До
+старта скрипт проверяет, что каталог `./data` принадлежит `1001:1001`, и при
+несовпадении показывает команду `sudo chown -R 1001:1001 data`. Скрипт также
+отказывается запускать Stalwart, в томе которого нет отметки `.migrated-v016`.
+В режиме `dev` скрипт проверяет `.env`, а не `.env.production`. Для
+Docker-обновления Node.js на хосте не нужен.
 
 Обновлять compose вручную можно только после того, как «Переход с Stalwart 0.15 на
 0.16» в `DEPLOYMENT.md` выполнен до конца: первый старт 0.16 поверх базы 0.15
@@ -82,8 +96,8 @@ git pull
 COMPOSE="docker compose -f docker-compose.production.yml"
 [ -f docker-compose.migrate.yml ] && COMPOSE="$COMPOSE -f docker-compose.migrate.yml"
 
-$COMPOSE pull webmail
-$COMPOSE up -d --no-deps webmail
+$COMPOSE pull webmail libretranslate
+$COMPOSE up -d --no-deps webmail libretranslate
 $COMPOSE restart nginx
 ```
 
@@ -106,8 +120,10 @@ npm ci --production=false
 # 2. Соберите приложение
 NODE_ENV=production npm run build
 
-# 3. Запустите с PM2
-pm2 start npm --name "mailclient" -- start
+# 3. Подготовьте статику standalone и запустите с PM2
+cp -r .next/static .next/standalone/.next/
+cp -r public .next/standalone/
+pm2 start .next/standalone/server.js --name "mailclient"
 
 # 4. Сохраните конфигурацию PM2
 pm2 save
@@ -158,9 +174,14 @@ pm2 delete mailclient    # Удаление
    cd /opt/mailclient
    sudo -u www-data npm ci --production=false
    sudo -u www-data npm run build
-   sudo -u www-data cp -r .next/standalone/. /opt/mailclient/
+   sudo -u www-data cp -r .next/static .next/standalone/.next/
+   sudo -u www-data cp -r public .next/standalone/
    sudo -u www-data mkdir -p /opt/mailclient/data
    ```
+
+   `mailclient.service` запускает
+   `node /opt/mailclient/.next/standalone/server.js`; исходники и `package.json`
+   в `/opt/mailclient` не перезаписываются.
 
 5. **Запустите сервис:**
    ```bash
@@ -274,6 +295,18 @@ TRUST_PROXY=true
 # Дополнительные origin-хосты для проверки CSRF/Origin (через запятую)
 ALLOWED_ORIGIN_HOSTS=example.com
 
+# Необязательно: дополнительные origin для URL из JMAP session
+# (apiUrl, downloadUrl, uploadUrl, eventSourceUrl), например отдельный blob-хост
+# ALLOWED_STALWART_ORIGINS=https://blobs.example.com
+
+# Перевод: Docker Compose подключает config/translate.env с локальным
+# libretranslate (TRANSLATE_PROVIDER=libretranslate,
+# TRANSLATE_API_URL=http://libretranslate:5000); значения ниже переопределяют его
+TRANSLATE_PROVIDER=libretranslate
+TRANSLATE_API_URL=http://libretranslate:5000
+# LIBRETRANSLATE_URL=
+# LIBRETRANSLATE_API_KEY=
+
 # Необязательно: каталог локальных данных (в production по умолчанию /app/data)
 # DATA_DIR=/app/data
 
@@ -299,6 +332,14 @@ production-ответов и помечает cookie как Secure. Без не�
 `ALLOWED_ORIGIN_HOSTS` перечисляет через запятую дополнительные хосты, которым
 разрешено быть источником изменяющих запросов. Основной origin берётся из
 `NEXT_PUBLIC_APP_URL` (или из заголовков доверенного прокси).
+
+`ALLOWED_STALWART_ORIGINS` задаёт необязательный список origin через запятую для
+URL из JMAP session (`apiUrl`, `downloadUrl`, `uploadUrl`, `eventSourceUrl`),
+которым разрешено получать bearer-токен HomeMail. Origin `STALWART_BASE_URL`
+доверен всегда; дополнительные нужны, например, для отдельного blob-хоста или
+HTTPS-хоста за прокси. Настройки перевода по умолчанию приходят из
+`config/translate.env`; `.env.production` может выбрать `libretranslate`, `google`
+или `disabled`.
 
 `NEXT_PUBLIC_APP_URL` задаёт публичный базовый адрес и имеет приоритет над
 заголовками прокси: без него редиректы после входа могут указывать на
@@ -378,7 +419,7 @@ curl https://<домен>/api/health
 
 3. **Резервное копирование:**
    Настройте автоматическое резервное копирование конфигурации и данных.
-   CLI-копия (`npm run backup`) шифрует локальные данные HomeMail из `DATA_DIR`: сессии, учётные записи, настройки, контакты, группы, шаблоны, метки, правила, OAuth-токены и очередь отправки. Письма, Sieve-скрипты и состояние OAuth в Stalwart в неё не входят — их копируйте на почтовом сервере отдельно. Для шифрования бэкапов задайте `BACKUP_ENCRYPTION_KEY` (или `SESSION_SECRET`) длиной не менее 32 символов; подробнее см. раздел «Бэкапы» в [DEPLOYMENT.md](./DEPLOYMENT.md#бэкапы).
+   CLI-копия (`npm run backup`) шифрует локальные данные HomeMail из `DATA_DIR`: сессии, учётные записи, настройки, контакты, группы, шаблоны, метки, правила и OAuth-токены. Письма, Sieve-скрипты, назначения меток и состояние OAuth в Stalwart в неё не входят — их копируйте на почтовом сервере отдельно. Для шифрования бэкапов задайте `BACKUP_ENCRYPTION_KEY` (или `SESSION_SECRET`) длиной не менее 32 символов; подробнее см. раздел «Бэкапы» в [DEPLOYMENT.md](./DEPLOYMENT.md#бэкапы).
 
 4. **Rate Limiting:**
    Убедитесь, что rate limiting включен (включен по умолчанию).
@@ -386,13 +427,15 @@ curl https://<домен>/api/health
 ## Масштабирование
 
 HomeMail рассчитан на один экземпляр с одним общим каталогом `DATA_DIR`.
-Сессии, настройки, очередь и файловые блокировки хранятся в этом каталоге, а
-rate limiting ведётся в памяти процесса, поэтому несколько независимых инстансов
-за load balancer не поддерживаются (подробнее — в разделе «Ограничения хранения»
-[DEPLOYMENT.md](./DEPLOYMENT.md#ограничения-хранения)).
+Сессии, настройки и остальные локальные данные хранятся в SQLite-базе
+`DATA_DIR/homemail.db` в режиме WAL; файловых блокировок и локальной очереди
+отправки нет (отложенная отправка и Undo Send живут на стороне Stalwart через JMAP
+`EmailSubmission`), а rate limiting ведётся в памяти процесса, поэтому несколько
+независимых инстансов за load balancer не поддерживаются (подробнее — в разделе
+«Ограничения хранения» [DEPLOYMENT.md](./DEPLOYMENT.md#ограничения-хранения)).
 
 Масштабирование — только вертикальное: увеличьте ресурсы сервера (CPU: минимум
-2 ядра, RAM: минимум 2GB, рекомендуется 4GB+, диск: SSD).
+2 ядра, RAM: минимум 6 GB для стека с LibreTranslate, диск: SSD).
 
 ## Troubleshooting
 
@@ -436,18 +479,24 @@ git pull
 COMPOSE="docker compose -f docker-compose.production.yml"
 [ -f docker-compose.migrate.yml ] && COMPOSE="$COMPOSE -f docker-compose.migrate.yml"
 
-$COMPOSE pull webmail
-$COMPOSE up -d --no-deps webmail
+$COMPOSE pull webmail libretranslate
+$COMPOSE up -d --no-deps webmail libretranslate
 $COMPOSE restart nginx
 ```
 
 ### PM2:
 
+При переходе на standalone пересоздайте процесс PM2, чтобы он запускал `server.js`.
+
 ```bash
 git pull
 npm ci --production=false
 npm run build
-pm2 restart mailclient
+cp -r .next/static .next/standalone/.next/
+cp -r public .next/standalone/
+pm2 delete mailclient
+pm2 start .next/standalone/server.js --name mailclient
+pm2 save
 ```
 
 ### Systemd:
@@ -457,7 +506,8 @@ cd /opt/mailclient
 sudo -u www-data git pull
 sudo -u www-data npm ci --production=false
 sudo -u www-data npm run build
-sudo -u www-data cp -r .next/standalone/. /opt/mailclient/
+sudo -u www-data cp -r .next/static .next/standalone/.next/
+sudo -u www-data cp -r public .next/standalone/
 sudo -u www-data mkdir -p /opt/mailclient/data
 sudo systemctl restart mailclient
 ```

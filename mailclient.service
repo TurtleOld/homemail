@@ -10,7 +10,7 @@ Environment=NODE_ENV=production
 Environment=PORT=3000
 Environment=DATA_DIR=/opt/mailclient/data
 EnvironmentFile=/opt/mailclient/.env.production
-ExecStart=/usr/bin/node /opt/mailclient/server.js
+ExecStart=/usr/bin/node /opt/mailclient/.next/standalone/server.js
 Restart=always
 RestartSec=10
 StandardOutput=journal

@@ -18,8 +18,22 @@ docker compose -f docker-compose.production.yml up -d
 ### Образы
 
 - `ghcr.io/turtleold/homemail:latest` - веб-клиент
+- `libretranslate/libretranslate:v1.11.0` - локальный перевод писем (в compose закреплён по digest)
 - `nginx:stable-alpine` - Nginx reverse proxy
 - `stalwartlabs/stalwart:v0.16.27` - Stalwart Mail Server (официальный образ, в compose закреплён по digest)
+
+Сервис `libretranslate` загружает только ru/en (`LT_LOAD_ONLY=ru,en`) и хранит
+языковые модели в именованном томе `libretranslate-models` (внутри контейнера —
+`/home/libretranslate/.local`), поэтому при пересоздании контейнера модели не
+скачиваются заново. Первый старт занимает время на загрузку моделей, на это
+рассчитан `start_period` его healthcheck. Суммарные лимиты памяти compose-стека с
+LibreTranslate — около 5.25 GB (webmail 1 GB, Stalwart 2 GB, LibreTranslate
+2 GB, Nginx 256 MB); рекомендуется не менее 6 GB RAM.
+
+Настройки перевода по умолчанию лежат в `config/translate.env`:
+`TRANSLATE_PROVIDER=libretranslate` и `TRANSLATE_API_URL=http://libretranslate:5000`.
+`.env.production` подключается после него и может переопределить эти значения
+(например, `TRANSLATE_PROVIDER=google` или `TRANSLATE_PROVIDER=disabled`).
 
 ### Настройка
 
@@ -112,7 +126,17 @@ OAuth-клиент и не заполнены три переменные ниж
   через запятую;
 - `STALWART_SMTP_HOST`, `STALWART_SMTP_PORT` — нужны только для TCP-проверки
   доступности SMTP в `/api/mail/status`; `STALWART_SMTP_SECURE` эта проверка не
-  читает; отправка писем идёт через JMAP `EmailSubmission/set`.
+  читает; отправка писем идёт через JMAP `EmailSubmission/set`;
+- `ALLOWED_STALWART_ORIGINS` — необязательный список origin через запятую для URL
+  из JMAP session (`apiUrl`, `downloadUrl`, `uploadUrl`, `eventSourceUrl`),
+  которым разрешено получать bearer-токен HomeMail, например отдельного
+  blob-хоста; origin `STALWART_BASE_URL` доверен всегда;
+- `TRANSLATE_PROVIDER`, `TRANSLATE_API_URL`, `LIBRETRANSLATE_URL`,
+  `LIBRETRANSLATE_API_KEY` — перевод писем. В Docker значения по умолчанию задаёт
+  `config/translate.env` (локальный `libretranslate`); `TRANSLATE_PROVIDER=google`
+  отправляет текст во внешний сервис, `disabled` выключает перевод;
+- `HOMEMAIL_IMAGE_SIGNING_SECRET` — необязательный отдельный ключ подписи
+  защищённых ссылок на изображения; без него выводится из `SESSION_SECRET`.
 
 ### Порты и маршруты
 
@@ -192,9 +216,16 @@ proxy_set_header X-Forwarded-Proto $scheme;
 COMPOSE="docker compose -f docker-compose.production.yml"
 # Файл остаётся после завершённой миграции и подменяет имя тома данных.
 [ -f docker-compose.migrate.yml ] && COMPOSE="$COMPOSE -f docker-compose.migrate.yml"
-$COMPOSE pull
-$COMPOSE up -d
+$COMPOSE pull webmail libretranslate
+$COMPOSE up -d --no-deps webmail libretranslate
+$COMPOSE restart nginx
 ```
+
+`./deploy.sh production` делает то же самое, не останавливая Stalwart: проверяет,
+что `./data` принадлежит `1001:1001` (`mkdir -p data && sudo chown -R 1001:1001 data`),
+скачивает образы `webmail` и `libretranslate`, пересоздаёт только их и
+перезапускает Nginx. В режиме `dev` скрипт проверяет `.env`, а не
+`.env.production`.
 
 > ⚠️ На существующей установке Stalwart 0.15 команда `pull && up -d` из этого блока
 > данные уничтожит. При первом старте 0.16 поверх базы 0.15 безвозвратно удаляет
@@ -389,6 +420,9 @@ sudo chmod 600 data/backups/<файл>
 # Вход в HomeMail возможен только через OAuth 2.1 + PKCE, поэтому локальному
 # Stalwart тоже нужен OAuth-клиент с redirect URI на localhost.
 cat >> .env <<'EOF'
+STALWART_BASE_URL=http://stalwart:8080
+STALWART_SMTP_HOST=stalwart
+STALWART_SMTP_PORT=465
 STALWART_PUBLIC_URL=http://localhost:9080
 OAUTH_CLIENT_ID=mailclient
 OAUTH_REDIRECT_URI=http://localhost:1080/api/auth/oauth/callback
@@ -409,13 +443,17 @@ OAuth-клиент `mailclient` заведите в WebUI локального S
 внутри контейнера.
 
 Локальный `docker-compose.yml`, как и прод, использует Stalwart 0.16 с томами
-`stalwart-etc` и `stalwart-data`; шаблон конфигурации хранилища -
-`config/stalwart/config.json.example`. При первом старте Stalwart запускается в
-режиме начальной настройки на `http://127.0.0.1:9080/admin`; временный пароль
+`stalwart-etc` и `stalwart-data`, сервис `libretranslate` с томом
+`libretranslate-models` и подключает `config/translate.env`; шаблон конфигурации
+хранилища - `config/stalwart/config.json.example`. Значения из `.env` больше не
+перекрываются блоком `environment:` в dev-compose: `STALWART_*` и остальные
+переменные задавайте в `.env`. Nginx опубликован только на `127.0.0.1:1080`
+(мёртвый порт `1443` удалён). При первом старте Stalwart запускается в режиме
+начальной настройки на `http://127.0.0.1:9080/admin`; временный пароль
 администратора печатается в логах контейнера. Администратора локального Stalwart
 заведите сами - готовой секции с паролем нет намеренно.
 
 ## Ограничения хранения
 
-Структурированное локальное состояние (сессии, настройки, зашифрованные OAuth-токены и состояния, контакты, правила, подписки, хоткеи и метаданные меток) хранится в SQLite-базе `DATA_DIR/homemail.db` в режиме WAL. Параллельные изменения сериализуются транзакциями и `busy_timeout`, `.lock`-файлы больше не создаются. При первом старте существующие JSON-файлы автоматически импортируются в базу, после чего переносятся в `DATA_DIR/legacy-json-backup/` как откатная копия. Развертывание рассчитано на один экземпляр HomeMail с одним общим томом `DATA_DIR`, внутри которого работает любое число процессов Next.js и cron-скриптов; несколько хостов с независимыми каталогами данных не поддерживаются.
+Структурированное локальное состояние (сессии, настройки, зашифрованные OAuth-токены и состояния, контакты, правила, подписки, хоткеи и метаданные меток) хранится в SQLite-базе `DATA_DIR/homemail.db` в режиме WAL. Параллельные изменения сериализуются транзакциями и `busy_timeout`, файловых блокировок нет. Назначения меток на письмах хранятся на сервере Stalwart в JMAP keywords `$label_*`, а локально лежат только их имена, цвета и порядок. Отложенная отправка и Undo Send используют нативный JMAP `EmailSubmission` (`FUTURERELEASE`/`HOLDFOR`), локальной очереди отправки нет. При первом старте существующие JSON-файлы автоматически импортируются в базу, после чего переносятся в `DATA_DIR/legacy-json-backup/` как откатная копия. Развертывание рассчитано на один экземпляр HomeMail с одним общим томом `DATA_DIR`, внутри которого работает любое число процессов Next.js и cron-скриптов; несколько хостов с независимыми каталогами данных не поддерживаются.
 

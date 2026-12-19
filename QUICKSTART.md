@@ -36,7 +36,8 @@ nano .env.production
 # 3. Подготовьте каталог данных для UID 1001 (пользователь nextjs)
 mkdir -p data && sudo chown -R 1001:1001 data
 
-# 4. Запустите production-стек для новой установки (Stalwart 0.16 + веб-клиент + Nginx)
+# 4. Запустите production-стек для новой установки
+# (Stalwart 0.16 + веб-клиент + LibreTranslate + Nginx)
 docker compose -f docker-compose.production.yml up -d
 
 # 5. Проверьте статус
@@ -48,6 +49,14 @@ docker compose -f docker-compose.production.yml logs -f
 [DEPLOYMENT.md](./DEPLOYMENT.md). Внутренний Nginx уже входит в стек и использует
 `config/nginx/default.conf` (опубликован на `127.0.0.1:1080`); снаружи его
 публикует внешний HTTPS-прокси.
+
+Локальный перевод включён по умолчанию через `config/translate.env`: сервис
+`libretranslate` получает модели ru/en в томе `libretranslate-models`
+(`/home/libretranslate/.local`) и скачивает их при первом старте. Суммарные лимиты
+памяти production-стека с LibreTranslate — около 5.25 GB (webmail 1 GB,
+Stalwart 2 GB, LibreTranslate 2 GB, Nginx 256 MB), поэтому рекомендуется не менее
+6 GB RAM. Отключить перевод или выбрать внешний google можно через
+`TRANSLATE_PROVIDER` в `.env.production`.
 
 `docker-compose.yml` (без `-f`) — это локальная dev-сборка на Stalwart 0.16 с
 `.env`; для production она не подходит.
@@ -66,8 +75,10 @@ nano .env.production
 npm ci
 npm run build
 
-# 4. Запустите с PM2
-pm2 start npm --name "mailclient" -- start
+# 4. Подготовьте статику standalone и запустите с PM2
+cp -r .next/static .next/standalone/.next/
+cp -r public .next/standalone/
+pm2 start .next/standalone/server.js --name "mailclient"
 
 # 5. Сохраните конфигурацию
 pm2 save
@@ -89,12 +100,13 @@ sudo -u www-data npm ci --production=false
 sudo -u www-data cp .env.production.example .env.production
 sudo nano .env.production
 
-# 4. Соберите приложение и скопируйте standalone-сборку
+# 4. Соберите приложение и подготовьте standalone-сборку
 sudo -u www-data npm run build
-sudo -u www-data cp -r .next/standalone/. /opt/mailclient/
+sudo -u www-data cp -r .next/static .next/standalone/.next/
+sudo -u www-data cp -r public .next/standalone/
 sudo -u www-data mkdir -p /opt/mailclient/data
 
-# 5. Установите systemd service
+# 5. Установите systemd service (ExecStart запускает .next/standalone/server.js)
 sudo cp mailclient.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable mailclient
@@ -160,6 +172,12 @@ BACKUP_ENCRYPTION_KEY=
 USE_HTTPS=true
 TRUST_PROXY=true
 ALLOWED_ORIGIN_HOSTS=example.com
+# Необязательно: дополнительные origin для URL из JMAP session
+# ALLOWED_STALWART_ORIGINS=https://blobs.example.com
+# Перевод: Docker Compose подключает config/translate.env с libretranslate;
+# эти значения в .env.production переопределяют его
+TRANSLATE_PROVIDER=libretranslate
+TRANSLATE_API_URL=http://libretranslate:5000
 NODE_ENV=production
 PORT=3000
 NEXT_PUBLIC_APP_URL=https://your-domain.com
@@ -169,7 +187,11 @@ NEXT_PUBLIC_APP_URL=https://your-domain.com
 (`http://stalwart:8080`); при установке на хост укажите публичный URL Stalwart.
 Переменные `STALWART_SMTP_HOST` и `STALWART_SMTP_PORT` нужны только для
 TCP-проверки доступности SMTP в `/api/mail/status`; `STALWART_SMTP_SECURE` эта
-проверка не читает. Отправка писем идёт через JMAP `EmailSubmission/set`. Полное
+проверка не читает. Отправка писем идёт через JMAP `EmailSubmission/set`.
+`ALLOWED_STALWART_ORIGINS` перечисляет через запятую дополнительные origin для
+URL из JMAP session (`apiUrl`, `downloadUrl`, `uploadUrl`, `eventSourceUrl`),
+которым разрешено получать bearer-токен; origin `STALWART_BASE_URL` доверен
+всегда. Настройки перевода по умолчанию лежат в `config/translate.env`. Полное
 описание переменных — в
 [PRODUCTION.md](./PRODUCTION.md#переменные-окружения).
 
@@ -223,6 +245,11 @@ npm run build
 git pull
 ./deploy.sh production
 ```
+
+Скрипт проверяет, что `./data` принадлежит `1001:1001`
+(`mkdir -p data && sudo chown -R 1001:1001 data`), обновляет `webmail` и
+`libretranslate` и не останавливает Stalwart. Для dev-режима (`./deploy.sh dev`)
+он проверяет `.env`, а не `.env.production`.
 
 Если на хосте нет Node.js или установка ранее работала на Stalwart 0.15, сначала
 выполните [«Переход с Stalwart 0.15 на 0.16»](./DEPLOYMENT.md#переход-с-stalwart-015-на-016)

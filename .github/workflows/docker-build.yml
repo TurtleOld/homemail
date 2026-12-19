@@ -14,6 +14,10 @@ env:
   REGISTRY: ghcr.io
   IMAGE_NAME: turtleold/homemail
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -36,10 +40,70 @@ jobs:
       - name: Type check
         run: npx tsc --noEmit
 
+      - name: Lint
+        run: npm run lint
+
       - name: Run tests
         env:
           VITEST_MAX_WORKERS: '2'
         run: npm test
+
+      - name: Audit dependencies
+        run: npm audit --audit-level=high
+
+  smoke:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build image for smoke test
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64
+          load: true
+          tags: homemail:smoke
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke test container runtime
+        run: |
+          docker rm -f homemail-smoke >/dev/null 2>&1 || true
+          trap 'docker rm -f homemail-smoke >/dev/null 2>&1 || true' EXIT
+          docker run --name homemail-smoke -d \
+            -e SESSION_SECRET=smoke-test-session-secret-at-least-32-chars \
+            homemail:smoke node server.js
+          healthy=false
+          for _ in $(seq 1 30); do
+            if docker exec homemail-smoke wget --quiet --tries=1 --spider http://127.0.0.1:3000/api/health; then
+              healthy=true
+              break
+            fi
+            sleep 1
+          done
+          if [ "$healthy" != "true" ]; then
+            docker logs homemail-smoke
+            exit 1
+          fi
+          docker exec -i homemail-smoke node <<'NODE'
+          const assert = require('node:assert/strict');
+          const Database = require('better-sqlite3');
+          const db = new Database(':memory:');
+          const result = db.prepare('SELECT 1 AS ok').get();
+          db.close();
+          assert.equal(result.ok, 1);
+          require('./dist/scripts/backup.js');
+          console.log('SQLite query passed and backup module loaded');
+          NODE
 
   build:
     if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
@@ -70,7 +134,7 @@ jobs:
 
   publish:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: test
+    needs: [test, smoke]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -102,7 +166,6 @@ jobs:
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=sha,prefix=sha-
-            type=raw,value=latest
 
       - name: Build and push homemail image
         uses: docker/build-push-action@v5

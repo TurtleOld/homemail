@@ -78,6 +78,8 @@ services:
     restart: unless-stopped
     environment:
       - LT_LOAD_ONLY=ru,en
+    volumes:
+      - libretranslate-models:/home/libretranslate/.local
     networks:
       - homemail-network
     healthcheck:
@@ -113,7 +115,7 @@ services:
     networks:
       - homemail-network
     healthcheck:
-      test: ['CMD', 'wget', '--quiet', '--tries=1', '--spider', 'http://localhost/api/health']
+      test: ['CMD', 'wget', '--quiet', '--tries=1', '--spider', 'http://127.0.0.1/api/health']
       interval: 30s
       timeout: 10s
       retries: 3
@@ -134,6 +136,8 @@ volumes:
   stalwart-etc:
     driver: local
   stalwart-data:
+    driver: local
+  libretranslate-models:
     driver: local
 
 networks:
