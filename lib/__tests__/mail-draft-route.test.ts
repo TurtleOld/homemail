@@ -14,12 +14,14 @@ const mocks = vi.hoisted(() => ({
   saveDraft: vi.fn(),
   deleteDraft: vi.fn(),
   getAttachmentStream: vi.fn(),
+  checkRateLimit: vi.fn(),
 }));
 
 vi.mock('@/lib/session', () => ({ getSession: mocks.getSession }));
 vi.mock('@/lib/get-provider', () => ({
   getMailProviderForAccount: mocks.getMailProviderForAccount,
 }));
+vi.mock('@/lib/rate-limit', () => ({ checkRateLimit: mocks.checkRateLimit }));
 
 import { DELETE, POST } from '@/app/api/mail/drafts/route';
 import { verifyImageResourceToken } from '@/lib/protected-message-content';
@@ -42,6 +44,7 @@ describe('mail draft route', () => {
     vi.resetAllMocks();
     process.env.SESSION_SECRET = signingEnvironment.SESSION_SECRET;
     mocks.getSession.mockResolvedValue({ accountId: 'current-account' });
+    mocks.checkRateLimit.mockReturnValue({ allowed: true, remaining: 99, resetAt: 0 });
     mocks.saveDraft.mockResolvedValue({ id: 'draft-1', attachments: [] });
     mocks.deleteDraft.mockResolvedValue(undefined);
     mocks.getAttachmentStream.mockResolvedValue({
@@ -406,6 +409,53 @@ describe('mail draft route', () => {
     );
 
     expect(response.status).toBe(400);
+    expect(mocks.saveDraft).not.toHaveBeenCalled();
+  });
+
+  it('rejects an oversized draft body before parsing it', async () => {
+    const request = new NextRequest('https://app.example.test/api/mail/drafts', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'content-length': '999999999' },
+      body: JSON.stringify({ subject: 'Report' }),
+    });
+
+    const response = await POST(request);
+
+    expect(response.status).toBe(413);
+    expect(mocks.saveDraft).not.toHaveBeenCalled();
+  });
+
+  it('rejects a draft field above its schema limit', async () => {
+    const response = await POST(
+      draftRequest({
+        to: ['recipient@example.test'],
+        subject: 'x'.repeat(1001),
+        html: '<p>Body</p>',
+      })
+    );
+
+    expect(response.status).toBe(400);
+    expect(mocks.saveDraft).not.toHaveBeenCalled();
+  });
+
+  it('rate limits saving a draft', async () => {
+    mocks.checkRateLimit.mockReturnValue({ allowed: false, remaining: 0, resetAt: 1234 });
+    const request = draftRequest({
+      to: ['recipient@example.test'],
+      subject: 'Report',
+      html: '<p>Body</p>',
+    });
+
+    const response = await POST(request);
+
+    expect(response.status).toBe(429);
+    expect(await response.json()).toEqual({ error: 'Too many requests', resetAt: 1234 });
+    expect(mocks.checkRateLimit).toHaveBeenCalledWith(
+      'current-account:unknown',
+      'api',
+      request,
+      'unknown'
+    );
     expect(mocks.saveDraft).not.toHaveBeenCalled();
   });
 

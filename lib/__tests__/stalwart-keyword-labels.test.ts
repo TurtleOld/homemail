@@ -78,6 +78,29 @@ describe('StalwartJMAPProvider native label keywords', () => {
     });
   });
 
+  it('batches keyword patches of several messages in one Email/set call', async () => {
+    const bulkSetEmails = vi.fn().mockResolvedValue(undefined);
+    const provider = providerWithClient({
+      getSession: vi.fn().mockResolvedValue(SESSION),
+      bulkSetEmails,
+    });
+
+    await provider.updateMessagesKeywords('account-1', {
+      'message-1': { add: ['$label_work'], remove: ['$label_old'] },
+      'message-2': { $seen: true },
+      'message-3': {},
+    });
+
+    expect(bulkSetEmails).toHaveBeenCalledTimes(1);
+    expect(bulkSetEmails).toHaveBeenCalledWith(
+      {
+        'message-1': { 'keywords/$label_old': null, 'keywords/$label_work': true },
+        'message-2': { 'keywords/$seen': true },
+      },
+      'jmap-account',
+    );
+  });
+
   it('accepts a direct keyword patch map for idempotent removal', async () => {
     const setEmailFlags = vi.fn().mockResolvedValue(undefined);
     const provider = providerWithClient({

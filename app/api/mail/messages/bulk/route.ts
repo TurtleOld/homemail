@@ -34,7 +34,13 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   }
 
-  const rateLimit = checkRateLimit(`${session.accountId}:${getClientIp(request)}`, 'bulk', request);
+  const clientIp = getClientIp(request);
+  const rateLimit = checkRateLimit(
+    `${session.accountId}:${clientIp}`,
+    'bulk',
+    request,
+    clientIp
+  );
 
   if (!rateLimit.allowed) {
     return NextResponse.json(

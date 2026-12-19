@@ -67,6 +67,7 @@ describe('IP lists with separate client ip', () => {
     delete process.env.RATE_LIMIT_IP_WHITELIST;
     delete process.env.RATE_LIMIT_IP_BLACKLIST;
     delete process.env.RATE_LIMIT_DEFAULT_MAX;
+    delete process.env.TRUST_PROXY;
   });
 
   it('applies the blacklist to the supplied ip instead of the composite key', async () => {
@@ -83,6 +84,36 @@ describe('IP lists with separate client ip', () => {
 
     expect(result.allowed).toBe(false);
     expect(result.blockedUntil).toBeDefined();
+  });
+
+  it('falls back to the request client ip when no explicit ip is passed', async () => {
+    process.env.RATE_LIMIT_IP_BLACKLIST = '203.0.113.60';
+    process.env.TRUST_PROXY = 'true';
+    vi.resetModules();
+    const { checkRateLimit } = await import('../rate-limit');
+    const request = new Request('https://app.example.test/api/example', {
+      headers: { 'x-forwarded-for': '198.51.100.1, 203.0.113.60' },
+    });
+
+    const result = checkRateLimit('account-1:203.0.113.60', 'cap_test', request);
+
+    expect(result.allowed).toBe(false);
+    expect(result.blockedUntil).toBeDefined();
+  });
+
+  it('applies the whitelist from the request client ip when no explicit ip is passed', async () => {
+    process.env.RATE_LIMIT_IP_WHITELIST = '203.0.113.61';
+    process.env.TRUST_PROXY = 'true';
+    vi.resetModules();
+    const { checkRateLimit } = await import('../rate-limit');
+    const request = new Request('https://app.example.test/api/example', {
+      headers: { 'x-real-ip': '203.0.113.61' },
+    });
+
+    const result = checkRateLimit('account-1:203.0.113.61', 'cap_test', request);
+
+    expect(result.allowed).toBe(true);
+    expect(result.remaining).toBe(Infinity);
   });
 
   it('applies the whitelist to the supplied ip instead of the composite key', async () => {

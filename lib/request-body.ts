@@ -6,20 +6,23 @@
  */
 
 /**
- * Reads a request body, giving up as soon as it exceeds the limit.
+ * Reads a binary request body, giving up as soon as it exceeds the limit.
  *
  * Args:
  *   request: Incoming request.
- *   maxBytes: Largest body accepted, counted in UTF-8 bytes.
+ *   maxBytes: Largest body accepted, counted in bytes.
  *
  * Returns:
- *   The decoded body, or null when the body is larger than `maxBytes`.
+ *   The raw body bytes, or null when the body is larger than `maxBytes`.
  */
-export async function readBodyWithLimit(request: Request, maxBytes: number): Promise<string | null> {
+export async function readBodyBytesWithLimit(
+  request: Request,
+  maxBytes: number
+): Promise<Uint8Array<ArrayBuffer> | null> {
   const declaredLength = Number(request.headers.get('content-length') ?? 0);
-  if (declaredLength > maxBytes) return null;
+  if (Number.isFinite(declaredLength) && declaredLength > maxBytes) return null;
 
-  if (!request.body) return '';
+  if (!request.body) return new Uint8Array(0);
 
   const reader = request.body.getReader();
   const chunks: Uint8Array[] = [];
@@ -37,5 +40,20 @@ export async function readBodyWithLimit(request: Request, maxBytes: number): Pro
     chunks.push(value);
   }
 
-  return Buffer.concat(chunks).toString('utf8');
+  return new Uint8Array(Buffer.concat(chunks));
+}
+
+/**
+ * Reads a request body, giving up as soon as it exceeds the limit.
+ *
+ * Args:
+ *   request: Incoming request.
+ *   maxBytes: Largest body accepted, counted in UTF-8 bytes.
+ *
+ * Returns:
+ *   The decoded body, or null when the body is larger than `maxBytes`.
+ */
+export async function readBodyWithLimit(request: Request, maxBytes: number): Promise<string | null> {
+  const bytes = await readBodyBytesWithLimit(request, maxBytes);
+  return bytes === null ? null : Buffer.from(bytes).toString('utf8');
 }

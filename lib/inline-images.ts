@@ -22,6 +22,23 @@ export const INLINE_IMAGE_MIME_TYPES = [
 
 const ALLOWED_INLINE_IMAGE_MIME = new Set<string>(INLINE_IMAGE_MIME_TYPES);
 const PROTECTED_IMAGE_PREFIX = '/api/mail/resources/image/';
+const INLINE_CONTENT_ID_PATTERN = /^[A-Za-z0-9@._+-]+$/;
+
+/**
+ * Tells whether a Content-ID is safe to place in a MIME header and markup.
+ *
+ * RFC 5322 allows a wider character set than HTML attributes can carry safely,
+ * so quotes, angle brackets and whitespace are excluded.
+ *
+ * Args:
+ *   value: Content-ID without surrounding brackets.
+ *
+ * Returns:
+ *   True when the value is composed of safe Content-ID characters.
+ */
+export function isSafeInlineContentId(value: string): boolean {
+  return INLINE_CONTENT_ID_PATTERN.test(value);
+}
 
 /**
  * Tells whether an image type may be embedded in a message body.
@@ -152,27 +169,146 @@ function isInlineAttachment(attachment: DraftAttachment): boolean {
   return attachment.disposition === 'inline';
 }
 
-function attributePattern(name: string): string {
-  return `\\s${name}\\s*=\\s*(["'])([\\s\\S]*?)\\1`;
+/**
+ * Escapes a value for placement inside a quoted HTML attribute.
+ *
+ * Args:
+ *   value: Attribute value to write.
+ *
+ * Returns:
+ *   The value with markup-significant characters encoded.
+ */
+function escapeAttributeValue(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+/**
+ * Finds the next `<img` tag opening outside a comment.
+ *
+ * Args:
+ *   html: Document or fragment to scan.
+ *   from: Index to start searching at.
+ *
+ * Returns:
+ *   The index of the opening `<`, or -1 when no tag remains.
+ */
+function findNextImgTagStart(html: string, from: number): number {
+  for (let index = html.indexOf('<', from); index !== -1; index = html.indexOf('<', index + 1)) {
+    if (html.slice(index + 1, index + 4).toLowerCase() !== 'img') continue;
+    const next = html[index + 4];
+    if (next === undefined || /[\s/>]/.test(next)) return index;
+  }
+  return -1;
+}
+
+/**
+ * Finds the end of an `<img` tag while respecting quoted attribute values.
+ *
+ * A `>` inside an attribute value does not close the tag, so an attribute such
+ * as `alt=">"` cannot truncate the tag before its real attributes are read.
+ *
+ * Args:
+ *   html: Document or fragment to scan.
+ *   from: Index just after the tag name.
+ *
+ * Returns:
+ *   The index just past the closing `>`, or the document length when unclosed.
+ */
+function findImgTagEnd(html: string, from: number): number {
+  let quote: string | null = null;
+  for (let index = from; index < html.length; index += 1) {
+    const character = html[index];
+    if (quote) {
+      if (character === quote) quote = null;
+      continue;
+    }
+    if (character === '"' || character === "'") {
+      quote = character;
+      continue;
+    }
+    if (character === '>') return index + 1;
+  }
+  return html.length;
+}
+
+/**
+ * Rewrites every `<img` tag using a parser that understands quoted values.
+ *
+ * Args:
+ *   html: Document or fragment to scan.
+ *   replacer: Returns the replacement for one complete tag.
+ *
+ * Returns:
+ *   The rewritten markup.
+ */
+function rewriteImgTags(html: string, replacer: (tag: string) => string): string {
+  let result = '';
+  let cursor = 0;
+  while (cursor < html.length) {
+    const start = findNextImgTagStart(html, cursor);
+    if (start === -1) {
+      result += html.slice(cursor);
+      break;
+    }
+    result += html.slice(cursor, start);
+    const end = findImgTagEnd(html, start + 4);
+    result += replacer(html.slice(start, end));
+    cursor = end;
+  }
+  return result;
+}
+
+/**
+ * Finds an attribute by reading complete tokens in order.
+ *
+ * Args:
+ *   tag: An image start tag.
+ *   name: Lowercase attribute name to find.
+ *
+ * Returns:
+ *   The attribute's source range, spelling, value, and quote, if present.
+ */
+function findImgAttribute(tag: string, name: string) {
+  const token = /[\t\n\f\r ]*([^\t\n\f\r "'<>/=]+)(?:[\t\n\f\r ]*=[\t\n\f\r ]*(?:"([^"]*)"|'([^']*)'|([^\t\n\f\r "'<>]+)))?/y;
+  token.lastIndex = 4;
+
+  for (let match = token.exec(tag); match; match = token.exec(tag)) {
+    const [raw, attrName, doubleQuoted, singleQuoted, unquoted] = match;
+    if (attrName.toLowerCase() !== name) continue;
+
+    return {
+      start: match.index,
+      end: token.lastIndex,
+      prefix: raw.slice(0, raw.length - raw.trimStart().length),
+      name: attrName,
+      value: doubleQuoted ?? singleQuoted ?? unquoted,
+      quote: singleQuoted === undefined ? '"' : "'",
+    };
+  }
+  return undefined;
 }
 
 function readAttribute(tag: string, name: string): string | undefined {
-  const match = tag.match(new RegExp(attributePattern(name), 'i'));
-  return match?.[2];
+  return findImgAttribute(tag, name)?.value;
 }
 
 function removeAttribute(tag: string, name: string): string {
-  return tag.replace(new RegExp(attributePattern(name), 'i'), '');
+  const attribute = findImgAttribute(tag, name);
+  return attribute ? tag.slice(0, attribute.start) + tag.slice(attribute.end) : tag;
 }
 
 function writeSrcAttribute(tag: string, src: string): string {
-  const pattern = /(\bsrc\s*=\s*)(["'])([\s\S]*?)\2/i;
-  if (pattern.test(tag)) {
-    return tag.replace(pattern, (_whole, prefix: string, quote: string) => {
-      return `${prefix}${quote}${src}${quote}`;
-    });
-  }
-  return tag.replace(/<img\b/i, `<img src="${src}"`);
+  const escaped = escapeAttributeValue(src);
+  const attribute = findImgAttribute(tag, 'src');
+  if (!attribute) return tag.replace(/<img\b/i, `<img src="${escaped}"`);
+
+  const { start, end, prefix, name, quote } = attribute;
+  return `${tag.slice(0, start)}${prefix}${name}=${quote}${escaped}${quote}${tag.slice(end)}`;
 }
 
 function isInternalOrDataImageSource(source: string): boolean {
@@ -211,7 +347,7 @@ function resolveInlineHtml(
   for (const attachment of inline) {
     if (!attachment.contentId) continue;
     const bare = stripContentIdBrackets(attachment.contentId);
-    if (!bare) continue;
+    if (!bare || !isSafeInlineContentId(bare)) continue;
     const normalized = bare.toLowerCase();
     byContentId.set(normalized, attachment);
     cidByContentId.set(normalized, `cid:${bare}`);
@@ -224,7 +360,7 @@ function resolveInlineHtml(
     }
   }
 
-  const resolved = html.replace(/<img\b[^>]*>/gi, (tag) => {
+  const resolved = rewriteImgTags(html, (tag) => {
     const dataCid = readAttribute(tag, 'data-cid');
     const src = readAttribute(tag, 'src') ?? '';
     let match: DraftAttachment | undefined;
@@ -343,13 +479,15 @@ export function refreshInlinePreviewSources(
   for (const [contentId, source] of replacements) {
     byContentId.set(normalizeInlineContentId(contentId), source);
   }
-  return html.replace(/<img\b[^>]*>/gi, (tag) => {
+  return rewriteImgTags(html, (tag) => {
     const dataCid = readAttribute(tag, 'data-cid');
     if (!dataCid) return tag;
     const next = byContentId.get(normalizeInlineContentId(dataCid));
     if (!next) return tag;
     const current = readAttribute(tag, 'src');
-    return current === next ? tag : writeSrcAttribute(tag, next);
+    return current === escapeAttributeValue(next) || current === next
+      ? tag
+      : writeSrcAttribute(tag, next);
   });
 }
 
@@ -375,7 +513,7 @@ export function annotateInlineImageCids(
   for (const attachment of attachments) {
     if (!isInlineAttachment(attachment) || !attachment.contentId) continue;
     const bare = stripContentIdBrackets(attachment.contentId);
-    if (!bare) continue;
+    if (!bare || !isSafeInlineContentId(bare)) continue;
     const normalized = bare.toLowerCase();
     byContentId.set(normalized, bare);
     if (attachment.blobId) byBlobId.set(attachment.blobId, bare);
@@ -387,7 +525,7 @@ export function annotateInlineImageCids(
     }
   }
 
-  return html.replace(/<img\b[^>]*>/gi, (tag) => {
+  return rewriteImgTags(html, (tag) => {
     if (readAttribute(tag, 'data-cid')) return tag;
     const src = readAttribute(tag, 'src') ?? '';
     let bare: string | undefined;
@@ -406,7 +544,7 @@ export function annotateInlineImageCids(
       }
     }
     if (!bare) return tag;
-    return tag.replace(/<img\b/i, `<img data-cid="${bare}"`);
+    return tag.replace(/<img\b/i, `<img data-cid="${escapeAttributeValue(bare)}"`);
   });
 }
 
@@ -430,23 +568,25 @@ export function attachInlineImagePreviews<T extends DraftAttachment>(
   const byContentId = new Map<string, string>();
   const byAttachmentId = new Map<string, string>();
 
-  for (const match of html.matchAll(/<img\b[^>]*>/gi)) {
-    const srcMatch = match[0].match(/\bsrc\s*=\s*(["'])([\s\S]*?)\1/i);
-    const src = srcMatch?.[2];
-    if (!src) continue;
-    const payload = protectedImagePayload(src);
-    if (payload?.contentId) {
-      byContentId.set(normalizeInlineContentId(payload.contentId), src);
-    } else if (payload?.attachmentId) {
-      byAttachmentId.set(payload.attachmentId, src);
+  rewriteImgTags(html, (tag) => {
+    const src = readAttribute(tag, 'src');
+    if (src) {
+      const payload = protectedImagePayload(src);
+      if (payload?.contentId) {
+        byContentId.set(normalizeInlineContentId(payload.contentId), src);
+      } else if (payload?.attachmentId) {
+        byAttachmentId.set(payload.attachmentId, src);
+      }
     }
-  }
+    return tag;
+  });
 
   let changed = false;
   const restored = attachments.map((attachment) => {
     if (!isInlineAttachment(attachment)) return attachment;
     if (attachment.previewSrc || !attachment.contentId) return attachment;
     const bare = stripContentIdBrackets(attachment.contentId);
+    if (!isSafeInlineContentId(bare)) return attachment;
     const previewSrc =
       byContentId.get(bare.toLowerCase()) ??
       (attachment.blobId ? byAttachmentId.get(attachment.blobId) : undefined);
@@ -506,7 +646,14 @@ function parseBase64DataImage(
  *   True when an image tag references a `data:image/...` source.
  */
 export function containsPastedDataImage(html: string): boolean {
-  return /<img\b[^>]*\bsrc\s*=\s*(["'])\s*data:image\//i.test(html);
+  let found = false;
+  rewriteImgTags(html, (tag) => {
+    if (/^data:image\//i.test(readAttribute(tag, 'src')?.trim() ?? '')) {
+      found = true;
+    }
+    return tag;
+  });
+  return found;
 }
 
 export interface PastedInlineImage {
@@ -538,7 +685,7 @@ export function preparePastedHtmlInlineImages(
   const images: PastedInlineImage[] = [];
   let changed = false;
 
-  const rewritten = html.replace(/<img\b[^>]*>/gi, (tag) => {
+  const rewritten = rewriteImgTags(html, (tag) => {
     const src = readAttribute(tag, 'src')?.trim() ?? '';
     if (/^data:image\//i.test(src)) {
       const parsed = parseBase64DataImage(src);
@@ -568,7 +715,7 @@ export function preparePastedHtmlInlineImages(
       const next = removeAttribute(tag, 'data-cid');
       return writeSrcAttribute(next, previewSrc).replace(
         /<img\b/i,
-        `<img data-cid="${contentId}"`
+        `<img data-cid="${escapeAttributeValue(contentId)}"`
       );
     }
     if (isInternalOrDataImageSource(src)) {
@@ -598,7 +745,7 @@ export function extractInlineImageFilesFromHtml(html: string): {
   html: string;
 } {
   const files: File[] = [];
-  const cleaned = html.replace(/<img\b[^>]*>/gi, (tag) => {
+  const cleaned = rewriteImgTags(html, (tag) => {
     const src = readAttribute(tag, 'src')?.trim() ?? '';
     if (/^data:image\//i.test(src)) {
       const parsed = parseBase64DataImage(src);
@@ -627,7 +774,7 @@ export function extractInlineImageFilesFromHtml(html: string): {
  *   HTML without unsafe inline image sources.
  */
 export function stripUnsafeInlineImageTags(html: string): string {
-  return html.replace(/<img\b[^>]*>/gi, (tag) => {
+  return rewriteImgTags(html, (tag) => {
     const src = readAttribute(tag, 'src')?.trim() ?? '';
     return isInternalOrDataImageSource(src) ? '' : tag;
   });

@@ -44,6 +44,24 @@ describe('label search filters', () => {
     });
   });
 
+  it('drops symbolic tag values that produce no usable keyword', () => {
+    expect(
+      convertFilterToJMAP({
+        logic: 'AND',
+        conditions: [
+          { field: 'tags', operator: 'contains', value: '!!!' },
+          { field: 'tags', operator: 'contains', value: 'Work' },
+        ],
+      }),
+    ).toEqual({ hasKeyword: '$label_work' });
+    expect(
+      convertFilterToJMAP({
+        logic: 'AND',
+        conditions: [{ field: 'tags', operator: 'contains', value: '!!!' }],
+      }),
+    ).toEqual({});
+  });
+
   it('uses the stored keyword when a tag condition names a label by name', () => {
     const parsed = FilterQueryParser.parse('tag:Работа');
     const labels = [
