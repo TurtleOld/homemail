@@ -1,5 +1,6 @@
 'use client';
 
+import { useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useTranslations } from 'next-intl';
 import { toast } from 'sonner';
@@ -72,6 +73,32 @@ export function ScheduledSendPanel({ open, onClose }: ScheduledSendPanelProps) {
     retry: false,
   });
 
+  type PendingAction = 'cancel' | 'sendNow' | 'resolve';
+  const pendingIdsRef = useRef<Map<string, PendingAction>>(new Map());
+  const [pendingByRecord, setPendingByRecord] = useState<Record<string, PendingAction>>({});
+
+  const syncPending = () => {
+    setPendingByRecord(Object.fromEntries(pendingIdsRef.current));
+  };
+
+  const runRowAction = async (
+    id: string,
+    action: PendingAction,
+    task: () => Promise<unknown>
+  ) => {
+    if (pendingIdsRef.current.has(id)) return;
+    pendingIdsRef.current.set(id, action);
+    syncPending();
+    try {
+      await task();
+    } catch {
+      // Mutation callbacks report the failure to the user.
+    } finally {
+      pendingIdsRef.current.delete(id);
+      syncPending();
+    }
+  };
+
   /** Refreshes the panel after canceling or releasing a submission. */
   const refresh = () =>
     Promise.all([
@@ -128,13 +155,21 @@ export function ScheduledSendPanel({ open, onClose }: ScheduledSendPanelProps) {
       if (!res.ok) {
         throw new Error('Failed to update migrated scheduled message');
       }
+      const body = (await res.json().catch(() => null)) as { outcome?: string } | null;
+      return { action, id, outcome: body?.outcome ?? null };
     },
-    onSuccess: async (_data, variables) => {
-      toast.success(variables.action === 'discard' ? t('discardSuccess') : t('retrySuccess'));
-      await refresh();
+    onSuccess: ({ action, id, outcome }) => {
+      if (action === 'discard') {
+        toast.success(t('discardSuccess'));
+      } else if (outcome === 'migrated') {
+        toast.success(t('retrySuccess'));
+      } else {
+        toast.error(t('retryError'));
+      }
+      void refresh();
     },
-    onError: () => {
-      toast.error(t('loadError'));
+    onError: (_error, variables) => {
+      toast.error(variables.action === 'retry' ? t('retryError') : t('loadError'));
     },
   });
 
@@ -188,18 +223,26 @@ export function ScheduledSendPanel({ open, onClose }: ScheduledSendPanelProps) {
                     <Button
                       size="sm"
                       variant="ghost"
-                      onClick={() => sendNowMutation.mutate(item.id)}
-                      disabled={sendNowMutation.isPending}
+                      onClick={() =>
+                        void runRowAction(item.id, 'sendNow', () =>
+                          sendNowMutation.mutateAsync(item.id)
+                        )
+                      }
+                      disabled={Boolean(pendingByRecord[item.id])}
                     >
                       {t('sendNow')}
                     </Button>
                     <Button
                       size="sm"
                       variant="ghost"
-                      onClick={() => cancelMutation.mutate(item.id)}
-                      disabled={cancelMutation.isPending}
+                      onClick={() =>
+                        void runRowAction(item.id, 'cancel', () =>
+                          cancelMutation.mutateAsync(item.id)
+                        )
+                      }
+                      disabled={Boolean(pendingByRecord[item.id])}
                     >
-                      {cancelMutation.isPending ? t('canceling') : t('cancel')}
+                      {pendingByRecord[item.id] === 'cancel' ? t('canceling') : t('cancel')}
                     </Button>
                   </div>
                 </div>
@@ -232,8 +275,14 @@ export function ScheduledSendPanel({ open, onClose }: ScheduledSendPanelProps) {
                         size="sm"
                         variant="ghost"
                         onClick={() =>
-                          resolveMigrationMutation.mutate({ action: 'retry', id: record.id })
+                          void runRowAction(record.id, 'resolve', () =>
+                            resolveMigrationMutation.mutateAsync({
+                              action: 'retry',
+                              id: record.id,
+                            })
+                          )
                         }
+                        disabled={Boolean(pendingByRecord[record.id])}
                       >
                         {t('retry')}
                       </Button>
@@ -242,8 +291,14 @@ export function ScheduledSendPanel({ open, onClose }: ScheduledSendPanelProps) {
                       size="sm"
                       variant="ghost"
                       onClick={() =>
-                        resolveMigrationMutation.mutate({ action: 'discard', id: record.id })
+                        void runRowAction(record.id, 'resolve', () =>
+                          resolveMigrationMutation.mutateAsync({
+                            action: 'discard',
+                            id: record.id,
+                          })
+                        )
                       }
+                      disabled={Boolean(pendingByRecord[record.id])}
                     >
                       {t('discard')}
                     </Button>

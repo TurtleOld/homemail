@@ -142,11 +142,14 @@ vi.mock('sonner', () => ({
   toast: { error: vi.fn(), success: vi.fn(), warning: vi.fn() },
 }));
 
+const queryClientMock = vi.hoisted(() => ({ invalidateQueries: vi.fn() }));
+
 vi.mock('@tanstack/react-query', () => ({
   useQuery: ({ queryKey }: { queryKey?: unknown[] }) =>
     queryKey?.[0] === 'send-capability'
       ? { data: { supported: true, maxDelayedSend: 86_400, futureRelease: true } }
       : { data: [], isLoading: false },
+  useQueryClient: () => queryClientMock,
 }));
 
 vi.mock('@/components/contact-autocomplete', () => ({
@@ -233,6 +236,7 @@ beforeEach(() => {
   vi.mocked(toast.success).mockClear();
   vi.mocked(toast.warning).mockClear();
   document.cookie = 'csrf_token=test-token';
+  Element.prototype.scrollIntoView = vi.fn();
   vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => {
     callback(0);
     return 0;
@@ -448,6 +452,123 @@ describe('Compose inline images', () => {
         }),
       ],
     });
+  });
+
+  it('keeps inline cid attachments when forwarding a message with a protected preview', async () => {
+    const environment = {
+      SESSION_SECRET: 'test-secret-that-is-longer-than-thirty-two-characters',
+    };
+    const token = signImageResourceToken(
+      {
+        kind: 'cid',
+        accountId: 'account-1',
+        messageId: 'original-1',
+        attachmentId: 'blob-source',
+        contentId: 'logo@homemail',
+      },
+      { environment }
+    );
+    const body = `<p>Forwarded text</p><p><img src="/api/mail/resources/image/${token}"></p>`;
+    render(
+      <Compose
+        open
+        mode="inline"
+        tabId="tab-forward"
+        onClose={() => {}}
+        onDraftDeleted={() => {}}
+        forwardFrom={{
+          subject: 'Original',
+          body,
+          attachments: [
+            {
+              filename: 'logo.png',
+              mime: 'image/png',
+              size: 3,
+              data: 'AQID',
+              disposition: 'inline',
+              contentId: 'logo@homemail',
+            },
+          ],
+        }}
+      />
+    );
+    await flush();
+
+    expect(editorState.html).toContain('/api/mail/resources/image/');
+    fireEvent.click(screen.getByLabelText('close'));
+    await flush();
+
+    expect(saveBodies).toHaveLength(1);
+    expect(saveBodies[0]!.html).toContain('src="cid:logo@homemail"');
+    expect(saveBodies[0]!.html).not.toContain('/api/mail/resources/image/');
+    expect(saveBodies[0]!.attachments).toEqual([
+      expect.objectContaining({
+        filename: 'logo.png',
+        mime: 'image/png',
+        data: 'AQID',
+        disposition: 'inline',
+        contentId: 'logo@homemail',
+      }),
+    ]);
+  });
+
+  it('keeps inline cid attachments when replying to a message with a protected preview', async () => {
+    const environment = {
+      SESSION_SECRET: 'test-secret-that-is-longer-than-thirty-two-characters',
+    };
+    const token = signImageResourceToken(
+      {
+        kind: 'cid',
+        accountId: 'account-1',
+        messageId: 'original-1',
+        attachmentId: 'blob-source',
+        contentId: 'logo@homemail',
+      },
+      { environment }
+    );
+    const body = `<p>Quoted text</p><p><img src="/api/mail/resources/image/${token}"></p>`;
+    render(
+      <Compose
+        open
+        mode="inline"
+        tabId="tab-reply"
+        onClose={() => {}}
+        onDraftDeleted={() => {}}
+        replyTo={{
+          subject: 'Original',
+          from: { email: 'sender@example.test' },
+          body,
+          attachments: [
+            {
+              filename: 'logo.png',
+              mime: 'image/png',
+              size: 3,
+              data: 'AQID',
+              disposition: 'inline',
+              contentId: 'logo@homemail',
+            },
+          ],
+        }}
+      />
+    );
+    await flush();
+
+    expect(editorState.html).toContain('/api/mail/resources/image/');
+    fireEvent.click(screen.getByLabelText('close'));
+    await flush();
+
+    expect(saveBodies).toHaveLength(1);
+    expect(saveBodies[0]!.html).toContain('src="cid:logo@homemail"');
+    expect(saveBodies[0]!.html).not.toContain('/api/mail/resources/image/');
+    expect(saveBodies[0]!.attachments).toEqual([
+      expect.objectContaining({
+        filename: 'logo.png',
+        mime: 'image/png',
+        data: 'AQID',
+        disposition: 'inline',
+        contentId: 'logo@homemail',
+      }),
+    ]);
   });
 
   it('refreshes signed preview URLs after a save replaces the draft', async () => {

@@ -66,7 +66,7 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useTranslations } from 'next-intl';
 import {
   extractTemplateVariables,
@@ -105,6 +105,51 @@ export const composeExtensions = [
   StarterKit.configure({ link: { openOnClick: false } }),
   InlineImage,
 ];
+
+/**
+ * Formats a date as the local calendar day accepted by a date input.
+ *
+ * Args:
+ *   date: Date to format, defaulting to today.
+ *
+ * Returns:
+ *   Local `YYYY-MM-DD` string.
+ */
+function localDateInputValue(date: Date = new Date()): string {
+  const pad = (value: number) => String(value).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+}
+
+/**
+ * Stores recipients as contacts without delaying the send flow.
+ *
+ * Args:
+ *   fields: Recipient field values, each possibly a comma-separated list.
+ */
+function saveContactsInBackground(fields: string[]): void {
+  const entries = fields
+    .flatMap((value) => value.split(','))
+    .map((value) => value.trim())
+    .filter(Boolean);
+  void Promise.all(
+    entries.map(async (emailString) => {
+      try {
+        const emailMatch = emailString.match(/^(.+?)\s*<([^\s@]+@[^\s@]+\.[^\s@]+)>$/);
+        const emailAddress = emailMatch ? emailMatch[2]!.trim() : emailString.trim();
+        const emailName = emailMatch ? emailMatch[1]!.trim() : undefined;
+        if (emailAddress && validateEmail(emailAddress)) {
+          await fetch('/api/contacts', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ email: emailAddress, name: emailName }),
+          });
+        }
+      } catch (error) {
+        console.error('Failed to save contact:', error);
+      }
+    })
+  );
+}
 
 /**
  * Collects image files from a paste event.
@@ -362,6 +407,8 @@ interface Signature {
   context?: 'work' | 'personal' | 'autoReply' | 'general';
 }
 
+const EMPTY_SIGNATURES: Signature[] = [];
+
 interface ComposeEmailTemplate {
   id: string;
   name: string;
@@ -426,8 +473,9 @@ interface ComposeProps {
     recipients?: string[];
     inReplyTo?: string;
     references?: string[];
+    attachments?: DraftAttachment[];
   };
-  forwardFrom?: { subject: string; body: string };
+  forwardFrom?: { subject: string; body: string; attachments?: DraftAttachment[] };
   signatures?: Signature[];
   mode?: 'floating' | 'inline';
   identities?: Array<{ id: string; email: string; name?: string }>;
@@ -446,13 +494,14 @@ export function Compose({
   tabId,
   replyTo,
   forwardFrom,
-  signatures = [],
+  signatures = EMPTY_SIGNATURES,
   mode = 'floating',
   identities: identitiesProp,
   undoSendSeconds = 5,
 }: ComposeProps) {
   const t = useTranslations('compose');
   const tCommon = useTranslations('common');
+  const queryClient = useQueryClient();
   const [to, setTo] = useState('');
   const [cc, setCc] = useState('');
   const [bcc, setBcc] = useState('');
@@ -500,6 +549,10 @@ export function Compose({
   const sendInProgressRef = useRef(false);
   const deleteInProgressRef = useRef(false);
   const pendingClientUndoRef = useRef<{ abort: () => void } | null>(null);
+  const undoActionStateRef = useRef<Map<string, 'pending' | 'done'>>(new Map());
+  const saveDraftRef = useRef<() => Promise<SaveDraftResult>>(() =>
+    Promise.resolve({ status: 'stale' })
+  );
   const resolvedDraftFromRef = useRef<string | null>(null);
   const tabIdRef = useRef('');
   const draftStateRef = useRef({
@@ -561,10 +614,20 @@ export function Compose({
 
   useEffect(
     () => () => {
-      pendingClientUndoRef.current?.abort();
+      if (!pendingClientUndoRef.current) return;
+      pendingClientUndoRef.current.abort();
+      void saveDraftRef.current().catch(() => {});
     },
     [],
   );
+
+  const refreshScheduledViews = useCallback(() => {
+    void Promise.all([
+      queryClient.invalidateQueries({ queryKey: ['folders'] }),
+      queryClient.invalidateQueries({ queryKey: ['messages'] }),
+      queryClient.invalidateQueries({ queryKey: ['scheduled-messages'] }),
+    ]);
+  }, [queryClient]);
 
   const { data: templates = [] } = useQuery<ComposeEmailTemplate[]>({
     queryKey: ['email-templates'],
@@ -697,8 +760,16 @@ export function Compose({
       hydratedAttachmentsRef.current = null;
       hydratedRowsRef.current = [];
       setSelectedTemplateId(null);
-      setTemplateVariableValues({});
+      setTemplateVariableValues((current) =>
+        Object.keys(current).length === 0 ? current : {}
+      );
       setActiveTabKey('');
+      setScheduledSend(false);
+      setScheduledDate('');
+      setScheduledTime('');
+      setRequestReadReceipt(false);
+      setShowAdvanced(false);
+      setIsMinimized(false);
       return;
     }
 
@@ -724,13 +795,16 @@ export function Compose({
     pendingAttachmentBytesRef.current = 0;
     isDirtyRef.current = false;
     setSelectedIdentityId(initialDraft?.identityId);
-    const restoredRows = (initialDraft?.attachments ?? []).map((attachment, index) => {
+    const sourceAttachments =
+      initialDraft?.attachments ?? replyTo?.attachments ?? forwardFrom?.attachments ?? [];
+    const sourceHtml = initialDraft?.html ?? replyTo?.body ?? forwardFrom?.body ?? '';
+    const restoredRows = sourceAttachments.map((attachment, index) => {
       // The row identity survives a reopening of the tab, so a save can still
       // map its answer onto this row after the draft was replaced.
       const id = attachment.clientId ?? `${index}-${attachment.blobId ?? 'attachment'}`;
       return { ...attachment, id, clientId: id };
     });
-    const previewRows = attachInlineImagePreviews(initialDraft?.html ?? '', restoredRows);
+    const previewRows = attachInlineImagePreviews(sourceHtml, restoredRows);
 
     let fields: ComposerFields = {
       to: '',
@@ -763,12 +837,14 @@ export function Compose({
       fields.subject = replyTo.subject.startsWith('Re:')
         ? replyTo.subject
         : `Re: ${replyTo.subject}`;
-      editor.commands.setContent(`<blockquote>${replyTo.body}</blockquote>`);
+      const quoted = annotateInlineImageCids(replyTo.body, previewRows);
+      editor.commands.setContent(`<blockquote>${quoted}</blockquote>`);
     } else if (forwardFrom) {
       fields.subject = forwardFrom.subject.startsWith('Fwd:')
         ? forwardFrom.subject
         : `Fwd: ${forwardFrom.subject}`;
-      editor.commands.setContent(`<p></p><blockquote>${forwardFrom.body}</blockquote>`);
+      const quoted = annotateInlineImageCids(forwardFrom.body, previewRows);
+      editor.commands.setContent(`<p></p><blockquote>${quoted}</blockquote>`);
       setForwardQuoteExpanded(false);
     } else {
       setDraftId(undefined);
@@ -1132,6 +1208,10 @@ export function Compose({
     return saveQueueRef.current!.run();
   }, []);
 
+  useEffect(() => {
+    saveDraftRef.current = saveDraft;
+  }, [saveDraft]);
+
   const handleDeleteDraft = async () => {
     if (sendInProgressRef.current || deleteInProgressRef.current) return;
     deleteInProgressRef.current = true;
@@ -1209,6 +1289,8 @@ export function Compose({
    *   submissionId: Id of the held EmailSubmission.
    */
   const cancelScheduledSubmission = async (submissionId: string) => {
+    if (undoActionStateRef.current.has(submissionId)) return;
+    undoActionStateRef.current.set(submissionId, 'pending');
     try {
       const csrfToken = await getCsrfToken();
       const res = await fetch(
@@ -1220,9 +1302,12 @@ export function Compose({
       );
       if (!res.ok) throw new Error('Failed to cancel scheduled message');
       toast.success(t('undoSendCanceled'));
+      refreshScheduledViews();
+      undoActionStateRef.current.set(submissionId, 'done');
     } catch (error) {
       console.error('Undo send error:', error);
       toast.error(t('undoSendCancelError'));
+      undoActionStateRef.current.delete(submissionId);
     }
   };
 
@@ -1233,6 +1318,8 @@ export function Compose({
    *   submissionId: Id of the held EmailSubmission.
    */
   const sendScheduledSubmissionNow = async (submissionId: string) => {
+    if (undoActionStateRef.current.has(submissionId)) return;
+    undoActionStateRef.current.set(submissionId, 'pending');
     try {
       const csrfToken = await getCsrfToken();
       const res = await fetch(
@@ -1244,9 +1331,12 @@ export function Compose({
       );
       if (!res.ok) throw new Error('Failed to send scheduled message now');
       toast.success(t('sent'));
+      refreshScheduledViews();
+      undoActionStateRef.current.set(submissionId, 'done');
     } catch (error) {
       console.error('Send now error:', error);
       toast.error(t('sendNowError'));
+      undoActionStateRef.current.delete(submissionId);
     }
   };
 
@@ -1527,11 +1617,17 @@ export function Compose({
         setSending(false);
         return;
       }
+      saveContactsInBackground([
+        sendState.to,
+        sendState.showCc ? sendState.cc : '',
+        sendState.showBcc ? sendState.bcc : '',
+      ]);
       let showedUndoToast = false;
       if (responseData.scheduled) {
         toast.success(
           t('scheduledSuccess', { date: new Date(responseData.sendAt).toLocaleString() })
         );
+        refreshScheduledViews();
         onDraftSent?.(sendingTabKey);
         if (sessionIdRef.current === sendSession) onClose();
         setSending(false);
@@ -1545,53 +1641,6 @@ export function Compose({
           () => void sendScheduledSubmissionNow(submissionId),
         );
         showedUndoToast = true;
-      }
-
-      const allEmails = [
-        ...toList,
-        ...(showCc ? parseEmailList(cc) : []),
-        ...(showBcc ? parseEmailList(bcc) : []),
-      ];
-      const allEmailStrings = [
-        ...(to
-          ? to
-              .split(',')
-              .map((e) => e.trim())
-              .filter(Boolean)
-          : []),
-        ...(showCc && cc
-          ? cc
-              .split(',')
-              .map((e) => e.trim())
-              .filter(Boolean)
-          : []),
-        ...(showBcc && bcc
-          ? bcc
-              .split(',')
-              .map((e) => e.trim())
-              .filter(Boolean)
-          : []),
-      ];
-
-      for (const emailString of allEmailStrings) {
-        try {
-          const emailMatch = emailString.match(/^(.+?)\s*<([^\s@]+@[^\s@]+\.[^\s@]+)>$/);
-          const emailAddress = emailMatch ? emailMatch[2]!.trim() : emailString.trim();
-          const emailName = emailMatch ? emailMatch[1]!.trim() : undefined;
-
-          if (emailAddress && validateEmail(emailAddress)) {
-            await fetch('/api/contacts', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                email: emailAddress,
-                name: emailName,
-              }),
-            });
-          }
-        } catch (error) {
-          console.error('Failed to save contact:', error);
-        }
       }
 
       if (responseData.sentFolderMoveFailed) {
@@ -2442,7 +2491,7 @@ export function Compose({
                     type="date"
                     value={scheduledDate}
                     onChange={(e) => setScheduledDate(e.target.value)}
-                    min={new Date().toISOString().split('T')[0]}
+                    min={localDateInputValue()}
                   />
                 </div>
                 <div className="space-y-1">

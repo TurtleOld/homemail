@@ -44,7 +44,7 @@ describe('scheduled mail routes', () => {
     mocks.migrateLegacyScheduledMessages.mockResolvedValue(undefined);
     mocks.listMigratedScheduledMessages.mockResolvedValue([]);
     mocks.discardMigratedScheduledMessage.mockResolvedValue(undefined);
-    mocks.retryMigratedScheduledMessage.mockResolvedValue(undefined);
+    mocks.retryMigratedScheduledMessage.mockResolvedValue('queued');
     provider.getDelayedSendCapability.mockResolvedValue({
       supported: true,
       maxDelayedSend: 86_400,
@@ -122,23 +122,74 @@ describe('scheduled mail routes', () => {
     expect(await response.json()).toEqual({ error: 'Failed to load scheduled messages' });
   });
 
-  it.each(['retry', 'discard'] as const)('resolves a migrated record with action %s', async (action) => {
+  it('discards a migrated record', async () => {
     const request = new NextRequest('https://app.example.test/api/mail/scheduled', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ action, id: 'old-1' }),
+      body: JSON.stringify({ action: 'discard', id: 'old-1' }),
     });
 
     const response = await POST(request);
 
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ success: true });
-    if (action === 'discard') {
-      expect(mocks.discardMigratedScheduledMessage).toHaveBeenCalledWith('account-1', 'old-1');
-    } else {
-      expect(mocks.retryMigratedScheduledMessage).toHaveBeenCalledWith('account-1', 'old-1');
-      expect(mocks.migrateLegacyScheduledMessages).toHaveBeenCalledWith('account-1', provider);
-    }
+    expect(mocks.discardMigratedScheduledMessage).toHaveBeenCalledWith('account-1', 'old-1');
+  });
+
+  it('reports a migrated outcome when retry clears the migration record', async () => {
+    mocks.listMigratedScheduledMessages.mockResolvedValue([]);
+    const request = new NextRequest('https://app.example.test/api/mail/scheduled', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ action: 'retry', id: 'old-1' }),
+    });
+
+    const response = await POST(request);
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ success: true, outcome: 'migrated' });
+    expect(mocks.retryMigratedScheduledMessage).toHaveBeenCalledWith('account-1', 'old-1');
+    expect(mocks.migrateLegacyScheduledMessages).toHaveBeenCalledWith('account-1', provider);
+  });
+
+  it('returns not found when retry targets an already deleted record', async () => {
+    mocks.retryMigratedScheduledMessage.mockResolvedValue('not_found');
+    const request = new NextRequest('https://app.example.test/api/mail/scheduled', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ action: 'retry', id: 'old-1' }),
+    });
+
+    const response = await POST(request);
+
+    expect(response.status).toBe(404);
+    expect(await response.json()).toMatchObject({ code: 'not_found' });
+    expect(mocks.migrateLegacyScheduledMessages).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['retained', 'retained'],
+    ['failed', 'failed'],
+    ['needs_review', 'failed'],
+  ] as const)('reports the %s retry outcome with the updated record', async (status, outcome) => {
+    const record = {
+      id: 'old-1',
+      subject: 'Old',
+      to: ['recipient@example.test'],
+      sendAt: '2026-12-20T10:00:00Z',
+      status,
+    };
+    mocks.listMigratedScheduledMessages.mockResolvedValue([record]);
+    const request = new NextRequest('https://app.example.test/api/mail/scheduled', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ action: 'retry', id: 'old-1' }),
+    });
+
+    const response = await POST(request);
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ success: true, outcome, record });
   });
 
   it('rejects an unknown migrated-record action', async () => {

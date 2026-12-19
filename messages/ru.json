@@ -88,7 +88,8 @@
     "appName": "Почта",
     "loadError": "Не удалось загрузить письмо",
     "notificationTitle": "Новое письмо",
-    "notificationBody": "{sender}: {subject}"
+    "notificationBody": "{sender}: {subject}",
+    "inlineAttachmentsLoadError": "Не удалось прикрепить часть встроенных изображений к письму"
   },
   "messageList": {
     "regionLabel": "Список писем",
@@ -438,7 +439,9 @@
       "unnamedScript": "скрипт без названия",
       "stateMismatch": "Настройки изменились, повторите сохранение",
       "saveSuccess": "Настройки автоответа сохранены",
-      "saveError": "Не удалось сохранить настройки автоответа"
+      "saveError": "Не удалось сохранить настройки автоответа",
+      "scheduleDateRequired": "Укажите дату для времени расписания",
+      "scheduleRangeInvalid": "Окончание расписания не может быть раньше начала"
     },
     "theme": {
       "heading": "Тема оформления",
@@ -734,6 +737,7 @@
       "mailHeading": "Пересылка и алиасы",
       "localeHeading": "Язык и региональные настройки",
       "forwardingHeading": "Пересылка писем",
+      "forwardingSave": "Сохранить пересылку",
       "forwardingEnable": "Включить пересылку писем",
       "forwardingEmail": "Email для пересылки",
       "forwardingEmailRequired": "Введите email для пересылки",
@@ -1108,7 +1112,8 @@
     "migratedNeedsReview": "Результат отправки неизвестен: проверьте «Отправленные»",
     "migratedFailed": "Отправка не удалась",
     "migratedRetained": "Запись сохранена для нового планирования",
-    "updatedAt": "Отправка: {date}"
+    "updatedAt": "Отправка: {date}",
+    "retryError": "Запись всё ещё требует обработки после повтора"
   },
   "contactAutocomplete": {
     "contactsCount": "{count, plural, one {# контакт} few {# контакта} many {# контактов} other {# контакта}}"

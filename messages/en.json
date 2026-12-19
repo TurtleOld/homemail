@@ -88,7 +88,8 @@
     "appName": "Mail",
     "loadError": "Failed to load message",
     "notificationTitle": "New message",
-    "notificationBody": "{sender}: {subject}"
+    "notificationBody": "{sender}: {subject}",
+    "inlineAttachmentsLoadError": "Some inline images could not be attached to the message"
   },
   "messageList": {
     "regionLabel": "Message list",
@@ -438,7 +439,9 @@
       "unnamedScript": "unnamed script",
       "stateMismatch": "Settings changed, try saving again",
       "saveSuccess": "Auto-reply settings saved",
-      "saveError": "Could not save auto-reply settings"
+      "saveError": "Could not save auto-reply settings",
+      "scheduleDateRequired": "Specify a date for the scheduled time",
+      "scheduleRangeInvalid": "The end of the schedule must not be earlier than its start"
     },
     "theme": {
       "heading": "Appearance",
@@ -734,6 +737,7 @@
       "mailHeading": "Forwarding and aliases",
       "localeHeading": "Language and regional settings",
       "forwardingHeading": "Email forwarding",
+      "forwardingSave": "Save forwarding",
       "forwardingEnable": "Enable email forwarding",
       "forwardingEmail": "Forwarding email address",
       "forwardingEmailRequired": "Enter a forwarding email address",
@@ -1108,7 +1112,8 @@
     "migratedNeedsReview": "Delivery result is unknown: check Sent",
     "migratedFailed": "Delivery failed",
     "migratedRetained": "Retained for rescheduling",
-    "updatedAt": "Send at: {date}"
+    "updatedAt": "Send at: {date}",
+    "retryError": "The record is still pending after the retry"
   },
   "contactAutocomplete": {
     "contactsCount": "{count, plural, one {# contact} other {# contacts}}"

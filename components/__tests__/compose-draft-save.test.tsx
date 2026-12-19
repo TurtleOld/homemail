@@ -49,6 +49,8 @@ vi.mock('sonner', () => ({
   toast: { error: vi.fn(), success: vi.fn(), warning: vi.fn() },
 }));
 
+const queryClientMock = vi.hoisted(() => ({ invalidateQueries: vi.fn() }));
+
 vi.mock('@tanstack/react-query', () => ({
   useQuery: ({ queryKey }: { queryKey?: unknown[] }) => {
     if (queryKey?.[0] === 'send-capability') {
@@ -58,6 +60,7 @@ vi.mock('@tanstack/react-query', () => ({
       ? { data: queryState.identities, isLoading: queryState.isLoading }
       : { data: [] };
   },
+  useQueryClient: () => queryClientMock,
 }));
 
 vi.mock('@/components/contact-autocomplete', () => ({
