@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { OAuthDiscovery, resolveOAuthDiscoveryUrls } from '@/lib/oauth-discovery';
+import { resolveOAuthDiscoveryUrls } from '@/lib/oauth-discovery';
+import { discoverOAuthEndpoints } from '@/lib/oauth-discovery-candidates';
 import {
   generateCodeVerifier,
   generateCodeChallenge,
@@ -67,29 +68,15 @@ export async function GET(request: NextRequest) {
     logger.info('[OAuth Authorize] Using discovery URLs', { discoveryUrls });
 
     // 3. Discover OAuth endpoints
-    let discoveryUrl = discoveryUrls[0];
-    let endpoints: Awaited<ReturnType<OAuthDiscovery['discover']>> | null = null;
-    let lastDiscoveryError: unknown = null;
-
-    for (const candidate of discoveryUrls) {
-      try {
-        discoveryUrl = candidate;
-        endpoints = await new OAuthDiscovery(candidate).discover(
-          AbortSignal.timeout(OAUTH_DISCOVERY_TIMEOUT_MS)
-        );
-        break;
-      } catch (error) {
-        lastDiscoveryError = error;
+    const { discoveryUrl, endpoints } = await discoverOAuthEndpoints(discoveryUrls, {
+      timeoutMs: OAUTH_DISCOVERY_TIMEOUT_MS,
+      onCandidateError: (candidate, error) => {
         logger.warn('[OAuth Authorize] Discovery candidate failed', {
           discoveryUrl: candidate,
           message: error instanceof Error ? error.message : String(error),
         });
-      }
-    }
-
-    if (!endpoints) {
-      throw lastDiscoveryError instanceof Error ? lastDiscoveryError : new Error('OAuth discovery failed');
-    }
+      },
+    });
 
     if (!endpoints.authorization_endpoint) {
       logger.error('[OAuth Authorize] Discovery response missing authorization_endpoint', {

@@ -193,4 +193,5 @@ export function cleanupRateLimitStore(): void {
   pruneExpiredEntries(Date.now());
 }
 
-setInterval(cleanupRateLimitStore, 5 * 60 * 1000);
+const cleanupTimer = setInterval(cleanupRateLimitStore, 5 * 60 * 1000);
+(cleanupTimer as { unref?: () => void }).unref?.();

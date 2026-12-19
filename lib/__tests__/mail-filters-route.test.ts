@@ -91,6 +91,19 @@ describe('/api/mail/filters storage', () => {
     expect(filters.map((filter: { id: string }) => filter.id)).toEqual([created.id]);
   });
 
+  it('rejects malformed JSON with 400', async () => {
+    const route = await import('@/app/api/mail/filters/route');
+    const request = new NextRequest('https://app.example.test/api/mail/filters', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{not-json',
+    });
+
+    const response = await route.POST(request);
+
+    expect(response.status).toBe(400);
+  });
+
   it('still rejects an unknown filter id', async () => {
     const route = await import('@/app/api/mail/filters/route');
 

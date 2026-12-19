@@ -188,26 +188,28 @@ function escapeAttributeValue(value: string): string {
 }
 
 /**
- * Finds the next `<img` tag opening outside a comment.
+ * Finds the end of an HTML comment that starts at `start`.
  *
  * Args:
  *   html: Document or fragment to scan.
- *   from: Index to start searching at.
+ *   start: Index of the opening `<!--`.
  *
  * Returns:
- *   The index of the opening `<`, or -1 when no tag remains.
+ *   Index just past the comment, or the document length when unclosed.
  */
-function findNextImgTagStart(html: string, from: number): number {
-  for (let index = html.indexOf('<', from); index !== -1; index = html.indexOf('<', index + 1)) {
-    if (html.slice(index + 1, index + 4).toLowerCase() !== 'img') continue;
-    const next = html[index + 4];
-    if (next === undefined || /[\s/>]/.test(next)) return index;
+function findHtmlCommentEnd(html: string, start: number): number {
+  let index = start + 4;
+  if (html[index] === '>') return index + 1;
+  if (html[index] === '-' && html[index + 1] === '>') return index + 2;
+  for (; index < html.length; index += 1) {
+    if (html.startsWith('-->', index)) return index + 3;
+    if (html.startsWith('--!>', index)) return index + 4;
   }
-  return -1;
+  return html.length;
 }
 
 /**
- * Finds the end of an `<img` tag while respecting quoted attribute values.
+ * Finds the end of a tag while respecting quoted attribute values.
  *
  * A `>` inside an attribute value does not close the tag, so an attribute such
  * as `alt=">"` cannot truncate the tag before its real attributes are read.
@@ -219,7 +221,7 @@ function findNextImgTagStart(html: string, from: number): number {
  * Returns:
  *   The index just past the closing `>`, or the document length when unclosed.
  */
-function findImgTagEnd(html: string, from: number): number {
+function findTagEnd(html: string, from: number): number {
   let quote: string | null = null;
   for (let index = from; index < html.length; index += 1) {
     const character = html[index];
@@ -237,6 +239,59 @@ function findImgTagEnd(html: string, from: number): number {
 }
 
 /**
+ * Finds the next `<img` start tag, skipping comments and other tags.
+ *
+ * Skipping whole tokens keeps markup inside comments or quoted attributes from
+ * being mistaken for an image tag and swallowing the real tag that follows.
+ *
+ * Args:
+ *   html: Document or fragment to scan.
+ *   from: Index to start searching at.
+ *
+ * Returns:
+ *   The tag's start and end range, or null when no tag remains.
+ */
+function findNextImgTag(html: string, from: number): { start: number; end: number } | null {
+  let index = html.indexOf('<', from);
+  while (index !== -1) {
+    if (html.startsWith('<!--', index)) {
+      const commentEnd = findHtmlCommentEnd(html, index);
+      index = commentEnd >= html.length ? -1 : html.indexOf('<', commentEnd);
+      continue;
+    }
+
+    const next = html[index + 1];
+    if (next === undefined) return null;
+    if (next === '!' || next === '?') {
+      const close = html.indexOf('>', index + 2);
+      index = close === -1 ? -1 : html.indexOf('<', close + 1);
+      continue;
+    }
+    if (next === '/') {
+      const tagEnd = findTagEnd(html, index + 2);
+      index = tagEnd >= html.length ? -1 : html.indexOf('<', tagEnd);
+      continue;
+    }
+    if (!/[A-Za-z]/.test(next)) {
+      index = html.indexOf('<', index + 1);
+      continue;
+    }
+
+    let nameEnd = index + 2;
+    while (nameEnd < html.length && !/[\t\n\f\r />]/.test(html[nameEnd]!)) {
+      nameEnd += 1;
+    }
+    const tagName = html.slice(index + 1, nameEnd).toLowerCase();
+    const tagEnd = findTagEnd(html, nameEnd);
+    if (tagName === 'img') {
+      return { start: index, end: tagEnd };
+    }
+    index = tagEnd >= html.length ? -1 : html.indexOf('<', tagEnd);
+  }
+  return null;
+}
+
+/**
  * Rewrites every `<img` tag using a parser that understands quoted values.
  *
  * Args:
@@ -250,21 +305,23 @@ function rewriteImgTags(html: string, replacer: (tag: string) => string): string
   let result = '';
   let cursor = 0;
   while (cursor < html.length) {
-    const start = findNextImgTagStart(html, cursor);
-    if (start === -1) {
+    const tag = findNextImgTag(html, cursor);
+    if (!tag) {
       result += html.slice(cursor);
       break;
     }
-    result += html.slice(cursor, start);
-    const end = findImgTagEnd(html, start + 4);
-    result += replacer(html.slice(start, end));
-    cursor = end;
+    result += html.slice(cursor, tag.start);
+    result += replacer(html.slice(tag.start, tag.end));
+    cursor = tag.end;
   }
   return result;
 }
 
 /**
  * Finds an attribute by reading complete tokens in order.
+ *
+ * The HTML tokenizer treats `/` in the before-attribute-name state as a
+ * separator, so `<img/src=...>` carries the same attribute as `<img src=...>`.
  *
  * Args:
  *   tag: An image start tag.
@@ -274,18 +331,18 @@ function rewriteImgTags(html: string, replacer: (tag: string) => string): string
  *   The attribute's source range, spelling, value, and quote, if present.
  */
 function findImgAttribute(tag: string, name: string) {
-  const token = /[\t\n\f\r ]*([^\t\n\f\r "'<>/=]+)(?:[\t\n\f\r ]*=[\t\n\f\r ]*(?:"([^"]*)"|'([^']*)'|([^\t\n\f\r "'<>]+)))?/y;
+  const token = /([\t\n\f\r /]*)([^\t\n\f\r />][^\t\n\f\r /=>]*)(?:[\t\n\f\r ]*=[\t\n\f\r ]*(?:"([^"]*)"|'([^']*)'|([^\t\n\f\r "'<>]+)))?/y;
   token.lastIndex = 4;
 
   for (let match = token.exec(tag); match; match = token.exec(tag)) {
-    const [raw, attrName, doubleQuoted, singleQuoted, unquoted] = match;
-    if (attrName.toLowerCase() !== name) continue;
+    const [, separators, attrName, doubleQuoted, singleQuoted, unquoted] = match;
+    if (attrName!.toLowerCase() !== name) continue;
 
     return {
       start: match.index,
       end: token.lastIndex,
-      prefix: raw.slice(0, raw.length - raw.trimStart().length),
-      name: attrName,
+      prefix: separators,
+      name: attrName!,
       value: doubleQuoted ?? singleQuoted ?? unquoted,
       quote: singleQuoted === undefined ? '"' : "'",
     };

@@ -84,6 +84,10 @@ export async function POST(request: NextRequest) {
       return reauthorization;
     }
 
+    if (error instanceof SyntaxError) {
+      return NextResponse.json({ error: 'Invalid input' }, { status: 400 });
+    }
+
     if (error instanceof ArchiveFolderUnavailableError) {
       return NextResponse.json(
         {

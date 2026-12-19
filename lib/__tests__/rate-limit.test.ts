@@ -133,6 +133,32 @@ describe('IP lists with separate client ip', () => {
   });
 });
 
+describe('rate-limit cleanup timer', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('does not keep the process alive with its cleanup timer', async () => {
+    const handles: Array<{ unref: ReturnType<typeof vi.fn> }> = [];
+    const setIntervalSpy = vi.spyOn(globalThis, 'setInterval').mockImplementation((() => {
+      const handle = { unref: vi.fn() };
+      handles.push(handle);
+      return handle as unknown as ReturnType<typeof setInterval>;
+    }) as unknown as typeof setInterval);
+
+    try {
+      vi.resetModules();
+      await import('../rate-limit');
+      expect(handles.length).toBeGreaterThan(0);
+      for (const handle of handles) {
+        expect(handle.unref).toHaveBeenCalled();
+      }
+    } finally {
+      setIntervalSpy.mockRestore();
+    }
+  });
+});
+
 describe('IP whitelist and blacklist CIDR matching', () => {
   afterEach(() => {
     delete process.env.RATE_LIMIT_IP_WHITELIST;

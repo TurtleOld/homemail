@@ -106,6 +106,55 @@ describe('backup restore validation', () => {
     });
   });
 
+  it('rejects duplicate maximum-length label names without hanging', async () => {
+    const longName = 'a'.repeat(248);
+    const longLabels = [
+      { ...LABEL, id: 'label-a', name: longName },
+      { ...LABEL, id: 'label-b', name: longName },
+    ];
+    mocks.readStorage.mockImplementation(async (key: string, fallback: unknown) => {
+      if (key.startsWith('labels:')) return longLabels;
+      return fallback;
+    });
+
+    const response = await POST(
+      restoreRequest(
+        archiveOf({
+          'labels.json': longLabels,
+          'messageLabels.json': { 'message-1': ['label-a', 'label-b'] },
+        })
+      )
+    );
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({
+      success: true,
+      restored: 0,
+      errors: ['Failed to restore labels.json'],
+    });
+    expect(mocks.writeStorage).not.toHaveBeenCalled();
+    expect(mocks.getMessageIdsByKeyword).not.toHaveBeenCalled();
+  });
+
+  it('rejects a backup with more contacts than the collection limit', async () => {
+    const contacts = Array.from({ length: 10_001 }, (_, index) => ({
+      id: `contact-${index}`,
+      email: `user-${index}@example.test`,
+    }));
+
+    const response = await POST(
+      restoreRequest(archiveOf({ 'contacts.json': contacts }))
+    );
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({
+      success: true,
+      restored: 0,
+      errors: ['Failed to restore contacts.json'],
+    });
+    expect(mocks.writeStorage).not.toHaveBeenCalled();
+  });
+
   it.each([
     ['invalid color', { ...LABEL, color: 'red' }],
     ['invalid keyword', { ...LABEL, keyword: 'not-a-label-keyword' }],

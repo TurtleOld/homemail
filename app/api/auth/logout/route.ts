@@ -46,7 +46,7 @@ export async function POST(request: NextRequest) {
           // The resolver is shared with sign-in and with the OAuth callback, so
           // revocation reaches the same authorization server they registered
           // the client at.
-          const [discoveryUrl] = resolveOAuthDiscoveryUrls();
+          const discoveryUrls = resolveOAuthDiscoveryUrls();
           const clientId = process.env.OAUTH_CLIENT_ID || 'mailclient';
 
           const tokenStore = new OAuthTokenStore();
@@ -56,10 +56,11 @@ export async function POST(request: NextRequest) {
 
           // Best-effort token revocation at the authorization server
           await lease?.assertHeld();
-          if (revokedToken && discoveryUrl) {
+          if (revokedToken && discoveryUrls.length > 0) {
             try {
               const oauthClient = new OAuthJMAPClient({
-                discoveryUrl,
+                discoveryUrl: discoveryUrls[0]!,
+                discoveryUrls,
                 clientId,
                 baseUrl: process.env.STALWART_BASE_URL || '',
                 accountId: session.accountId,

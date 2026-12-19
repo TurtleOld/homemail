@@ -59,6 +59,9 @@ export async function POST(request: NextRequest) {
       message: 'Rule application queued. Processing will happen in the background.',
     });
   } catch (error) {
+    if (error instanceof SyntaxError) {
+      return NextResponse.json({ error: 'Invalid input' }, { status: 400 });
+    }
     console.error('[filter-rules/apply] Error queueing rule application:', error);
     return NextResponse.json({ error: 'Failed to queue rule application' }, { status: 500 });
   }

@@ -2,16 +2,19 @@ import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import { getSession } from '@/lib/session';
 import { getMailProviderForAccount } from '@/lib/get-provider';
-import { FilterQueryParser, resolveQuerySearch } from '@/lib/filter-parser';
+import { resolveQuerySearch } from '@/lib/filter-parser';
 import { hasTagsCondition, loadLabels, resolveLabelSearchFilter } from '@/lib/label-store';
 import { waitForLegacyMessageLabelsMigration } from '@/lib/label-migration';
 import { oauthReauthorizationResponse } from '@/lib/mail-route-errors';
-import type { FilterGroup, MessageFilter } from '@/lib/types';
+import { messageFilterSchema } from '@/lib/message-filter-schema';
+import { checkRateLimit } from '@/lib/rate-limit';
+import { getClientIp } from '@/lib/client-ip';
+import type { MessageFilter } from '@/lib/types';
 
 const querySchema = z.object({
   folderId: z.string(),
   q: z.string().optional(),
-  messageFilter: z.string().optional(),
+  messageFilter: z.string().min(1).optional(),
 });
 
 export async function GET(request: NextRequest) {
@@ -21,30 +24,46 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   }
 
+  const clientIp = getClientIp(request);
+  const rateLimit = checkRateLimit(`${session.accountId}:${clientIp}`, 'api', request, clientIp);
+  if (!rateLimit.allowed) {
+    return NextResponse.json(
+      { error: 'Too many requests', resetAt: rateLimit.resetAt },
+      { status: 429 }
+    );
+  }
+
   try {
     const searchParams = request.nextUrl.searchParams;
+    const rawMessageFilter = searchParams.get('messageFilter');
     const params = querySchema.parse({
       folderId: searchParams.get('folderId'),
       q: searchParams.get('q') || undefined,
-      messageFilter: searchParams.get('messageFilter') || undefined,
+      messageFilter: rawMessageFilter === null ? undefined : rawMessageFilter,
     });
 
     let messageFilter: MessageFilter | undefined;
-    if (params.messageFilter) {
+    if (params.messageFilter !== undefined) {
+      let parsed: unknown;
       try {
-        const parsed = JSON.parse(params.messageFilter);
-        if (parsed.filterGroup || parsed.quickFilter || parsed.securityFilter) {
-          messageFilter = parsed as MessageFilter;
-        } else {
-          messageFilter = { filterGroup: parsed as FilterGroup };
-        }
+        parsed = JSON.parse(params.messageFilter);
       } catch {
-        const parsed = FilterQueryParser.parse(params.messageFilter);
-        messageFilter = {
-          filterGroup: parsed.filterGroup,
-          quickFilter: parsed.quickFilter,
-        };
+        return NextResponse.json(
+          {
+            error: 'Invalid query parameters',
+            details: [{ message: 'messageFilter must be valid JSON' }],
+          },
+          { status: 400 }
+        );
       }
+      const looksLikeGroup =
+        typeof parsed === 'object' &&
+        parsed !== null &&
+        !Array.isArray(parsed) &&
+        ('logic' in parsed || 'conditions' in parsed);
+      messageFilter = messageFilterSchema.parse(
+        looksLikeGroup ? { filterGroup: parsed } : parsed
+      );
     }
 
     const search = resolveQuerySearch(params.q, messageFilter);

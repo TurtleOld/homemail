@@ -148,6 +148,28 @@ describe('OAuthJMAPClient.revokeToken', () => {
     );
   });
 
+  it('falls back to the next discovery candidate when revocation discovery fails', async () => {
+    mocks.getDiscovery.mockRejectedValueOnce(new Error('first discovery unreachable'));
+    const fallbackClient = new OAuthJMAPClient({
+      discoveryUrl: 'https://first.example.test/.well-known/oauth-authorization-server',
+      discoveryUrls: [
+        'https://first.example.test/.well-known/oauth-authorization-server',
+        'https://mail.example.test/.well-known/oauth-authorization-server',
+      ],
+      clientId: 'mailclient',
+      baseUrl: 'http://stalwart:8080',
+      accountId: ACCOUNT_ID,
+    });
+
+    await fallbackClient.revokeToken(token());
+
+    expect(mocks.getDiscovery).toHaveBeenCalledTimes(2);
+    expect(mocks.fetch).toHaveBeenCalled();
+    expect(
+      mocks.fetch.mock.calls.every(([url]) => url === 'https://mail.example.test/oauth/revoke')
+    ).toBe(true);
+  });
+
   it('does nothing when the server advertises no revocation endpoint', async () => {
     mocks.getDiscovery.mockResolvedValue({
       issuer: 'https://mail.example.test',
