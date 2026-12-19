@@ -31,22 +31,25 @@ fi
 echo "🚀 Starting deployment for environment: $ENVIRONMENT"
 
 ENV_FILE=".env"
-ENV_EXAMPLE=".env.example"
 if [ "$ENVIRONMENT" = "production" ]; then
     ENV_FILE=".env.production"
     ENV_EXAMPLE=".env.production.example"
 fi
 
 if [ ! -f "$ENV_FILE" ]; then
-    echo "⚠️  Warning: $ENV_FILE not found. Creating from example..."
-    if [ -f "$ENV_EXAMPLE" ]; then
-        cp "$ENV_EXAMPLE" "$ENV_FILE"
-        echo "📝 Please edit $ENV_FILE with your configuration"
-        exit 1
-    else
-        echo "❌ Error: $ENV_EXAMPLE not found"
-        exit 1
+    if [ "$ENVIRONMENT" = "production" ]; then
+        echo "⚠️  Warning: $ENV_FILE not found. Creating from example..."
+        if [ -f "$ENV_EXAMPLE" ]; then
+            cp "$ENV_EXAMPLE" "$ENV_FILE"
+            echo "📝 Please edit $ENV_FILE with your configuration"
+            exit 1
+        else
+            echo "❌ Error: $ENV_EXAMPLE not found"
+            exit 1
+        fi
     fi
+    echo "❌ Error: $ENV_FILE not found. Создайте $ENV_FILE для dev-стека."
+    exit 1
 fi
 
 # Volume names as Compose will actually mount them: the migrate override renames
@@ -102,7 +105,7 @@ stalwart_migration_guard() {
 # The container runs as uid/gid 1001 and bind-mounts ./data as-is, so a
 # mismatched owner leaves SQLite unable to write its database on first start.
 data_directory_guard() {
-    local data_dir owner
+    local data_dir owner entry entry_owner
     data_dir="$SCRIPT_DIR/data"
     if [ ! -d "$data_dir" ]; then
         echo "⛔ Каталог ./data не найден. Создайте его перед запуском:"
@@ -115,6 +118,14 @@ data_directory_guard() {
         echo "   Исправьте права: sudo chown -R 1001:1001 data"
         return 1
     fi
+    while IFS= read -r -d '' entry; do
+        entry_owner="$(stat -c '%u:%g' "$entry")"
+        if [ "$entry_owner" != "1001:1001" ]; then
+            echo "⛔ ${entry#"$SCRIPT_DIR"/} принадлежит $entry_owner, а контейнер работает под uid/gid 1001:1001."
+            echo "   Исправьте права: sudo chown -R 1001:1001 data"
+            return 1
+        fi
+    done < <(find "$data_dir" -mindepth 1 -print0)
 }
 
 # If using Docker

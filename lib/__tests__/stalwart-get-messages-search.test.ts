@@ -89,6 +89,89 @@ describe('StalwartJMAPProvider getMessages search filters', () => {
     });
   });
 
+  it('resolves a negated folder role and keeps the listed folder in scope', async () => {
+    const listEmails = vi.fn().mockResolvedValue({ ids: [], position: 0, emails: [] });
+    const getMailboxes = vi.fn().mockResolvedValue([
+      { id: 'inbox-1', role: 'inbox', name: 'Inbox' },
+      { id: 'spam-1', role: 'junk', name: 'Spam' },
+    ]);
+    const provider = providerWithClient({
+      getSession: vi.fn().mockResolvedValue(SESSION),
+      listEmails,
+      getMailboxes,
+    });
+
+    await provider.getMessages('login@example.test', 'inbox-1', {
+      messageFilter: {
+        filterGroup: {
+          logic: 'AND',
+          conditions: [{ field: 'folder', operator: 'notIn', value: 'spam' }],
+        },
+      },
+    });
+
+    expect(getMailboxes).toHaveBeenCalledWith('jmap-account');
+    expect(listEmails.mock.calls[0][1].filter).toEqual({
+      inMailbox: 'inbox-1',
+      inMailboxOtherThan: ['spam-1'],
+    });
+  });
+
+  it('resolves a folder name in a folder predicate to its mailbox id', async () => {
+    const listEmails = vi.fn().mockResolvedValue({ ids: [], position: 0, emails: [] });
+    const getMailboxes = vi.fn().mockResolvedValue([
+      { id: 'inbox-1', role: 'inbox', name: 'Inbox' },
+      { id: 'projects-1', role: null, name: 'Projects' },
+    ]);
+    const provider = providerWithClient({
+      getSession: vi.fn().mockResolvedValue(SESSION),
+      listEmails,
+      getMailboxes,
+    });
+
+    await provider.getMessages('login@example.test', 'inbox-1', {
+      messageFilter: {
+        filterGroup: {
+          logic: 'AND',
+          conditions: [{ field: 'folder', operator: 'notIn', value: 'Projects' }],
+        },
+      },
+    });
+
+    expect(listEmails.mock.calls[0][1].filter).toEqual({
+      inMailbox: 'inbox-1',
+      inMailboxOtherThan: ['projects-1'],
+    });
+  });
+
+  it('prefers the system role mailbox over a custom folder with the same name', async () => {
+    const listEmails = vi.fn().mockResolvedValue({ ids: [], position: 0, emails: [] });
+    const getMailboxes = vi.fn().mockResolvedValue([
+      { id: 'inbox-1', role: 'inbox', name: 'Inbox' },
+      { id: 'custom-spam-1', role: null, name: 'Spam' },
+      { id: 'junk-1', role: 'junk', name: 'Junk' },
+    ]);
+    const provider = providerWithClient({
+      getSession: vi.fn().mockResolvedValue(SESSION),
+      listEmails,
+      getMailboxes,
+    });
+
+    await provider.getMessages('login@example.test', 'inbox-1', {
+      messageFilter: {
+        filterGroup: {
+          logic: 'AND',
+          conditions: [{ field: 'folder', operator: 'notIn', value: 'spam' }],
+        },
+      },
+    });
+
+    expect(listEmails.mock.calls[0][1].filter).toEqual({
+      inMailbox: 'inbox-1',
+      inMailboxOtherThan: ['junk-1'],
+    });
+  });
+
   it('does not replace a compound search with a mailbox-wide quick filter scan', async () => {
     const listEmails = vi.fn().mockResolvedValue({ ids: [], position: 0, emails: [] });
     const queryEmails = vi.fn().mockResolvedValue({ ids: [], position: 0 });

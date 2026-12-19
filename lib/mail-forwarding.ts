@@ -17,6 +17,9 @@ import {
 
 export const FORWARDING_SCRIPT_NAME = 'homemail-forwarding';
 
+// Stalwart 1.x generates this read-only script for server rules and vacation.
+const SYSTEM_MANAGED_SCRIPT_NAME = 'managed';
+
 const REDIRECT_ACTION_RE = /^\s*redirect\s+"((?:[^"\\]|\\.)*)"\s*;/m;
 const KEEP_ACTION_RE = /^\s*keep\s*;/m;
 
@@ -76,8 +79,25 @@ function quoteSieveString(value: string): string {
   return `"${value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
 }
 
-function buildForwardingSieveScript(email: string, keepCopy: boolean): string {
-  const lines = [`redirect ${quoteSieveString(email)};`];
+function isSystemManagedScript(script: { id: string; name: string | null }): boolean {
+  return script.name === SYSTEM_MANAGED_SCRIPT_NAME || script.id === SYSTEM_MANAGED_SCRIPT_NAME;
+}
+
+function buildForwardingSieveScript(
+  email: string,
+  keepCopy: boolean,
+  includesSystemManaged: boolean
+): string {
+  const lines: string[] = [];
+  if (includesSystemManaged) {
+    // Including the generated script keeps server rules and the auto-reply
+    // running while this script owns the single active slot.
+    lines.push(
+      'require ["include"];',
+      `include :personal :optional ${quoteSieveString(SYSTEM_MANAGED_SCRIPT_NAME)};`
+    );
+  }
+  lines.push(`redirect ${quoteSieveString(email)};`);
   if (keepCopy) {
     lines.push('keep;');
   }
@@ -141,7 +161,9 @@ export async function getForwardingState(
     email,
     keepCopy,
     activeScript: active ? toScriptRef(active) : null,
-    conflict: Boolean(active && active.id !== managed?.id),
+    conflict: Boolean(
+      active && active.id !== managed?.id && !isSystemManagedScript(active)
+    ),
   };
 }
 
@@ -191,7 +213,7 @@ export async function applyForwardingSettings(
       email: '',
       keepCopy,
       activeScript: active ? toScriptRef(active) : null,
-      conflict: Boolean(active),
+      conflict: Boolean(active && !isSystemManagedScript(active)),
     };
   }
 
@@ -210,7 +232,6 @@ export async function applyForwardingSettings(
 
   const { scripts, state } = await listScripts(accountId, provider);
 
-  const content = buildForwardingSieveScript(rawEmail, keepCopy);
   let result: { id: string; blobId: string } | undefined;
   let listed: { scripts: SieveScript[]; state?: string } = { scripts, state };
   for (let attempt = 0; attempt < 2 && !result; attempt += 1) {
@@ -224,10 +245,16 @@ export async function applyForwardingSettings(
     if (
       activeScript &&
       activeScript.id !== managedScript?.id &&
+      !isSystemManagedScript(activeScript) &&
       input.confirmSwitchActiveScriptId !== activeScript.id
     ) {
       throw new ForwardingScriptConflictError(toScriptRef(activeScript));
     }
+    const content = buildForwardingSieveScript(
+      rawEmail,
+      keepCopy,
+      listed.scripts.some(isSystemManagedScript)
+    );
     try {
       result = await provider.createOrUpdateSieveScript({
         accountId,
@@ -246,7 +273,11 @@ export async function applyForwardingSettings(
         (script) => script.name === FORWARDING_SCRIPT_NAME
       );
       const latestActive = latest.scripts.find((script) => script.isActive) ?? null;
-      if (latestActive && latestActive.id !== latestManaged?.id) {
+      if (
+        latestActive &&
+        latestActive.id !== latestManaged?.id &&
+        !isSystemManagedScript(latestActive)
+      ) {
         throw new ForwardingScriptConflictError(toScriptRef(latestActive));
       }
       // A parallel request may have created the managed script first; retry

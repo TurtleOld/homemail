@@ -121,11 +121,24 @@ describe('search box to JMAP filter', () => {
     });
   });
 
-  it('maps a negated folder predicate to inMailboxOtherThan', () => {
+  it('maps a negated folder predicate to inMailboxOtherThan without dropping the current folder', () => {
     const parsed = FilterQueryParser.parse('-folder:spam');
 
     expect(convertFilterToJMAP(parsed.filterGroup, parsed.quickFilter, undefined, 'inbox-id')).toEqual({
+      inMailbox: 'inbox-id',
       inMailboxOtherThan: ['spam'],
+    });
+  });
+
+  it('resolves folder roles and names in folder predicates to mailbox ids', () => {
+    const parsed = FilterQueryParser.parse('-folder:spam');
+    const resolveFolder = (value: string) => (value === 'spam' ? 'spam-id' : value);
+
+    expect(
+      convertFilterToJMAP(parsed.filterGroup, parsed.quickFilter, undefined, 'inbox-id', resolveFolder)
+    ).toEqual({
+      inMailbox: 'inbox-id',
+      inMailboxOtherThan: ['spam-id'],
     });
   });
 });

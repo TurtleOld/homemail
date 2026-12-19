@@ -785,6 +785,12 @@ export function Compose({
     hydratedAttachmentsRef.current = hydrationKey;
     setSelectedTemplateId(null);
     setTemplateVariableValues({});
+    setScheduledSend(false);
+    setScheduledDate('');
+    setScheduledTime('');
+    setRequestReadReceipt(false);
+    setShowAdvanced(false);
+    setIsMinimized(false);
     resolvedDraftFromRef.current = null;
 
     const nextTabKey = tabId ?? `draft_${Date.now()}`;

@@ -253,6 +253,22 @@ describe('scheduled mail routes', () => {
     });
   });
 
+  it('reports a canceled scheduled submission whose Drafts recovery failed', async () => {
+    provider.cancelScheduledSubmission.mockRejectedValue(new ScheduledSendRecoveryError(true));
+    const response = await cancelScheduled(
+      new Request('https://app.example.test/api/mail/scheduled/sub-1/cancel', {
+        method: 'POST',
+      }),
+      { params: Promise.resolve({ id: 'sub-1' }) }
+    );
+
+    expect(response.status).toBe(502);
+    expect(await response.json()).toEqual({
+      error: 'Scheduled send canceled. The message is in Drafts.',
+      code: 'scheduled_send_canceled',
+    });
+  });
+
   it('reports a missing scheduled submission as not found', async () => {
     provider.cancelScheduledSubmission.mockRejectedValue(
       new Error('Scheduled submission not found')

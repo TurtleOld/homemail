@@ -156,6 +156,26 @@ describe('ContactAutocomplete', () => {
     );
   });
 
+  it('scrolls the highlighted contact past the group divider', async () => {
+    renderAutocomplete({
+      value: '',
+      onChange: vi.fn(),
+      multiple: true,
+    });
+    const input = screen.getByPlaceholderText('To');
+    fireEvent.focus(input);
+    fireEvent.change(input, { target: { value: '@te' } });
+
+    const aliceOption = await screen.findByRole('button', { name: /Alice/ });
+    const scrollIntoView = vi.fn();
+    aliceOption.scrollIntoView = scrollIntoView;
+
+    fireEvent.keyDown(input, { key: 'ArrowDown' });
+    fireEvent.keyDown(input, { key: 'ArrowDown' });
+
+    expect(scrollIntoView).toHaveBeenCalledWith({ block: 'nearest', behavior: 'smooth' });
+  });
+
   it('expands an @group into the addresses of its members instead of keeping the trigger', async () => {
     const onChange = vi.fn();
     renderAutocomplete({

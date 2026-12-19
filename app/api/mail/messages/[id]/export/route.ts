@@ -86,6 +86,30 @@ const NAMED_ENTITIES: Record<string, string> = {
 };
 
 /**
+ * Decodes one numeric HTML character reference when it names a Unicode scalar.
+ *
+ * Args:
+ *   digits: Numeric digits of the reference.
+ *   radix: Base of the digits, 10 or 16.
+ *   fallback: Text kept when the value is outside the valid range.
+ *
+ * Returns:
+ *   The decoded character, or the original reference when it cannot be decoded.
+ */
+function decodeNumericEntity(digits: string, radix: 10 | 16, fallback: string): string {
+  const codePoint = Number.parseInt(digits, radix);
+  if (
+    !Number.isFinite(codePoint) ||
+    codePoint < 0 ||
+    codePoint > 0x10ffff ||
+    (codePoint >= 0xd800 && codePoint <= 0xdfff)
+  ) {
+    return fallback;
+  }
+  return String.fromCodePoint(codePoint);
+}
+
+/**
  * Decodes the numeric and named HTML entities found in message text.
  *
  * Args:
@@ -96,11 +120,11 @@ const NAMED_ENTITIES: Record<string, string> = {
  */
 function decodeHtmlEntities(text: string): string {
   return text
-    .replace(/&#x([0-9a-f]+);/gi, (_, hex: string) =>
-      String.fromCodePoint(parseInt(hex, 16)),
+    .replace(/&#x([0-9a-f]+);/gi, (match, hex: string) =>
+      decodeNumericEntity(hex, 16, match),
     )
-    .replace(/&#(\d+);/g, (_, decimal: string) =>
-      String.fromCodePoint(parseInt(decimal, 10)),
+    .replace(/&#(\d+);/g, (match, decimal: string) =>
+      decodeNumericEntity(decimal, 10, match),
     )
     .replace(/&([a-z]+);/gi, (entity, name: string) =>
       NAMED_ENTITIES[name.toLowerCase()] ?? entity,
@@ -117,10 +141,9 @@ function decodeHtmlEntities(text: string): string {
  *   Text with hidden blocks removed and entities decoded.
  */
 function htmlToPlainText(html: string): string {
-  const withoutHiddenBlocks = html.replace(
-    /<(script|style|head)\b[^>]*>[\s\S]*?<\/\1>/gi,
-    ' ',
-  );
+  const withoutHiddenBlocks = html
+    .replace(/<(script|style|head)\b[^>]*>[\s\S]*?<\/\1>/gi, ' ')
+    .replace(/<(script|style|head)\b[^>]*>[\s\S]*$/gi, ' ');
   const withBreaks = withoutHiddenBlocks
     .replace(/<br\s*\/?>/gi, '\n')
     .replace(/<\/(?:p|div|li|tr|h[1-6])>/gi, '\n');

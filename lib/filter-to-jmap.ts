@@ -120,7 +120,8 @@ export function collectFilterConditions(filter: JMAPFilter): JMAPEmailFilter {
  *
  * A conjunction is covered when one of its conditions is, because that one
  * restricts the whole conjunction; a disjunction only when every branch is.
- * A negation never counts, since it says where mail is not.
+ * A negation and an exclusion never count, since they only say where mail is
+ * not; those still need the listed mailbox added to scope the result.
  *
  * Args:
  *   filter: Filter tree to inspect.
@@ -130,7 +131,7 @@ export function collectFilterConditions(filter: JMAPFilter): JMAPEmailFilter {
  */
 function isFullyScoped(filter: JMAPFilter): boolean {
   if (!isFilterOperator(filter)) {
-    return Boolean(filter.inMailbox || filter.inMailboxOtherThan?.length);
+    return Boolean(filter.inMailbox);
   }
 
   if (filter.operator === 'AND') return filter.conditions.some(isFullyScoped);
@@ -203,6 +204,23 @@ function scopeToMailbox(filter: JMAPFilter, mailboxId: string): JMAPFilter {
 }
 
 /**
+ * Tells whether any condition of a filter tree names a folder.
+ *
+ * Args:
+ *   group: Filter tree to inspect.
+ *
+ * Returns:
+ *   True when a folder condition appears anywhere in the tree.
+ */
+export function hasFolderCondition(group: FilterGroup | undefined): boolean {
+  if (!group) return false;
+  return (
+    group.conditions.some((condition) => condition.field === 'folder') ||
+    (group.groups?.some((subGroup) => hasFolderCondition(subGroup)) ?? false)
+  );
+}
+
+/**
  * Converts the search state of a mailbox list request into a JMAP filter.
  *
  * Args:
@@ -210,6 +228,7 @@ function scopeToMailbox(filter: JMAPFilter, mailboxId: string): JMAPFilter {
  *   quickFilter: Sidebar quick filter, if one is active.
  *   securityFilter: Authentication results to require on received messages.
  *   folderId: Mailbox being listed; a branch naming its own folder keeps it.
+ *   resolveFolderId: Maps a folder role or name to its mailbox id.
  *
  * Returns:
  *   A condition object, or a filter operator tree once the search needs OR.
@@ -218,7 +237,8 @@ export function convertFilterToJMAP(
   filterGroup?: FilterGroup,
   quickFilter?: QuickFilterType,
   securityFilter?: any,
-  folderId?: string
+  folderId?: string,
+  resolveFolderId?: (value: string) => string
 ): JMAPFilter {
   const parts: JMAPFilter[] = [];
 
@@ -228,7 +248,7 @@ export function convertFilterToJMAP(
   }
 
   if (filterGroup) {
-    const groupFilter = convertFilterGroup(filterGroup);
+    const groupFilter = convertFilterGroup(filterGroup, resolveFolderId);
     if (groupFilter) {
       parts.push(folderId ? scopeToMailbox(groupFilter, folderId) : groupFilter);
     }
@@ -279,19 +299,23 @@ function convertQuickFilter(quickFilter: QuickFilterType): JMAPEmailFilter | nul
  *
  * Args:
  *   group: Search group to convert.
+ *   resolveFolderId: Maps a folder role or name to its mailbox id.
  *
  * Returns:
  *   The group as a filter, or null when it holds no convertible condition.
  */
-function convertFilterGroup(group: FilterGroup): JMAPFilter | null {
+function convertFilterGroup(
+  group: FilterGroup,
+  resolveFolderId?: (value: string) => string
+): JMAPFilter | null {
   const conditions: JMAPFilter[] = [];
   const conditionFilters = group.conditions
-    .map(convertCondition)
+    .map((condition) => convertCondition(condition, resolveFolderId))
     .filter((condition): condition is JMAPFilter => condition !== null);
   conditions.push(...conditionFilters);
 
   for (const subGroup of group.groups ?? []) {
-    const subGroupFilter = convertFilterGroup(subGroup);
+    const subGroupFilter = convertFilterGroup(subGroup, resolveFolderId);
     if (subGroupFilter) conditions.push(subGroupFilter);
   }
 
@@ -474,7 +498,10 @@ function convertTagCondition(condition: FilterCondition): JMAPFilter | null {
  * Returns:
  *   The matching JMAP condition, or null when JMAP cannot express it.
  */
-function convertCondition(condition: FilterCondition): JMAPFilter | null {
+function convertCondition(
+  condition: FilterCondition,
+  resolveFolderId?: (value: string) => string
+): JMAPFilter | null {
   const { field, operator, value } = condition;
 
   switch (field) {
@@ -533,8 +560,13 @@ function convertCondition(condition: FilterCondition): JMAPFilter | null {
       if (operator === 'notIn') return { hasAttachment: false };
       return null;
     case 'folder': {
-      const folders = (Array.isArray(value) ? value : [textValue(value)]).filter(Boolean);
-      if (operator === 'equals' && typeof value === 'string') return { inMailbox: value };
+      const resolve = resolveFolderId ?? ((folder: string) => folder);
+      const folders = (Array.isArray(value) ? value : [textValue(value)])
+        .filter(Boolean)
+        .map(resolve);
+      if (operator === 'equals' && typeof value === 'string') {
+        return { inMailbox: resolve(value) };
+      }
       if (operator === 'notIn' && folders.length > 0) {
         return { inMailboxOtherThan: folders };
       }

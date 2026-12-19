@@ -60,6 +60,27 @@ describe('getForwardingState', () => {
     });
   });
 
+  it('does not treat the system managed script as a forwarding conflict', async () => {
+    const { provider } = createSieveProvider([
+      {
+        id: 'managed',
+        name: 'managed',
+        content: 'if false { vacation "Away"; }\n',
+        isActive: true,
+      },
+    ]);
+
+    const state = await getForwardingState('account-1', provider);
+
+    expect(state).toEqual({
+      enabled: false,
+      email: '',
+      keepCopy: true,
+      activeScript: { id: 'managed', name: 'managed' },
+      conflict: false,
+    });
+  });
+
   it('rejects a provider without Sieve access', async () => {
     await expect(
       getForwardingState('account-1', {} as unknown as MailProvider)
@@ -94,6 +115,54 @@ describe('applyForwardingSettings', () => {
       isActive: true,
       content: 'redirect "destination@example.test";\nkeep;\n',
     });
+  });
+
+  it('includes the system managed script so server rules and auto-reply keep running', async () => {
+    const systemContent = 'if false { vacation "Away"; }\n';
+    const { provider, contentById } = createSieveProvider([
+      {
+        id: 'managed',
+        name: 'managed',
+        content: systemContent,
+        isActive: true,
+      },
+    ]);
+
+    const state = await applyForwardingSettings('account-1', provider, {
+      enabled: true,
+      email: 'destination@example.test',
+      keepCopy: true,
+    });
+
+    expect(state.conflict).toBe(false);
+    const managed = contentById().find((script) => script.name === FORWARDING_SCRIPT_NAME);
+    expect(managed).toMatchObject({
+      isActive: true,
+      content:
+        'require ["include"];\ninclude :personal :optional "managed";\nredirect "destination@example.test";\nkeep;\n',
+    });
+    expect(contentById().find((script) => script.name === 'managed')).toEqual({
+      id: 'managed',
+      name: 'managed',
+      isActive: false,
+      content: systemContent,
+    });
+  });
+
+  it('keeps the include when the system managed script is currently inactive', async () => {
+    const { provider, contentById } = createSieveProvider([
+      { id: 'managed', name: 'managed', content: 'keep;', isActive: false },
+    ]);
+
+    await applyForwardingSettings('account-1', provider, {
+      enabled: true,
+      email: 'destination@example.test',
+      keepCopy: false,
+    });
+
+    expect(contentById().find((script) => script.name === FORWARDING_SCRIPT_NAME)?.content).toBe(
+      'require ["include"];\ninclude :personal :optional "managed";\nredirect "destination@example.test";\n'
+    );
   });
 
   it('omits keep when copy keeping is disabled and updates the existing managed script', async () => {

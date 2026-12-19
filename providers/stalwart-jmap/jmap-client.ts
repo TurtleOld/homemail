@@ -1893,10 +1893,17 @@ export class JMAPClient {
     options?: { name?: string; type?: string }
   ): Promise<Response> {
     const url = await this.getBlobDownloadUrl(blobId, accountId, options?.name, options?.type);
-    return this.fetchWithTrustedRedirects(url, 'downloadUrl', {
+    const response = await this.fetchWithTrustedRedirects(url, 'downloadUrl', {
       headers: { Authorization: this.authHeader },
       signal: AbortSignal.timeout(JMAP_REQUEST_TIMEOUT_MS),
     });
+    if (response.status === 401 || response.status === 403) {
+      await response.body?.cancel().catch(() => {});
+      throw Object.assign(new Error(describeHttpFailure('Blob download failed', response)), {
+        status: response.status,
+      });
+    }
+    return response;
   }
 
   async uploadBlob(blob: Buffer, accountId?: string, contentType?: string): Promise<string> {
@@ -2016,9 +2023,10 @@ export class JMAPClient {
    *   identityId: Explicit submission identity. When omitted, the identity
    *     matching `options.fromEmail` is used.
    *   options: Submission options. `fromEmail` selects the identity;
-   *     `sentMailboxId` moves the email once the server accepts it. JMAP
-   *     applies that update only on success, so a rejected submission leaves
-   *     the email where it was created.
+   *     `sentMailboxId` moves the email once the server accepts it, and
+   *     `onSentFolderMoveFailed` reports when that move could not be repaired.
+   *     JMAP applies the update only on success, so a rejected submission
+   *     leaves the email where it was created.
    *
    * Returns:
    *   Id of the created EmailSubmission.
@@ -2032,7 +2040,11 @@ export class JMAPClient {
     emailId: string,
     accountId?: string,
     identityId?: string,
-    options?: { fromEmail?: string; sentMailboxId?: string }
+    options?: {
+      fromEmail?: string;
+      sentMailboxId?: string;
+      onSentFolderMoveFailed?: () => void;
+    }
   ): Promise<string> {
     const targetAccountId = accountId || this.accountId;
     await this.requireCapability(JMAP_SUBMISSION_CAPABILITY, targetAccountId);
@@ -2097,6 +2109,7 @@ export class JMAPClient {
     const data = submissionResponse[1] as {
       created?: Record<string, { id: string }>;
       notCreated?: Record<string, unknown>;
+      notUpdated?: Record<string, unknown>;
     };
     if (!data.created || Object.keys(data.created).length === 0) {
       if (data.notCreated && Object.keys(data.notCreated).length > 0) {
@@ -2116,6 +2129,28 @@ export class JMAPClient {
     if (!created?.id) {
       throw new SendUnknownError('Email submission response did not include a submission id');
     }
+
+    if (options?.sentMailboxId) {
+      const responses = response.methodResponses;
+      const submissionIndex = responses.indexOf(submissionResponse);
+      const inlineUpdateFailure =
+        data.notUpdated && Object.keys(data.notUpdated).length > 0
+          ? formatJmapError(data.notUpdated[emailId] ?? Object.values(data.notUpdated)[0])
+          : undefined;
+      const updateFailure =
+        inlineUpdateFailure ??
+        findSubmissionEmailUpdateFailure(responses.slice(submissionIndex + 1), emailId);
+      if (updateFailure) {
+        await this.recoverFailedSentUpdate(
+          emailId,
+          targetAccountId,
+          options.sentMailboxId,
+          updateFailure,
+          options.onSentFolderMoveFailed
+        );
+      }
+    }
+
     return created.id;
   }
 
@@ -2299,47 +2334,74 @@ export class JMAPClient {
         inlineUpdateFailure ??
         findSubmissionEmailUpdateFailure(responses.slice(submissionIndex + 1), emailId);
       if (updateFailure) {
-        logger.warn(
-          '[JMAPClient] Email was submitted but updating the Sent copy failed; retrying only the move',
-          { emailId, error: updateFailure }
+        await this.recoverFailedSentUpdate(
+          emailId,
+          targetAccountId,
+          params.sentMailboxId,
+          updateFailure,
+          params.onSentFolderMoveFailed
         );
-        try {
-          await this.setEmailFlags(emailId, {
-            accountId: targetAccountId,
-            mailboxIds: { [params.sentMailboxId]: true },
-            keywords: { $seen: true },
-          });
-        } catch (retryError) {
-          logger.error(
-            '[JMAPClient] Email was submitted but the Sent copy update retry failed',
-            {
-              emailId,
-              error: retryError instanceof Error ? retryError.message : String(retryError),
-            }
-          );
-          params.onSentFolderMoveFailed?.();
-          // A permanently failed Sent move must not leave the delivered message
-          // looking like an unsent draft.
-          try {
-            await this.setEmailFlags(emailId, {
-              accountId: targetAccountId,
-              'keywords/$draft': null,
-              'keywords/$seen': true,
-            });
-          } catch (clearError) {
-            logger.error(
-              '[JMAPClient] Email was submitted but clearing the draft flag also failed',
-              {
-                emailId,
-                error: clearError instanceof Error ? clearError.message : String(clearError),
-              }
-            );
-          }
-        }
       }
     }
 
     return emailId;
+  }
+
+  /**
+   * Retries the Sent copy update of an email the server already submitted.
+   *
+   * A permanently failed move clears the draft flag so the delivered message
+   * is never mistaken for an unsent draft.
+   *
+   * Args:
+   *   emailId: Email the server accepted for delivery.
+   *   accountId: Account owning the email.
+   *   sentMailboxId: Sent mailbox the submission should have moved it to.
+   *   updateFailure: Server failure of the implicit Email/set update.
+   *   onSentFolderMoveFailed: Invoked when the retried move also fails.
+   */
+  private async recoverFailedSentUpdate(
+    emailId: string,
+    accountId: string,
+    sentMailboxId: string,
+    updateFailure: string,
+    onSentFolderMoveFailed?: () => void
+  ): Promise<void> {
+    logger.warn(
+      '[JMAPClient] Email was submitted but updating the Sent copy failed; retrying only the move',
+      { emailId, error: updateFailure }
+    );
+    try {
+      await this.setEmailFlags(emailId, {
+        accountId,
+        mailboxIds: { [sentMailboxId]: true },
+        keywords: { $seen: true },
+      });
+    } catch (retryError) {
+      logger.error(
+        '[JMAPClient] Email was submitted but the Sent copy update retry failed',
+        {
+          emailId,
+          error: retryError instanceof Error ? retryError.message : String(retryError),
+        }
+      );
+      onSentFolderMoveFailed?.();
+      try {
+        await this.setEmailFlags(emailId, {
+          accountId,
+          'keywords/$draft': null,
+          'keywords/$seen': true,
+        });
+      } catch (clearError) {
+        logger.error(
+          '[JMAPClient] Email was submitted but clearing the draft flag also failed',
+          {
+            emailId,
+            error: clearError instanceof Error ? clearError.message : String(clearError),
+          }
+        );
+      }
+    }
   }
 
   // ── VacationResponse (RFC 8621 section 7) ─────────────────────────────────
@@ -2544,9 +2606,9 @@ export class JMAPClient {
   /**
    * Reads the delayed submissions the server still holds for an account.
    *
-   * The query intentionally does not filter by undoStatus: Stalwart 0.16
-   * indexes held submissions as final, so querying by pending returns nothing.
-   * Pending submissions are selected after EmailSubmission/get instead.
+   * The query intentionally does not filter by undoStatus: servers may index
+   * held submissions under another status, so filtering by pending returns
+   * nothing. Pending submissions are selected after EmailSubmission/get instead.
    *
    * Args:
    *   accountId: Account whose submissions are listed.
@@ -2842,7 +2904,11 @@ export class JMAPClient {
       type: 'application/sieve',
     });
     if (!res.ok) {
-      throw new Error(describeHttpFailure('Failed to download Sieve script blob', res));
+      await res.body?.cancel().catch(() => {});
+      throw Object.assign(
+        new Error(describeHttpFailure('Failed to download Sieve script blob', res)),
+        { status: res.status }
+      );
     }
     return res.text();
   }

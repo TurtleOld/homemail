@@ -11,6 +11,7 @@ interface DeployFixtureOptions {
   environment: 'production' | 'dev';
   envFiles: string[];
   dataOwner?: string;
+  nestedDataOwner?: string;
   existingStalwart?: boolean;
 }
 
@@ -41,6 +42,7 @@ async function createFixture(options: DeployFixtureOptions): Promise<DeployFixtu
   await fs.copyFile(DEPLOY_SCRIPT, path.join(dir, 'deploy.sh'));
   await fs.chmod(path.join(dir, 'deploy.sh'), 0o755);
   await fs.mkdir(path.join(dir, 'data'));
+  await fs.writeFile(path.join(dir, 'data', 'nested.db'), '');
   await fs.writeFile(logPath, '');
 
   if (options.environment === 'production') {
@@ -82,8 +84,12 @@ if [ "$1" = "compose" ]; then
 fi
 exit 0
 `;
+  const nestedDataOwner = options.nestedDataOwner ?? options.dataOwner ?? '1001:1001';
   const statScript = `#!/bin/sh
-printf '%s\\n' "\${FAKE_DATA_OWNER:-1001:1001}"
+case "$3" in
+  */data/nested.db) printf '%s\\n' "\${FAKE_NESTED_DATA_OWNER:-${nestedDataOwner}}" ;;
+  *) printf '%s\\n' "\${FAKE_DATA_OWNER:-1001:1001}" ;;
+esac
 `;
   await fs.writeFile(path.join(binDir, 'docker'), dockerScript);
   await fs.writeFile(path.join(binDir, 'stat'), statScript);
@@ -98,6 +104,7 @@ printf '%s\\n' "\${FAKE_DATA_OWNER:-1001:1001}"
       PATH: `${binDir}:${process.env.PATH ?? ''}`,
       FAKE_DOCKER_LOG: logPath,
       FAKE_DATA_OWNER: options.dataOwner ?? '1001:1001',
+      FAKE_NESTED_DATA_OWNER: nestedDataOwner,
       FAKE_EXISTING_STALWART: options.existingStalwart === false ? '0' : '1',
     },
   };
@@ -170,6 +177,35 @@ describe('deploy.sh', () => {
     expect(output).toContain('1001:1001');
     expect(output).toContain('chown -R 1001:1001 data');
     expect(calls.some((call) => /\b(pull|up|build)\b/.test(call))).toBe(false);
+  });
+
+  it('refuses to start when a file inside ./data is not owned by 1001:1001', async () => {
+    const fixture = await createFixture({
+      environment: 'production',
+      envFiles: ['.env.production'],
+      nestedDataOwner: '0:0',
+    });
+
+    const { status, output, calls } = await runDeploy(fixture, 'production');
+
+    expect(status).not.toBe(0);
+    expect(output).toContain('1001:1001');
+    expect(output).toContain('chown -R 1001:1001 data');
+    expect(calls.some((call) => /\b(pull|up|build)\b/.test(call))).toBe(false);
+  });
+
+  it('reports a missing dev .env without requiring .env.example', async () => {
+    const fixture = await createFixture({
+      environment: 'dev',
+      envFiles: [],
+    });
+
+    const { status, output, calls } = await runDeploy(fixture, 'dev');
+
+    expect(status).not.toBe(0);
+    expect(output).toContain('.env');
+    expect(output).not.toContain('.env.example');
+    expect(calls.some((call) => /\b(build|up)\b/.test(call))).toBe(false);
   });
 
   it('checks .env instead of .env.production in dev mode', async () => {
