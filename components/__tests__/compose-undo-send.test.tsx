@@ -823,6 +823,44 @@ describe('Compose Undo Send', () => {
     expect(screen.getByLabelText('timeLabel')).toHaveValue('');
   });
 
+  it('resets advanced, scheduling and minimized state when another draft opens in the same composer', async () => {
+    const noop = () => {};
+    const view = (draftId: string) => (
+      <Compose
+        open
+        tabId={draftId === 'draft-a' ? 'tab-a' : 'tab-b'}
+        initialDraft={{ ...draft, id: draftId }}
+        onClose={noop}
+        undoSendSeconds={0}
+      />
+    );
+    const { rerender } = render(view('draft-a'));
+
+    fireEvent.click(screen.getByRole('button', { name: 'advancedOptions' }));
+    fireEvent.click(screen.getByLabelText('scheduleSend'));
+    const { date, time } = futureScheduleSlot();
+    fireEvent.change(screen.getByLabelText('dateLabel'), { target: { value: date } });
+    fireEvent.change(screen.getByLabelText('timeLabel'), { target: { value: time } });
+    fireEvent.click(screen.getByLabelText('readReceipt'));
+    fireEvent.click(screen.getByLabelText('minimize'));
+    expect(screen.getByLabelText('restoreSize')).toBeInTheDocument();
+
+    rerender(view('draft-b'));
+    await flush();
+
+    const advanced = screen.getByRole('button', { name: 'advancedOptions' });
+    expect(advanced).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.getByLabelText('minimize')).toBeInTheDocument();
+    expect(screen.queryByLabelText('scheduleSend')).not.toBeInTheDocument();
+
+    fireEvent.click(advanced);
+    expect(screen.getByLabelText('scheduleSend')).not.toBeChecked();
+    expect(screen.getByLabelText('readReceipt')).not.toBeChecked();
+    fireEvent.click(screen.getByLabelText('scheduleSend'));
+    expect(screen.getByLabelText('dateLabel')).toHaveValue('');
+    expect(screen.getByLabelText('timeLabel')).toHaveValue('');
+  });
+
   it('uses the local calendar date as the minimum for scheduled send', () => {
     const originalTimezone = process.env.TZ;
     process.env.TZ = 'America/Los_Angeles';

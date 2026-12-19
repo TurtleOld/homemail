@@ -107,6 +107,70 @@ describe('PDF export of a message mapped from a JMAP response', () => {
     expect(bodyText).not.toContain('color: red');
   });
 
+  it('strips unclosed style and script blocks from the exported body', async () => {
+    mocks.getMessage.mockResolvedValue({
+      from: { email: 'sender@example.test' },
+      to: [{ email: 'recipient@example.test' }],
+      subject: 'Unclosed blocks',
+      date: new Date('2026-06-01T10:00:00Z'),
+      body: {
+        html: '<p>Visible body</p><style>.hidden { color: red; }',
+      },
+    });
+
+    const response = await GET(
+      new NextRequest('https://app.example.test/api/mail/messages/message-1/export?format=pdf'),
+      { params: Promise.resolve({ id: 'message-1' }) },
+    );
+
+    expect(response.status).toBe(200);
+    const bodyText = mocks.drawnTexts.find((text) => text.includes('Visible body'));
+    expect(bodyText).toBeDefined();
+    expect(bodyText).not.toContain('color: red');
+
+    mocks.drawnTexts.length = 0;
+    mocks.getMessage.mockResolvedValue({
+      from: { email: 'sender@example.test' },
+      to: [{ email: 'recipient@example.test' }],
+      subject: 'Unclosed script',
+      date: new Date('2026-06-01T10:00:00Z'),
+      body: { html: '<p>Second body</p><script>alert("hidden")' },
+    });
+
+    const second = await GET(
+      new NextRequest('https://app.example.test/api/mail/messages/message-1/export?format=pdf'),
+      { params: Promise.resolve({ id: 'message-1' }) },
+    );
+
+    expect(second.status).toBe(200);
+    const secondText = mocks.drawnTexts.find((text) => text.includes('Second body'));
+    expect(secondText).toBeDefined();
+    expect(secondText).not.toContain('alert');
+  });
+
+  it('does not fail on out-of-range numeric HTML entities', async () => {
+    mocks.getMessage.mockResolvedValue({
+      from: { email: 'sender@example.test' },
+      to: [{ email: 'recipient@example.test' }],
+      subject: 'Numeric entities',
+      date: new Date('2026-06-01T10:00:00Z'),
+      body: {
+        html: '<p>Emoji &#128512; decimal &#999999999; hex &#x110000;</p>',
+      },
+    });
+
+    const response = await GET(
+      new NextRequest('https://app.example.test/api/mail/messages/message-1/export?format=pdf'),
+      { params: Promise.resolve({ id: 'message-1' }) },
+    );
+
+    expect(response.status).toBe(200);
+    const bodyText = mocks.drawnTexts.find((text) => text.includes('Emoji'));
+    expect(bodyText).toContain('Emoji 😀');
+    expect(bodyText).toContain('&#999999999;');
+    expect(bodyText).toContain('&#x110000;');
+  });
+
   it('preserves literal HTML examples in the plain-text body', async () => {
     const text = '<div>текст</div>\n<style>p { color: red; }</style>';
     mocks.getMessage.mockResolvedValue({

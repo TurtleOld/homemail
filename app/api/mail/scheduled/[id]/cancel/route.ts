@@ -3,6 +3,7 @@ import { getSession } from '@/lib/session';
 import { getMailProviderForAccount } from '@/lib/get-provider';
 import { logger } from '@/lib/logger';
 import { oauthReauthorizationResponse } from '@/lib/mail-route-errors';
+import { ScheduledSendRecoveryError } from '@/providers/mail-provider';
 
 /**
  * Cancels a pending delayed submission and returns its message to Drafts.
@@ -31,6 +32,13 @@ export async function POST(
     const reauthorization = oauthReauthorizationResponse(error);
     if (reauthorization) {
       return reauthorization;
+    }
+    if (error instanceof ScheduledSendRecoveryError) {
+      logger.error('[scheduled] Could not cancel scheduled message:', error);
+      return NextResponse.json(
+        { error: error.message, code: 'scheduled_send_canceled' },
+        { status: 502 }
+      );
     }
     const message = error instanceof Error ? error.message : '';
     if (message.includes('not found')) {

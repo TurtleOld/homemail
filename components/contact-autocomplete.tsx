@@ -250,10 +250,8 @@ export function ContactAutocomplete({
 
   useEffect(() => {
     if (highlightedIndex >= 0 && listRef.current) {
-      const item = listRef.current.children[highlightedIndex] as HTMLElement | undefined;
-      if (item) {
-        item.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' });
-      }
+      const item = listRef.current.querySelectorAll<HTMLElement>('button')[highlightedIndex];
+      item?.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' });
     }
   }, [highlightedIndex]);
 

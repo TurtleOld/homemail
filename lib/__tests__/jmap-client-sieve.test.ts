@@ -78,6 +78,27 @@ describe('JMAPClient SieveScript/validate', () => {
   });
 });
 
+describe('JMAPClient getSieveScriptContent', () => {
+  it('cancels the body and keeps the HTTP status when the blob download is unauthorized', async () => {
+    const client = sieveClient();
+    let cancelled = false;
+    const body = new ReadableStream<Uint8Array>({
+      pull() {},
+      cancel() {
+        cancelled = true;
+      },
+    });
+    vi.spyOn(client, 'downloadBlob').mockResolvedValue(new Response(body, { status: 401 }));
+
+    const error = await client
+      .getSieveScriptContent('blob-1', 'account-1')
+      .catch((caught: Error) => caught);
+
+    expect(error).toMatchObject({ status: 401 });
+    expect(cancelled).toBe(true);
+  });
+});
+
 describe('JMAPClient SieveScript/set destroy', () => {
   it('destroys an inactive script without deactivating the active one', async () => {
     const client = sieveClient();

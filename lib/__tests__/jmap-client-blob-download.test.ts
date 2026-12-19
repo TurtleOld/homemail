@@ -134,4 +134,34 @@ describe('JMAPClient.downloadBlob', () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it.each([401, 403])(
+    'cancels the body and throws a status-bearing error on %i',
+    async (status) => {
+      const client = clientWithSession(TEMPLATE);
+      let cancelled = false;
+      const body = new ReadableStream<Uint8Array>({
+        pull() {},
+        cancel() {
+          cancelled = true;
+        },
+      });
+      vi.stubGlobal(
+        'fetch',
+        vi.fn().mockResolvedValue(new Response(body, { status }))
+      );
+
+      try {
+        const error = await client
+          .downloadBlob('blob-1', 'account-1')
+          .catch((caught: Error) => caught);
+
+        expect(error).toMatchObject({ status });
+        expect((error as Error).message).toContain(String(status));
+        expect(cancelled).toBe(true);
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    }
+  );
 });

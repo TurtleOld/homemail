@@ -183,6 +183,8 @@ describe('/api/mail/vacation', () => {
   it.each([
     ['name', { id: 'script-vacation', name: 'vacation' }],
     ['id', { id: 'vacation', name: 'custom-name' }],
+    ['managed name', { id: 'script-managed', name: 'managed' }],
+    ['managed id', { id: 'managed', name: 'custom-name' }],
   ])(
     'allows editing enabled auto-reply when the active Sieve script is the vacation script identified by %s',
     async (_label, activeScript) => {

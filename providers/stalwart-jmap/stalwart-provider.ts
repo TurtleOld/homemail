@@ -10,6 +10,7 @@ import {
 import { withInProcessLock } from '@/lib/in-process-lock';
 import type {
   Account,
+  FilterGroup,
   Folder,
   MessageListItem,
   MessageDetail,
@@ -55,13 +56,14 @@ import {
   andFilters,
   collectFilterConditions,
   convertFilterToJMAP,
+  hasFolderCondition,
   isFilterOperator,
   type JMAPFilter,
 } from '@/lib/filter-to-jmap';
 import { OAuthJMAPClient } from '@/lib/oauth-jmap-client';
 import { readStorage, writeStorage } from '@/lib/storage';
 import { keywordPatchPath } from '@/lib/label-keywords';
-import { OAuthReauthorizationRequiredError } from '@/lib/oauth-errors';
+import { isHttpCredentialRejection, OAuthReauthorizationRequiredError } from '@/lib/oauth-errors';
 import { resolveOAuthDiscoveryUrls } from '@/lib/oauth-discovery-url';
 import { EVENT_SOURCE_PING_SECONDS, isEventStreamContentType } from './jmap-event-source';
 import {
@@ -945,7 +947,13 @@ function buildMessageSourceHandle(
         type: 'message/rfc822',
       });
       if (!response.ok || !response.body) {
-        throw new Error(`Failed to download message source: ${response.statusText}`);
+        await response.body?.cancel().catch(() => {});
+        throw Object.assign(
+          new Error(
+            `Failed to download message source: ${response.status} ${response.statusText}`
+          ),
+          { status: response.status }
+        );
       }
       return response.body;
     },
@@ -1154,24 +1162,30 @@ function toFolder(mailbox: {
 const SYSTEM_FOLDER_ROLE_IDS = new Set(['inbox', 'sent', 'drafts', 'trash', 'spam', 'archive']);
 
 /**
- * Finds the mailbox a concrete id or system role names.
+ * Finds the mailbox a concrete id, system role, or display name names.
+ *
+ * Exact id matches win over roles, and roles win over names, so a custom
+ * folder named like a system folder never shadows it.
  *
  * Args:
  *   mailboxes: Mailboxes of the account.
- *   folderId: Concrete mailbox id or system folder role.
+ *   folderId: Concrete mailbox id, system folder role, or mailbox name.
  *
  * Returns:
  *   The matching mailbox, or undefined when none matches.
  */
-function findMailboxForFolder<T extends { id: string; role?: string | null }>(
-  mailboxes: T[],
-  folderId: string
-): T | undefined {
-  return mailboxes.find(
-    (mailbox) =>
-      mailbox.id === folderId ||
-      mailbox.role === folderId ||
-      (folderId === 'spam' && mailbox.role === 'junk')
+function findMailboxForFolder<
+  T extends { id: string; role?: string | null; name?: string | null }
+>(mailboxes: T[], folderId: string): T | undefined {
+  const normalized = folderId.toLowerCase();
+  return (
+    mailboxes.find((mailbox) => mailbox.id === folderId) ??
+    mailboxes.find(
+      (mailbox) =>
+        mailbox.role?.toLowerCase() === normalized ||
+        (normalized === 'spam' && mailbox.role?.toLowerCase() === 'junk')
+    ) ??
+    mailboxes.find((mailbox) => mailbox.name?.toLowerCase() === normalized)
   );
 }
 
@@ -1238,6 +1252,7 @@ function isQuickFilterOnly(cleanFilter: JMAPFilter, quickFilter?: string): boole
  * Args:
  *   folderId: Folder the listing is scoped to.
  *   options: Search text, quick filter and the structured message filter.
+ *   resolveFolderId: Maps a folder role or name to its mailbox id.
  *
  * Returns:
  *   The mailbox the query is scoped to and the filter to send to the server.
@@ -1248,7 +1263,8 @@ function buildEmailQueryFilter(
     q?: string;
     filter?: 'unread' | 'starred' | 'attachments';
     messageFilter?: import('@/lib/types').MessageFilter;
-  }
+  },
+  resolveFolderId?: (value: string) => string
 ): { mailboxId: string; cleanFilter: JMAPFilter } {
   const parts: JMAPFilter[] = [];
 
@@ -1258,7 +1274,8 @@ function buildEmailQueryFilter(
         options.messageFilter.filterGroup,
         options.messageFilter.quickFilter,
         options.messageFilter.securityFilter,
-        folderId
+        folderId,
+        resolveFolderId
       )
     );
   } else {
@@ -1766,6 +1783,28 @@ export class StalwartJMAPProvider implements MailProvider {
     return mailboxId;
   }
 
+  /**
+   * Builds a resolver from folder roles and names to mailbox ids.
+   *
+   * Args:
+   *   client: JMAP client of the account.
+   *   accountId: JMAP account whose mailboxes are read.
+   *   filterGroup: Structured search filter to inspect.
+   *
+   * Returns:
+   *   A resolver for folder conditions, or undefined when the filter names none.
+   */
+  private async buildFolderFilterResolver(
+    client: JMAPClient,
+    accountId: string,
+    filterGroup: FilterGroup | undefined
+  ): Promise<((value: string) => string) | undefined> {
+    if (!filterGroup || !hasFolderCondition(filterGroup)) return undefined;
+    const mailboxes = await client.getMailboxes(accountId);
+    this.rememberMailboxRoles(accountId, mailboxes);
+    return (value) => findMailboxForFolder(mailboxes, value)?.id ?? value;
+  }
+
   async getMessages(
     accountId: string,
     folderId: string,
@@ -1802,7 +1841,16 @@ export class StalwartJMAPProvider implements MailProvider {
       }
 
       const resolvedFolderId = await this.cachedMailboxId(client, actualAccountId, folderId);
-      const { mailboxId: mailboxIdToQuery, cleanFilter } = buildEmailQueryFilter(resolvedFolderId, options);
+      const resolveFolderId = await this.buildFolderFilterResolver(
+        client,
+        actualAccountId,
+        options.messageFilter?.filterGroup
+      );
+      const { mailboxId: mailboxIdToQuery, cleanFilter } = buildEmailQueryFilter(
+        resolvedFolderId,
+        options,
+        resolveFolderId
+      );
       const limit = options.limit || 50;
 
       logger.debug('[StalwartProvider] getMessages called:', {
@@ -2005,7 +2053,16 @@ export class StalwartJMAPProvider implements MailProvider {
     const session = await client.getSession();
     const actualAccountId = resolveActualAccountId(session, accountId);
     const resolvedFolderId = await this.cachedMailboxId(client, actualAccountId, folderId);
-    const { mailboxId, cleanFilter } = buildEmailQueryFilter(resolvedFolderId, options);
+    const resolveFolderId = await this.buildFolderFilterResolver(
+      client,
+      actualAccountId,
+      options.messageFilter?.filterGroup
+    );
+    const { mailboxId, cleanFilter } = buildEmailQueryFilter(
+      resolvedFolderId,
+      options,
+      resolveFolderId
+    );
 
     const pageSize = maxObjectsInGetForSession(session, actualAccountId);
     const ids = new Set<string>();
@@ -2321,7 +2378,12 @@ export class StalwartJMAPProvider implements MailProvider {
         if (response.ok) {
           return await readResponseTextWithLimit(response, MAX_FALLBACK_BODY_BYTES);
         }
-      } catch {}
+        await response.body?.cancel().catch(() => {});
+      } catch (error) {
+        if (isHttpCredentialRejection(error) || error instanceof OAuthReauthorizationRequiredError) {
+          throw error;
+        }
+      }
       return undefined;
     };
 
@@ -3655,13 +3717,17 @@ export class StalwartJMAPProvider implements MailProvider {
         });
 
         if (!response.ok || !response.body) {
+          await response.body?.cancel().catch(() => {});
           // A part whose blob the server no longer has is missing, not a
           // failure: retrying cannot bring it back.
           if (response.status === 404) {
             throw new AttachmentMissingError(`Attachment content is gone: ${attachment.id}`);
           }
-          throw new Error(
-            `Failed to download attachment: ${response.status} ${response.statusText}`
+          throw Object.assign(
+            new Error(
+              `Failed to download attachment: ${response.status} ${response.statusText}`
+            ),
+            { status: response.status }
           );
         }
 
@@ -4302,7 +4368,10 @@ export class StalwartJMAPProvider implements MailProvider {
       throw new Error('Drafts mailbox not found');
     }
     try {
-      await client.cancelEmailSubmission(submissionId, actualAccountId);
+      await client.cancelEmailSubmission(submissionId, actualAccountId, {
+        emailId: submission.emailId,
+        moveToMailboxId: drafts.id,
+      });
     } catch (error) {
       if (error instanceof Error && error.name === 'CannotUnsendError') {
         const conflict = new Error('Scheduled message has already been sent');
@@ -4311,11 +4380,6 @@ export class StalwartJMAPProvider implements MailProvider {
       }
       throw error;
     }
-    await client.setEmailFlags(submission.emailId, {
-      accountId: actualAccountId,
-      mailboxIds: { [drafts.id]: true },
-      'keywords/$draft': true,
-    });
   }
 
   /**

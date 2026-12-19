@@ -287,6 +287,34 @@ describe('StalwartJMAPProvider.getMessageSource', () => {
     expect(handle?.diagnostics.dmarc).toEqual({ status: 'unavailable' });
   });
 
+  it.each([401, 403])(
+    'cancels the body and keeps the HTTP %i status when the source download is unauthorized',
+    async (status) => {
+      const provider = new StalwartJMAPProvider();
+      let cancelled = false;
+      const body = new ReadableStream<Uint8Array>({
+        pull() {},
+        cancel() {
+          cancelled = true;
+        },
+      });
+      withMockedClient(
+        provider,
+        mockClient({
+          downloadBlob: vi.fn().mockResolvedValue(new Response(body, { status })),
+        })
+      );
+
+      const handle = await provider.getMessageSource('account-1', 'message-1');
+      const error = await handle!
+        .openStream()
+        .catch((caught: Error) => caught);
+
+      expect(error).toMatchObject({ status });
+      expect(cancelled).toBe(true);
+    }
+  );
+
   it('returns null when the message is outside the account scope', async () => {
     const provider = new StalwartJMAPProvider();
     withMockedClient(provider, mockClient({ getEmails: vi.fn().mockResolvedValue([]) }));

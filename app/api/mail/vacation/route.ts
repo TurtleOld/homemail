@@ -35,7 +35,14 @@ type SieveSnapshot = {
 };
 
 function isVacationOwnScript(script: { id: string; name: string | null }): boolean {
-  return script.name === 'vacation' || script.id === 'vacation';
+  // Stalwart 1.x keeps the generated vacation response and server rules in a
+  // read-only script named "managed" instead of a user-managed "vacation".
+  return (
+    script.name === 'vacation' ||
+    script.id === 'vacation' ||
+    script.name === 'managed' ||
+    script.id === 'managed'
+  );
 }
 
 async function readSieveSnapshot(

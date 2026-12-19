@@ -400,3 +400,72 @@ describe('JMAPClient createAndSendEmail', () => {
     expect(requestWithUsing).not.toHaveBeenCalled();
   });
 });
+
+describe('JMAPClient sendEmail', () => {
+  it('retries the Sent move when the implicit Email/set update fails', async () => {
+    const client = clientWithIdentity();
+    vi.spyOn(client, 'requestWithUsing').mockResolvedValue({
+      methodResponses: [
+        ['EmailSubmission/set', { created: { submission1: { id: 'submission-1' } } }, '0'],
+        [
+          'Email/set',
+          {
+            notUpdated: {
+              'email-1': { type: 'forbidden', description: 'cannot move to sent' },
+            },
+          },
+          '0',
+        ],
+      ],
+    });
+    const setEmailFlags = vi.spyOn(client, 'setEmailFlags').mockResolvedValue(undefined);
+    vi.spyOn(logger, 'warn').mockImplementation(() => {});
+
+    await expect(
+      client.sendEmail('email-1', 'account-1', 'identity-main', { sentMailboxId: 'sent-1' })
+    ).resolves.toBe('submission-1');
+    expect(setEmailFlags).toHaveBeenCalledWith('email-1', {
+      accountId: 'account-1',
+      mailboxIds: { 'sent-1': true },
+      keywords: { $seen: true },
+    });
+  });
+
+  it('clears the draft flag and reports a failed Sent move retry', async () => {
+    const client = clientWithIdentity();
+    vi.spyOn(client, 'requestWithUsing').mockResolvedValue({
+      methodResponses: [
+        ['EmailSubmission/set', { created: { submission1: { id: 'submission-1' } } }, '0'],
+        [
+          'Email/set',
+          {
+            notUpdated: {
+              'email-1': { type: 'forbidden', description: 'cannot move to sent' },
+            },
+          },
+          '0',
+        ],
+      ],
+    });
+    const setEmailFlags = vi
+      .spyOn(client, 'setEmailFlags')
+      .mockRejectedValueOnce(new Error('Email update failed'))
+      .mockResolvedValueOnce(undefined);
+    vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    vi.spyOn(logger, 'error').mockImplementation(() => {});
+    const onSentFolderMoveFailed = vi.fn();
+
+    await expect(
+      client.sendEmail('email-1', 'account-1', 'identity-main', {
+        sentMailboxId: 'sent-1',
+        onSentFolderMoveFailed,
+      })
+    ).resolves.toBe('submission-1');
+    expect(onSentFolderMoveFailed).toHaveBeenCalledOnce();
+    expect(setEmailFlags).toHaveBeenNthCalledWith(2, 'email-1', {
+      accountId: 'account-1',
+      'keywords/$draft': null,
+      'keywords/$seen': true,
+    });
+  });
+});

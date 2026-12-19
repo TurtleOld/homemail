@@ -176,6 +176,101 @@ describe('AutoSortRuleEditor', () => {
     expect(onSave).not.toHaveBeenCalled();
   });
 
+  it('stops polling a preview job when the dialog closes', async () => {
+    vi.useFakeTimers();
+    try {
+      const jobsCalls = (fetchMock: ReturnType<typeof vi.fn>) =>
+        fetchMock.mock.calls.filter(([url]) => String(url).startsWith('/api/mail/filters/rules/jobs'));
+      const fetchMock = vi.fn(async (url: string) => {
+        if (url === '/api/mail/labels') return { ok: true, json: async () => [] };
+        if (url === '/api/mail/filters/rules/preview') {
+          return { ok: true, json: async () => ({ jobId: 'job-1' }) };
+        }
+        if (url.startsWith('/api/mail/filters/rules/jobs')) {
+          return { ok: true, json: async () => ({ id: 'job-1', status: 'processing' }) };
+        }
+        return { ok: true, json: async () => [] };
+      });
+      vi.stubGlobal('fetch', fetchMock);
+      const { rerender } = render(
+        <AutoSortRuleEditor open onClose={vi.fn()} onSave={vi.fn()} folders={FOLDERS} />
+      );
+      fireEvent.change(screen.getByPlaceholderText('valuePlaceholder'), {
+        target: { value: 'sender@example.test' },
+      });
+      fireEvent.click(screen.getByRole('button', { name: 'checkMatches' }));
+      await vi.advanceTimersByTimeAsync(2000);
+
+      const callsWhileOpen = jobsCalls(fetchMock).length;
+      expect(callsWhileOpen).toBeGreaterThan(0);
+
+      rerender(<AutoSortRuleEditor open={false} onClose={vi.fn()} onSave={vi.fn()} folders={FOLDERS} />);
+      await vi.advanceTimersByTimeAsync(6000);
+
+      expect(jobsCalls(fetchMock)).toHaveLength(callsWhileOpen);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('stops polling a preview job when the edited rule changes', async () => {
+    vi.useFakeTimers();
+    try {
+      const jobsCalls = (fetchMock: ReturnType<typeof vi.fn>) =>
+        fetchMock.mock.calls.filter(([url]) => String(url).startsWith('/api/mail/filters/rules/jobs'));
+      const fetchMock = vi.fn(async (url: string) => {
+        if (url === '/api/mail/labels') return { ok: true, json: async () => [] };
+        if (url === '/api/mail/filters/rules/preview') {
+          return { ok: true, json: async () => ({ jobId: 'job-1' }) };
+        }
+        if (url.startsWith('/api/mail/filters/rules/jobs')) {
+          return { ok: true, json: async () => ({ id: 'job-1', status: 'processing' }) };
+        }
+        return { ok: true, json: async () => [] };
+      });
+      vi.stubGlobal('fetch', fetchMock);
+      const firstRule: AutoSortRule = {
+        id: 'rule-1',
+        name: 'First',
+        enabled: true,
+        conditions: {
+          logic: 'AND',
+          conditions: [
+            { field: 'from', operator: 'contains', value: 'sender@example.test', caseSensitive: false },
+          ],
+        },
+        actions: [{ type: 'delete' }],
+        priority: 0,
+        applyToExisting: false,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      };
+      const { rerender } = render(
+        <AutoSortRuleEditor open existingRule={firstRule} onClose={vi.fn()} onSave={vi.fn()} folders={FOLDERS} />
+      );
+      fireEvent.click(screen.getByRole('button', { name: 'checkMatches' }));
+      await vi.advanceTimersByTimeAsync(2000);
+
+      const callsWhileOpen = jobsCalls(fetchMock).length;
+      expect(callsWhileOpen).toBeGreaterThan(0);
+
+      rerender(
+        <AutoSortRuleEditor
+          open
+          existingRule={{ ...firstRule, id: 'rule-2', name: 'Second' }}
+          onClose={vi.fn()}
+          onSave={vi.fn()}
+          folders={FOLDERS}
+        />
+      );
+      await vi.advanceTimersByTimeAsync(6000);
+
+      expect(jobsCalls(fetchMock)).toHaveLength(callsWhileOpen);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('rejects the whole form when a valid condition is combined with an empty tags condition', async () => {
     const onSave = vi.fn().mockResolvedValue(undefined);
     const rule: AutoSortRule = {

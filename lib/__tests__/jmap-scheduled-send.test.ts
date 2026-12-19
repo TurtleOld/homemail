@@ -634,12 +634,11 @@ describe('StalwartJMAPProvider delayed sending', () => {
 
     await provider.cancelScheduledSubmission('account-1', 'sub-1');
 
-    expect(client.cancelEmailSubmission).toHaveBeenCalledWith('sub-1', 'account-1');
-    expect(client.setEmailFlags).toHaveBeenCalledWith('email-1', {
-      accountId: 'account-1',
-      mailboxIds: { 'drafts-1': true },
-      'keywords/$draft': true,
+    expect(client.cancelEmailSubmission).toHaveBeenCalledWith('sub-1', 'account-1', {
+      emailId: 'email-1',
+      moveToMailboxId: 'drafts-1',
     });
+    expect(client.setEmailFlags).not.toHaveBeenCalled();
   });
 
   it.each(['canceled', 'final'] as const)(

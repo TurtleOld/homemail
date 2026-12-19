@@ -130,11 +130,20 @@ export function AutoSortRuleEditor({
   const [previewJob, setPreviewJob] = useState<FilterJob | null>(null);
   const [isStartingPreview, setIsStartingPreview] = useState(false);
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const previewRunRef = useRef(0);
   const foldersRef = useRef(folders);
 
   useEffect(() => {
     foldersRef.current = folders;
   }, [folders]);
+
+  const stopPolling = useCallback(() => {
+    previewRunRef.current += 1;
+    if (pollRef.current) {
+      clearInterval(pollRef.current);
+      pollRef.current = null;
+    }
+  }, []);
 
   useEffect(() => {
     if (!open) return;
@@ -153,9 +162,14 @@ export function AutoSortRuleEditor({
   }, [open]);
 
   useEffect(() => {
+    stopPolling();
+    setPreviewJobId(null);
+    setPreviewJob(null);
+    if (!open) return;
+
     const currentFolders = foldersRef.current;
     const defaultFolderId = currentFolders.find((f) => f.role === 'inbox')?.id || '';
-    if (open && existingRule) {
+    if (existingRule) {
       setName(existingRule.name || '');
       setEnabled(existingRule.enabled ?? true);
       const parsed = conditionsFromFilterGroup(existingRule.conditions);
@@ -167,7 +181,7 @@ export function AutoSortRuleEditor({
           : [{ type: 'moveToFolder', folderId: defaultFolderId }]
       );
       setApplyToExisting(existingRule.applyToExisting ?? false);
-    } else if (open && !existingRule) {
+    } else {
       setName('');
       setEnabled(true);
       setLogic('AND');
@@ -175,18 +189,7 @@ export function AutoSortRuleEditor({
       setActions([{ type: 'moveToFolder', folderId: defaultFolderId }]);
       setApplyToExisting(false);
     }
-    if (open) {
-      setPreviewJobId(null);
-      setPreviewJob(null);
-    }
-  }, [open, existingRule]);
-
-  const stopPolling = useCallback(() => {
-    if (pollRef.current) {
-      clearInterval(pollRef.current);
-      pollRef.current = null;
-    }
-  }, []);
+  }, [open, existingRule, stopPolling]);
 
   useEffect(() => stopPolling, [stopPolling]);
 
@@ -232,6 +235,7 @@ export function AutoSortRuleEditor({
     }
 
     stopPolling();
+    const runId = previewRunRef.current;
     setPreviewJob(null);
     setIsStartingPreview(true);
     try {
@@ -245,13 +249,16 @@ export function AutoSortRuleEditor({
         throw new Error(data.error || 'Failed to start preview');
       }
       const { jobId } = await res.json();
+      if (previewRunRef.current !== runId) return;
       setPreviewJobId(jobId);
 
       pollRef.current = setInterval(async () => {
+        if (previewRunRef.current !== runId) return;
         try {
           const statusRes = await fetch(`/api/mail/filters/rules/jobs?jobId=${encodeURIComponent(jobId)}`);
-          if (!statusRes.ok) return;
+          if (previewRunRef.current !== runId || !statusRes.ok) return;
           const job: FilterJob = await statusRes.json();
+          if (previewRunRef.current !== runId) return;
           setPreviewJob(job);
           if (job.status === 'completed' || job.status === 'failed') {
             stopPolling();

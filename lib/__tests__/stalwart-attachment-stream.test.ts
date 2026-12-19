@@ -129,6 +129,32 @@ describe('StalwartJMAPProvider.getAttachmentStream', () => {
     await expect(handle!.openStream()).rejects.toBeInstanceOf(AttachmentMissingError);
   });
 
+  it.each([401, 403])(
+    'cancels the body and keeps the HTTP %i status for an unauthorized download',
+    async (status) => {
+      const provider = new StalwartJMAPProvider();
+      let cancelled = false;
+      const body = new ReadableStream<Uint8Array>({
+        pull() {},
+        cancel() {
+          cancelled = true;
+        },
+      });
+      withClient(provider, {
+        getEmails: vi.fn().mockResolvedValue([emailWithStructure()]),
+        downloadBlob: vi.fn().mockResolvedValue(new Response(body, { status })),
+      });
+
+      const handle = await provider.getAttachmentStream('account-1', 'message-1', 'blob-report');
+      const error = await handle!
+        .openStream()
+        .catch((caught: Error) => caught);
+
+      expect(error).toMatchObject({ status });
+      expect(cancelled).toBe(true);
+    }
+  );
+
   it('reports an upstream failure as a failure, not as a missing attachment', async () => {
     const provider = new StalwartJMAPProvider();
     withClient(provider, {
