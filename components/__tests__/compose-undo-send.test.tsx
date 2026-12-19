@@ -128,6 +128,15 @@ function renderCompose(undoSendSeconds = 5) {
   );
 }
 
+function futureScheduleSlot() {
+  const sendAt = new Date(Date.now() + 60 * 60 * 1000);
+  const pad = (value: number) => String(value).padStart(2, '0');
+  return {
+    date: `${sendAt.getFullYear()}-${pad(sendAt.getMonth() + 1)}-${pad(sendAt.getDate())}`,
+    time: `${pad(sendAt.getHours())}:${pad(sendAt.getMinutes())}`,
+  };
+}
+
 function undoToastOptions() {
   const call = vi
     .mocked(toast.success)
@@ -414,9 +423,9 @@ describe('Compose Undo Send', () => {
     renderCompose(5);
     fireEvent.click(screen.getByRole('button', { name: 'advancedOptions' }));
     fireEvent.click(screen.getByLabelText('scheduleSend'));
-    const future = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString().split('T')[0]!;
-    fireEvent.change(screen.getByLabelText('dateLabel'), { target: { value: future } });
-    fireEvent.change(screen.getByLabelText('timeLabel'), { target: { value: '12:00' } });
+    const { date, time } = futureScheduleSlot();
+    fireEvent.change(screen.getByLabelText('dateLabel'), { target: { value: date } });
+    fireEvent.change(screen.getByLabelText('timeLabel'), { target: { value: time } });
     fireEvent.click(screen.getByRole('button', { name: 'scheduledSend' }));
     await flushMicrotasks();
 
@@ -590,9 +599,9 @@ describe('Compose Undo Send', () => {
 
     expect(screen.getByText('scheduledSendUnavailableHint')).toBeInTheDocument();
 
-    const future = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString().split('T')[0]!;
-    fireEvent.change(screen.getByLabelText('dateLabel'), { target: { value: future } });
-    fireEvent.change(screen.getByLabelText('timeLabel'), { target: { value: '12:00' } });
+    const { date, time } = futureScheduleSlot();
+    fireEvent.change(screen.getByLabelText('dateLabel'), { target: { value: date } });
+    fireEvent.change(screen.getByLabelText('timeLabel'), { target: { value: time } });
     fireEvent.click(screen.getByRole('button', { name: 'scheduledSend' }));
     await flush();
 
