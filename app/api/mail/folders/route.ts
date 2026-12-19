@@ -60,7 +60,7 @@ export async function GET() {
 }
 
 const createFolderSchema = z.object({
-  name: z.string().min(1).max(255),
+  name: z.string().trim().min(1).max(255),
   parentId: z.string().optional(),
 });
 

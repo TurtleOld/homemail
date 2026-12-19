@@ -83,6 +83,30 @@ describe('mail label API and keyword-backed routes', () => {
     await expect(labelsResponse.json()).resolves.toEqual([]);
   });
 
+  it('rejects blank label names on create and update', async () => {
+    const { POST } = await import('@/app/api/mail/labels/route');
+    const { PUT } = await import('@/app/api/mail/labels/[id]/route');
+
+    const blankCreate = await POST(
+      new NextRequest('https://app.example.test/api/mail/labels', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ name: '   ' }),
+      }),
+    );
+    expect(blankCreate.status).toBe(400);
+
+    const blankUpdate = await PUT(
+      new NextRequest('https://app.example.test/api/mail/labels/label-1', {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ name: '  ' }),
+      }),
+      { params: Promise.resolve({ id: 'label-1' }) },
+    );
+    expect(blankUpdate.status).toBe(400);
+  });
+
   it('writes message label changes through one atomic keyword patch', async () => {
     const { POST: createLabelRoute } = await import('@/app/api/mail/labels/route');
     const { POST: updateMessageLabels } =

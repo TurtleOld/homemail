@@ -78,4 +78,21 @@ describe('POST /api/settings when saving fails', () => {
     expect(getResponse.status).toBe(200);
     expect(await getResponse.json()).toMatchObject({ theme: 'light', signature: 'old' });
   });
+
+  it('clears a stored custom theme when the client sends null', async () => {
+    await setAccountSettings(accountId, {
+      theme: 'light',
+      customTheme: { name: 'sage', colors: { primary: '#589d6f' } },
+    });
+
+    const response = await POST(request('POST', { theme: 'dark', customTheme: null }));
+
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as { customTheme?: unknown };
+    expect(body.customTheme).toBeUndefined();
+    await expect(getAccountSettings(accountId)).resolves.toMatchObject({
+      theme: 'dark',
+      customTheme: undefined,
+    });
+  });
 });

@@ -33,6 +33,11 @@ describe('label keyword helpers', () => {
     expect(isLabelKeyword('$label_bad/keyword')).toBe(false);
   });
 
+  it('rejects keywords longer than the protocol limit', () => {
+    expect(isLabelKeyword(`$label_${'a'.repeat(248)}`)).toBe(true);
+    expect(isLabelKeyword(`$label_${'a'.repeat(249)}`)).toBe(false);
+  });
+
   it('turns a tag value into the matching keyword', () => {
     expect(labelKeywordFromTagValue('Work')).toBe('$label_work');
     expect(labelKeywordFromTagValue('$label_existing')).toBe('$label_existing');

@@ -76,8 +76,15 @@ describe('protected image resource route', () => {
       url: 'https://images.example/a.png', expiresAt: Date.now() + 10_000,
     });
     mocks.fetchImage.mockResolvedValue({ data: png, mime: 'image/png', cacheStatus: 'miss' });
-    const response = await GET(request(), { params: Promise.resolve({ token: 'signed-token' }) });
+    const imageRequest = request();
+    const response = await GET(imageRequest, { params: Promise.resolve({ token: 'signed-token' }) });
     expect(response.headers.get('Content-Type')).toBe('image/png');
+    expect(mocks.checkRateLimit).toHaveBeenCalledWith(
+      'account-1:203.0.113.10',
+      'image_resource',
+      imageRequest,
+      '203.0.113.10'
+    );
     expect(response.headers.get('Cache-Control')).toBe('private, max-age=600');
     expect(response.headers.get('Referrer-Policy')).toBe('no-referrer');
     expect(mocks.fetchImage).toHaveBeenCalledWith('https://images.example/a.png');

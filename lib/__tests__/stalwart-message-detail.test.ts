@@ -297,6 +297,26 @@ describe('StalwartJMAPProvider message details', () => {
     ]);
   });
 
+  it('does not put an HTML body part from textBody into body.text', async () => {
+    const provider = providerWithClient({
+      getSession: vi.fn().mockResolvedValue(SESSION),
+      getEmails: vi.fn().mockResolvedValue([
+        email({
+          bodyValues: {
+            html: { value: '<style>.hidden { color: red; }</style><p>Hello</p>' },
+          },
+          textBody: [{ partId: 'html', type: 'text/html' }],
+          htmlBody: [{ partId: 'html', type: 'text/html' }],
+        }),
+      ]),
+    });
+
+    const message = await provider.getMessage('account-1', 'message-1');
+
+    expect(message?.body.text).toBeUndefined();
+    expect(message?.body.html).toBe('<style>.hidden { color: red; }</style><p>Hello</p>');
+  });
+
   it('escapes plain text parts placed in htmlBody and keeps their order', async () => {
     const provider = providerWithClient({
       getSession: vi.fn().mockResolvedValue(SESSION),

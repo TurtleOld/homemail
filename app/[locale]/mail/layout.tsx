@@ -141,6 +141,7 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
   const searchParams = useSearchParams();
   const locale = params.locale as string;
   const t = useTranslations('layout');
+  const tCommon = useTranslations('common');
   const tFolderRoles = useTranslations('folderRoles');
   const searchParamsValue = searchParams.toString();
   const initialUrlState = useMemo(
@@ -573,6 +574,13 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
     settingsRef.current = settings;
   }, [settings]);
 
+  const tRef = useRef(t);
+  const tCommonRef = useRef(tCommon);
+  useEffect(() => {
+    tRef.current = t;
+    tCommonRef.current = tCommon;
+  }, [t, tCommon]);
+
   useEffect(() => {
     let eventSource: EventSource | null = null;
     let reconnectTimeout: NodeJS.Timeout | null = null;
@@ -612,12 +620,16 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
             const data = JSON.parse(event.data);
             const messageId = data.messageId || data.id;
             if (messageId) {
-              const res = await fetch(`/api/mail/messages/${messageId}`);
+              const res = await fetch(`/api/mail/messages/${encodeURIComponent(messageId)}`);
               if (res.ok) {
                 const message = await res.json();
                 if (message && (!onlyImportant || message.flags?.important)) {
-                  const notification = new Notification('New message', {
-                    body: `${message.from?.name || message.from?.email || 'Unknown'}: ${message.subject || '(no subject)'}`,
+                  const notification = new Notification(tRef.current('notificationTitle'), {
+                    body: tRef.current('notificationBody', {
+                      sender:
+                        message.from?.name || message.from?.email || tCommonRef.current('unknown'),
+                      subject: message.subject || tCommonRef.current('noSubject'),
+                    }),
                     icon: '/icons/mail-icon.png',
                     tag: message.id,
                     requireInteraction: false,
@@ -825,6 +837,9 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ['messages'] }),
         queryClient.invalidateQueries({ queryKey: ['folders'] }),
+        ...(action === 'delete'
+          ? [queryClient.invalidateQueries({ queryKey: ['mail-quota'] })]
+          : []),
       ]);
       refetchFolders();
     }
@@ -1037,6 +1052,24 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
     }
   };
 
+  const spamFolder = folders.find((folder) => folder.role === 'spam');
+  const isSelectedMessageSpam = Boolean(
+    spamFolder?.id && selectedMessage?.folderIds?.includes(spamFolder.id),
+  );
+  const handleSelectedMessageSpamChange = async (toSpam: boolean) => {
+    if (!selectedMessage) return;
+    const folderIds = selectedMessage.folderIds;
+    const sourceFolderId = toSpam
+      ? folderIds?.find((id) => id === messagesFolderId) ?? folderIds?.[0]
+      : spamFolder?.id;
+    const succeeded = await handleBulkAction(
+      toSpam ? 'spam' : 'notSpam',
+      sourceFolderId ? { sourceFolderId } : undefined,
+      new Set([selectedMessage.id]),
+    );
+    if (succeeded) navigateToList();
+  };
+
   const handleMinimizeDraft = useCallback((draft: MinimizedDraft) => {
     setMinimizedDrafts((prev) => {
       // Matched by tab, not by draft id: the saved draft got a new id.
@@ -1224,6 +1257,7 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
     drafts: <FileText className="h-4 w-4" />,
     trash: <Trash2 className="h-4 w-4" />,
     spam: <AlertTriangle className="h-4 w-4" />,
+    archive: <Archive className="h-4 w-4" />,
     custom: <FileText className="h-4 w-4" />,
   };
 
@@ -1604,8 +1638,8 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
             <Menu className="h-6 w-6" />
           </Button>
           <div className="flex-1 text-foreground">
-            <img src="/icons/mail-icon.png" alt="Mail" className="h-5 w-5 inline mr-2" />
-            <span className="text-lg font-bold">Mail</span>
+            <img src="/icons/mail-icon.png" alt={t('appName')} className="h-5 w-5 inline mr-2" />
+            <span className="text-lg font-bold">{t('appName')}</span>
           </div>
           <Button
             variant="ghost"
@@ -1752,6 +1786,7 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
                     <QuickFilters
                       activeFilter={quickFilter}
                       onFilterChange={handleQuickFilterChange}
+                      asSubmenu
                     />
                     <DropdownMenuItem
                       onClick={handleRefresh}
@@ -1928,6 +1963,9 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
                     onForward={handleForward}
                     onArchive={handleArchive}
                     onDelete={handleDelete}
+                    onSpam={() => void handleSelectedMessageSpamChange(true)}
+                    onNotSpam={() => void handleSelectedMessageSpamChange(false)}
+                    isSpam={isSelectedMessageSpam}
                     onStar={handleReaderStar}
                     onMarkRead={handleReaderRead}
                     onToggleImportant={handleReaderImportant}
@@ -1942,6 +1980,9 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
                   onForward={handleForward}
                   onArchive={handleArchive}
                   onDelete={handleDelete}
+                  onSpam={() => void handleSelectedMessageSpamChange(true)}
+                  onNotSpam={() => void handleSelectedMessageSpamChange(false)}
+                  isSpam={isSelectedMessageSpam}
                   onStar={handleReaderStar}
                   onMarkRead={handleReaderRead}
                   onToggleImportant={handleReaderImportant}

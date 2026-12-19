@@ -76,9 +76,28 @@ function emitToConsole(event: SecurityEvent): void {
   }
 }
 
+/**
+ * Restricts a log path to owner-only access without failing the operation.
+ *
+ * A pre-existing path owned by another user, or a filesystem without POSIX
+ * modes, cannot be tightened here; logging still proceeds.
+ *
+ * Args:
+ *   target: Path of the directory or log file.
+ *   mode: Permission bits to apply.
+ */
+async function restrictPermissions(target: string, mode: number): Promise<void> {
+  try {
+    await fs.chmod(target, mode);
+  } catch {
+    // Permissions are best effort on filesystems that do not expose POSIX modes.
+  }
+}
+
 async function ensureLogDir(): Promise<void> {
   try {
-    await fs.mkdir(LOG_DIR, { recursive: true });
+    await fs.mkdir(LOG_DIR, { recursive: true, mode: 0o700 });
+    await restrictPermissions(LOG_DIR, 0o700);
   } catch (error) {
     logger.error('[SecurityLogger] Failed to create log directory:', error);
   }
@@ -131,8 +150,12 @@ async function rotateLogs(): Promise<void> {
       try {
         if (file.size > MAX_LOG_FILE_SIZE) {
           const archiveName = file.name.replace('.jsonl', `-${Date.now()}.jsonl`);
-          await fs.rename(file.path, path.join(LOG_DIR, archiveName));
+          const archivePath = path.join(LOG_DIR, archiveName);
+          await fs.rename(file.path, archivePath);
+          await restrictPermissions(archivePath, 0o600);
           logger.info(`[SecurityLogger] Rotated large log file: ${file.name} -> ${archiveName}`);
+        } else {
+          await restrictPermissions(file.path, 0o600);
         }
       } catch (error) {
         logger.error(`[SecurityLogger] Failed to check/rotate log file ${file.name}:`, error);
@@ -215,7 +238,9 @@ async function rotateOversizedLogFile(logFile: string, incomingBytes: number): P
   const archiveName = path
     .basename(logFile)
     .replace('.jsonl', `-${Date.now()}-${crypto.randomUUID()}.jsonl`);
-  await fs.rename(logFile, path.join(LOG_DIR, archiveName));
+  const archivePath = path.join(LOG_DIR, archiveName);
+  await fs.rename(logFile, archivePath);
+  await restrictPermissions(archivePath, 0o600);
   logger.info(`[SecurityLogger] Rotated large log file: ${path.basename(logFile)} -> ${archiveName}`);
   // Keep one slot for the daily file the upcoming append recreates.
   await pruneOldLogFiles(Math.max(1, MAX_LOG_FILES - 1), archiveName);
@@ -246,7 +271,8 @@ async function writeLogEntry(event: SecurityEvent): Promise<void> {
         const logLine = JSON.stringify(event) + '\n';
         await rotateOversizedLogFile(logFile, Buffer.byteLength(logLine, 'utf8'));
 
-        await fs.appendFile(logFile, logLine, 'utf-8');
+        await fs.appendFile(logFile, logLine, { encoding: 'utf-8', mode: 0o600 });
+        await restrictPermissions(logFile, 0o600);
       });
     } finally {
       pendingWrites -= 1;

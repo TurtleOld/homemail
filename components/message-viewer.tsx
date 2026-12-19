@@ -19,6 +19,8 @@ import {
   Trash2,
   Download,
   AlertCircle,
+  AlertTriangle,
+  Inbox,
   Tag,
   X,
   FileDown,
@@ -37,6 +39,9 @@ import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuSub,
+  DropdownMenuSubContent,
+  DropdownMenuSubTrigger,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { AttachmentPreview } from '@/components/attachment-preview';
@@ -52,6 +57,9 @@ interface MessageViewerProps {
   onForward?: () => void;
   onArchive?: () => void;
   onDelete?: () => void;
+  onSpam?: () => void;
+  onNotSpam?: () => void;
+  isSpam?: boolean;
   onStar?: (starred: boolean) => void;
   onMarkRead?: (read: boolean) => void;
   onToggleImportant?: (important: boolean) => void;
@@ -83,7 +91,7 @@ async function updateMessageLabels(
   messageId: string,
   changes: MessageLabelChanges,
 ): Promise<void> {
-  const res = await fetch(`/api/mail/messages/${messageId}/labels`, {
+  const res = await fetch(`/api/mail/messages/${encodeURIComponent(messageId)}/labels`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(changes),
@@ -115,6 +123,9 @@ export function MessageViewer({
   onForward,
   onArchive,
   onDelete,
+  onSpam,
+  onNotSpam,
+  isSpam = false,
   onStar,
   onMarkRead,
   onToggleImportant,
@@ -333,7 +344,7 @@ export function MessageViewer({
   const handleMarkRead = useCallback(async () => {
     if (!message) return;
     try {
-      const response = await fetch(`/api/mail/messages/${message.id}/flags`, {
+      const response = await fetch(`/api/mail/messages/${encodeURIComponent(message.id)}/flags`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ unread: false }),
@@ -349,7 +360,7 @@ export function MessageViewer({
   const handleMarkUnread = useCallback(async () => {
     if (!message) return;
     try {
-      const response = await fetch(`/api/mail/messages/${message.id}/flags`, {
+      const response = await fetch(`/api/mail/messages/${encodeURIComponent(message.id)}/flags`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ unread: true }),
@@ -455,7 +466,7 @@ export function MessageViewer({
   const handleStar = async () => {
     const newStarred = !message.flags.starred;
     try {
-      const response = await fetch(`/api/mail/messages/${message.id}/flags`, {
+      const response = await fetch(`/api/mail/messages/${encodeURIComponent(message.id)}/flags`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ starred: newStarred }),
@@ -472,7 +483,7 @@ export function MessageViewer({
     if (!message || !message.flags) return;
     const newImportant = !message.flags.important;
     try {
-      const response = await fetch(`/api/mail/messages/${message.id}/flags`, {
+      const response = await fetch(`/api/mail/messages/${encodeURIComponent(message.id)}/flags`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ important: newImportant }),
@@ -521,13 +532,47 @@ export function MessageViewer({
     }, 250);
   };
 
-  const attachmentSection = message.attachments.length > 0 ? (
+  const visibleAttachments = message.attachments.filter(
+    (att) => !(att.disposition === 'inline' && att.mime.startsWith('image/'))
+  );
+
+  const handleSpamAction = async () => {
+    if (!message) return;
+    if (isSpam && onNotSpam) {
+      onNotSpam();
+      return;
+    }
+    if (!isSpam && onSpam) {
+      onSpam();
+      return;
+    }
+    try {
+      const response = await fetch('/api/mail/messages/bulk', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ids: [message.id],
+          action: isSpam ? 'notSpam' : 'spam',
+          payload: message.folderIds?.[0] ? { sourceFolderId: message.folderIds[0] } : undefined,
+        }),
+      });
+      if (!response.ok) throw new Error(t('flagUpdateError'));
+      queryClient.invalidateQueries({ queryKey: ['messages'] });
+      queryClient.invalidateQueries({ queryKey: ['folders'] });
+      queryClient.invalidateQueries({ queryKey: ['mail-quota'] });
+    } catch (error) {
+      console.error('Failed to move message to spam:', error);
+      toast.error(t('flagUpdateError'));
+    }
+  };
+
+  const attachmentSection = visibleAttachments.length > 0 ? (
     <div className="mail-panel-muted flex-shrink-0 border-y border-border px-4 py-3 max-md:px-3 max-md:py-2">
       <h3 className="mb-2 text-xs font-medium text-muted-foreground">
-        {t('attachments', { count: message.attachments.length })}
+        {t('attachments', { count: visibleAttachments.length })}
       </h3>
       <div className="flex flex-wrap gap-2">
-        {message.attachments.map((att) => (
+        {visibleAttachments.map((att) => (
           <div
             key={att.id}
             className="flex items-center gap-2 rounded-lg border border-border bg-background px-3 py-2 text-sm transition-colors hover:mail-hover-surface"
@@ -772,21 +817,12 @@ export function MessageViewer({
                   <Languages className="mr-2 h-4 w-4" />
                   {t('translate')}
                 </DropdownMenuItem>
-                {/* Labels submenu inline */}
-                <DropdownMenu>
-                  <DropdownMenuTrigger asChild>
-                    <DropdownMenuItem
-                      onSelect={(e) => e.preventDefault()}
-                      className="cursor-pointer rounded-lg px-3 py-2 text-foreground focus:bg-[hsl(var(--surface-selected))]"
-                    >
-                      <Tag className="mr-2 h-4 w-4" />
-                      {t('labels')}
-                    </DropdownMenuItem>
-                  </DropdownMenuTrigger>
-                  <DropdownMenuContent
-                    side="left"
-                    className="w-48 rounded-xl border-border bg-popover p-1"
-                  >
+                <DropdownMenuSub>
+                  <DropdownMenuSubTrigger className="cursor-pointer rounded-lg px-3 py-2 text-foreground focus:bg-[hsl(var(--surface-selected))]">
+                    <Tag className="mr-2 h-4 w-4" />
+                    {t('labels')}
+                  </DropdownMenuSubTrigger>
+                  <DropdownMenuSubContent className="w-48 rounded-xl border-border bg-popover p-1">
                     {labels.length === 0 ? (
                       <div className="p-3 text-sm text-muted-foreground">{t('noLabels')}</div>
                     ) : (
@@ -808,13 +844,27 @@ export function MessageViewer({
                         );
                       })
                     )}
-                  </DropdownMenuContent>
-                </DropdownMenu>
+                  </DropdownMenuSubContent>
+                </DropdownMenuSub>
+                <DropdownMenuItem
+                  onClick={handleSpamAction}
+                  className="cursor-pointer rounded-lg px-3 py-2 text-foreground focus:bg-[hsl(var(--surface-selected))]"
+                >
+                  {isSpam ? (
+                    <Inbox className="mr-2 h-4 w-4" />
+                  ) : (
+                    <AlertTriangle className="mr-2 h-4 w-4" />
+                  )}
+                  {isSpam ? t('notSpam') : t('toSpam')}
+                </DropdownMenuItem>
                 <DropdownMenuItem
                   onClick={() => {
                     if (!message) return;
                     // No 'noopener': "Return to message" on the source page closes via window.opener.
-                    window.open(`/${locale}/mail/messages/${message.id}/source`, '_blank');
+                    window.open(
+                      `/${locale}/mail/messages/${encodeURIComponent(message.id)}/source`,
+                      '_blank'
+                    );
                   }}
                   className="cursor-pointer rounded-lg px-3 py-2 text-foreground focus:bg-[hsl(var(--surface-selected))]"
                 >
@@ -824,7 +874,10 @@ export function MessageViewer({
                 <DropdownMenuItem
                   onClick={() => {
                     if (!message) return;
-                    window.open(`/api/mail/messages/${message.id}/source?download=1`, '_blank');
+                    window.open(
+                      `/api/mail/messages/${encodeURIComponent(message.id)}/source?download=1`,
+                      '_blank'
+                    );
                   }}
                   className="cursor-pointer rounded-lg px-3 py-2 text-foreground focus:bg-[hsl(var(--surface-selected))]"
                 >
@@ -834,7 +887,10 @@ export function MessageViewer({
                 <DropdownMenuItem
                   onClick={() => {
                     if (!message) return;
-                    window.open(`/api/mail/messages/${message.id}/export?format=pdf`, '_blank');
+                    window.open(
+                      `/api/mail/messages/${encodeURIComponent(message.id)}/export?format=pdf`,
+                      '_blank'
+                    );
                   }}
                   className="cursor-pointer rounded-lg px-3 py-2 text-foreground focus:bg-[hsl(var(--surface-selected))]"
                 >

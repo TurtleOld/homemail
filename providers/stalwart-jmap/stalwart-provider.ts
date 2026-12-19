@@ -209,6 +209,34 @@ function maxObjectsInGetForSession(session: unknown, accountId?: string): number
   return resolveJmapCapabilities(session, accountId).core.maxObjectsInGet;
 }
 
+/**
+ * Builds the JMAP keyword patch for one set of keyword changes.
+ *
+ * Args:
+ *   changes: Direct keyword values plus added and removed keywords.
+ *
+ * Returns:
+ *   A patch keyed by escaped `keywords/...` paths.
+ */
+function keywordPatchForChanges(changes: MessageKeywordChanges): Record<string, boolean | null> {
+  const patch: Record<string, boolean | null> = {};
+
+  for (const [key, value] of Object.entries(changes)) {
+    if (key === 'add' || key === 'remove') continue;
+    if (value === true || value === false || value === null) {
+      patch[keywordPatchPath(key)] = value;
+    }
+  }
+  for (const keyword of changes.remove ?? []) {
+    if (keyword) patch[keywordPatchPath(keyword)] = null;
+  }
+  for (const keyword of changes.add ?? []) {
+    if (keyword) patch[keywordPatchPath(keyword)] = true;
+  }
+
+  return patch;
+}
+
 /** Reads the server's Email/set limit from a JMAP session, with a safe fallback. */
 function maxObjectsInSetForSession(session: unknown, accountId?: string): number {
   return resolveJmapCapabilities(session, accountId).core.maxObjectsInSet;
@@ -834,7 +862,7 @@ async function renderBodyParts(
     if (typeof value !== 'string' || value.length === 0) continue;
     if (mode === 'html') {
       chunks.push(isHtml ? value : escapeHtmlText(value));
-    } else {
+    } else if (!isHtml) {
       chunks.push(value);
     }
   }
@@ -2601,24 +2629,37 @@ export class StalwartJMAPProvider implements MailProvider {
     const client = await this.getClient(accountId);
     const session = await client.getSession();
     const actualAccountId = resolveActualAccountId(session, accountId);
-    const patch: Record<string, boolean | null> = {};
-
-    for (const [key, value] of Object.entries(changes)) {
-      if (key === 'add' || key === 'remove') continue;
-      if (value === true || value === false || value === null) {
-        patch[keywordPatchPath(key)] = value;
-      }
-    }
-    for (const keyword of changes.remove ?? []) {
-      if (keyword) patch[keywordPatchPath(keyword)] = null;
-    }
-    for (const keyword of changes.add ?? []) {
-      if (keyword) patch[keywordPatchPath(keyword)] = true;
-    }
+    const patch = keywordPatchForChanges(changes);
 
     if (Object.keys(patch).length === 0) return;
 
     await client.setEmailFlags(messageId, { accountId: actualAccountId, ...patch });
+  }
+
+  /**
+   * Patches keyword changes of several messages in batched Email/set calls.
+   *
+   * Args:
+   *   accountId: Account owning the messages.
+   *   updates: Keyword changes keyed by message id.
+   */
+  async updateMessagesKeywords(
+    accountId: string,
+    updates: Record<string, MessageKeywordChanges>
+  ): Promise<void> {
+    const entries: Record<string, Record<string, boolean | null>> = {};
+    for (const [messageId, changes] of Object.entries(updates)) {
+      const patch = keywordPatchForChanges(changes);
+      if (Object.keys(patch).length > 0) {
+        entries[messageId] = patch;
+      }
+    }
+    if (Object.keys(entries).length === 0) return;
+
+    const client = await this.getClient(accountId);
+    const session = await client.getSession();
+    const actualAccountId = resolveActualAccountId(session, accountId);
+    await client.bulkSetEmails(entries, actualAccountId);
   }
 
   /**

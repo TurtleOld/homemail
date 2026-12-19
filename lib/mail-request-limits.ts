@@ -23,6 +23,12 @@ export const MAX_BULK_MESSAGE_IDS = 1000;
 /** Largest number of messages one export may carry. */
 export const MAX_BULK_EXPORT_IDS = 100;
 
+/** Largest Sieve script accepted by the API, in characters. */
+export const MAX_SIEVE_SCRIPT_CHARS = 512 * 1024;
+
+/** Largest Sieve request body accepted, in bytes. */
+export const MAX_SIEVE_REQUEST_BYTES = 2 * 1024 * 1024;
+
 /**
  * Raised when the attachments of one message exceed what it may carry.
  *

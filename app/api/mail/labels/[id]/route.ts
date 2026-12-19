@@ -13,7 +13,7 @@ import {
 import { oauthReauthorizationResponse } from '@/lib/mail-route-errors';
 
 const updateLabelSchema = z.object({
-  name: z.string().min(1).max(100).optional(),
+  name: z.string().trim().min(1).max(100).optional(),
   color: z.string().regex(/^#[0-9A-Fa-f]{6}$/).optional(),
 });
 

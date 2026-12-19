@@ -75,6 +75,35 @@ describe('mail folders route', () => {
     });
   });
 
+  it('rejects whitespace-only folder names and a folder set as its own parent', async () => {
+    const { PUT } = await import('@/app/api/mail/folders/[id]/route');
+    mocks.getMailProviderForAccount.mockReturnValue({
+      getFolders: mocks.getFolders,
+      createFolder: mocks.createFolder,
+      updateFolder: vi.fn(),
+    });
+
+    const blankResponse = await POST(
+      new NextRequest('https://app.example.test/api/mail/folders', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ name: '   ' }),
+      })
+    );
+    expect(blankResponse.status).toBe(400);
+    expect(mocks.createFolder).not.toHaveBeenCalled();
+
+    const selfParentResponse = await PUT(
+      new NextRequest('https://app.example.test/api/mail/folders/folder-1', {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ name: 'Folder', parentId: 'folder-1' }),
+      }),
+      { params: Promise.resolve({ id: 'folder-1' }) }
+    );
+    expect(selfParentResponse.status).toBe(400);
+  });
+
   it('passes the parent folder when creating a subfolder', async () => {
     mocks.createFolder.mockResolvedValue({
       id: 'child-new',

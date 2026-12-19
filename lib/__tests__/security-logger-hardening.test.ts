@@ -113,6 +113,98 @@ describe('security logger write-path hardening', () => {
     expect(files.length).toBeLessThanOrEqual(10);
   });
 
+  it('creates the log directory owner-only and the log file owner-only under a permissive umask', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'security-logs-perms-'));
+    logDir = path.join(root, 'security-logs');
+    process.env.SECURITY_LOG_DIR = logDir;
+    const originalUmask = process.umask(0);
+    try {
+      vi.resetModules();
+      const { SecurityLogger } = await import('@/lib/security-logger');
+      SecurityLogger.logLoginSuccess(
+        new Request('https://app.example.test/api/auth/oauth/callback'),
+        'user@example.test',
+        'account-1'
+      );
+
+      await vi.waitFor(async () => {
+        expect(await readDailyRecords(logDir as string)).toHaveLength(1);
+      });
+
+      const dirStats = await fs.stat(logDir);
+      const today = new Date().toISOString().split('T')[0];
+      const fileStats = await fs.stat(path.join(logDir, `security-${today}.jsonl`));
+      expect(dirStats.mode & 0o777).toBe(0o700);
+      expect(fileStats.mode & 0o777).toBe(0o600);
+    } finally {
+      process.umask(originalUmask);
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('tightens an existing log file to owner-only on write', async () => {
+    logDir = await fs.mkdtemp(path.join(os.tmpdir(), 'security-logs-existing-'));
+    process.env.SECURITY_LOG_DIR = logDir;
+    const today = new Date().toISOString().split('T')[0];
+    const dailyFile = path.join(logDir, `security-${today}.jsonl`);
+    await fs.writeFile(dailyFile, '{}\n');
+    await fs.chmod(dailyFile, 0o644);
+    vi.resetModules();
+
+    const { SecurityLogger } = await import('@/lib/security-logger');
+    SecurityLogger.logLoginSuccess(
+      new Request('https://app.example.test/api/auth/oauth/callback'),
+      'user@example.test',
+      'account-1'
+    );
+
+    await vi.waitFor(async () => {
+      expect((await fs.stat(dailyFile)).mode & 0o777).toBe(0o600);
+    });
+  });
+
+  it('tightens a rotated archive to owner-only', async () => {
+    logDir = await fs.mkdtemp(path.join(os.tmpdir(), 'security-logs-archive-'));
+    process.env.SECURITY_LOG_DIR = logDir;
+    const today = new Date().toISOString().split('T')[0];
+    const dailyFile = path.join(logDir, `security-${today}.jsonl`);
+    await fs.writeFile(dailyFile, '');
+    await fs.truncate(dailyFile, 11 * 1024 * 1024);
+    await fs.chmod(dailyFile, 0o644);
+    vi.resetModules();
+
+    const { SecurityLogger } = await import('@/lib/security-logger');
+    SecurityLogger.logLoginSuccess(
+      new Request('https://app.example.test/api/auth/oauth/callback'),
+      'user@example.test',
+      'account-1'
+    );
+
+    await vi.waitFor(async () => {
+      const files = await fs.readdir(logDir as string);
+      expect(files.length).toBe(2);
+    });
+    const files = await fs.readdir(logDir);
+    const archive = files.find((name) => name !== `security-${today}.jsonl`);
+    expect(archive).toBeTruthy();
+    expect((await fs.stat(path.join(logDir, archive!))).mode & 0o777).toBe(0o600);
+    expect((await fs.stat(dailyFile)).mode & 0o777).toBe(0o600);
+  });
+
+  it('tightens kept archives during retention rotation', async () => {
+    logDir = await fs.mkdtemp(path.join(os.tmpdir(), 'security-logs-rotation-perms-'));
+    process.env.SECURITY_LOG_DIR = logDir;
+    const archive = path.join(logDir, 'security-2026-01-01.jsonl');
+    await fs.writeFile(archive, '{}\n');
+    await fs.chmod(archive, 0o644);
+    vi.resetModules();
+
+    const { __rotateSecurityLogsForTests } = await import('@/lib/security-logger');
+    await __rotateSecurityLogsForTests();
+
+    expect((await fs.stat(archive)).mode & 0o777).toBe(0o600);
+  });
+
   it('truncates oversized request and user-agent headers', async () => {
     logDir = await fs.mkdtemp(path.join(os.tmpdir(), 'security-logs-headers-'));
     process.env.SECURITY_LOG_DIR = logDir;

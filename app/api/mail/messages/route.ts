@@ -10,7 +10,8 @@ import {
 } from '@/lib/label-store';
 import { waitForLegacyMessageLabelsMigration } from '@/lib/label-migration';
 import { oauthReauthorizationResponse } from '@/lib/mail-route-errors';
-import type { FilterGroup, MessageFilter } from '@/lib/types';
+import { messageFilterSchema } from '@/lib/message-filter-schema';
+import type { MessageFilter } from '@/lib/types';
 
 const querySchema = z.object({
   folderId: z.string(),
@@ -18,7 +19,7 @@ const querySchema = z.object({
   limit: z.coerce.number().int().min(1).max(100).optional(),
   q: z.string().optional(),
   filter: z.enum(['unread', 'starred', 'attachments']).optional(),
-  messageFilter: z.string().optional(),
+  messageFilter: z.string().min(1).optional(),
 });
 
 export async function GET(request: NextRequest) {
@@ -31,31 +32,35 @@ export async function GET(request: NextRequest) {
 
     try {
       const searchParams = request.nextUrl.searchParams;
+      const rawMessageFilter = searchParams.get('messageFilter');
       const params = querySchema.parse({
         folderId: searchParams.get('folderId'),
         cursor: searchParams.get('cursor') || undefined,
         limit: searchParams.get('limit') || undefined,
         q: searchParams.get('q') || undefined,
         filter: searchParams.get('filter') || undefined,
-        messageFilter: searchParams.get('messageFilter') || undefined,
+        messageFilter: rawMessageFilter === null ? undefined : rawMessageFilter,
       });
 
       let messageFilter: MessageFilter | undefined;
-      if (params.messageFilter) {
+      if (params.messageFilter !== undefined) {
+        let parsed: unknown;
         try {
-          const parsed = JSON.parse(params.messageFilter);
-          if (parsed.filterGroup || parsed.quickFilter || parsed.securityFilter) {
-            messageFilter = parsed as MessageFilter;
-          } else {
-            messageFilter = { filterGroup: parsed as FilterGroup };
-          }
-        } catch (error) {
-          const parsed = FilterQueryParser.parse(params.messageFilter);
-          messageFilter = {
-            filterGroup: parsed.filterGroup,
-            quickFilter: parsed.quickFilter,
-          };
+          parsed = JSON.parse(params.messageFilter);
+        } catch {
+          return NextResponse.json(
+            { error: 'Invalid query parameters', details: [{ message: 'messageFilter must be valid JSON' }] },
+            { status: 400 }
+          );
         }
+        const looksLikeGroup =
+          typeof parsed === 'object' &&
+          parsed !== null &&
+          !Array.isArray(parsed) &&
+          ('logic' in parsed || 'conditions' in parsed);
+        messageFilter = messageFilterSchema.parse(
+          looksLikeGroup ? { filterGroup: parsed } : parsed
+        );
       }
       const search = resolveQuerySearch(params.q, messageFilter);
 

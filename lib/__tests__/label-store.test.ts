@@ -697,6 +697,88 @@ describe('label store and legacy keyword migration', () => {
     expect(state).not.toHaveProperty('completedAt');
   });
 
+  it('counts a confirmed pending suppression as migration progress', async () => {
+    const { createLabel } = await import('@/lib/label-store');
+    const { ensureLegacyMessageLabelsMigrated } = await import('@/lib/label-migration');
+    const { writeStorage } = await import('@/lib/storage');
+
+    const work = await createLabel('account-1', { name: 'Work' });
+    await writeStorage('messageLabels:account-1', {
+      'message-1': [work.id],
+      'message-2': [work.id],
+    });
+    await writeStorage('labelKeywordsMigrated:account-1', {
+      migratedIds: [],
+      suppressedByMessageId: { 'message-1': [work.id] },
+      pendingSuppressions: {
+        'message-1': { labelIds: [work.id], startedAt: Date.now() - 60_000 },
+      },
+    });
+    let failAddOnce = true;
+    const updateMessageKeywords = vi.fn(
+      async (_accountId: string, _messageId: string, changes: Record<string, unknown>) => {
+        if ('add' in changes && failAddOnce) {
+          failAddOnce = false;
+          throw new Error('temporary failure');
+        }
+      },
+    );
+
+    await expect(
+      ensureLegacyMessageLabelsMigrated('account-1', { updateMessageKeywords } as never),
+    ).resolves.toBeUndefined();
+    expect(updateMessageKeywords).toHaveBeenCalledWith('account-1', 'message-2', {
+      add: ['$label_work'],
+    });
+  });
+
+  it('counts a rolled back pending suppression as migration progress', async () => {
+    const { createLabel } = await import('@/lib/label-store');
+    const { ensureLegacyMessageLabelsMigrated } = await import('@/lib/label-migration');
+    const { writeStorage } = await import('@/lib/storage');
+
+    const work = await createLabel('account-1', { name: 'Work' });
+    await writeStorage('messageLabels:account-1', { 'message-2': [work.id] });
+    await writeStorage('labelKeywordsMigrated:account-1', {
+      migratedIds: [],
+      suppressedByMessageId: { 'message-1': [work.id] },
+      pendingSuppressions: {
+        'message-1': { labelIds: [work.id], startedAt: Date.now() - 60_000 },
+      },
+    });
+    let failAddOnce = true;
+    const updateMessageKeywords = vi.fn(
+      async (_accountId: string, _messageId: string, changes: Record<string, unknown>) => {
+        if ('$label_work' in changes) {
+          throw Object.assign(
+            new Error(
+              'JMAP email set error: server rejected the update of 1 message(s) (e.g. message-1: {"type":"forbidden"})',
+            ),
+            { notUpdated: { 'message-1': { type: 'forbidden' } } },
+          );
+        }
+        if ('add' in changes && failAddOnce) {
+          failAddOnce = false;
+          throw new Error('temporary failure');
+        }
+      },
+    );
+    const getMessage = vi.fn().mockResolvedValue({
+      id: 'message-1',
+      keywords: { $label_work: true },
+    });
+
+    await expect(
+      ensureLegacyMessageLabelsMigrated('account-1', {
+        updateMessageKeywords,
+        getMessage,
+      } as never),
+    ).resolves.toBeUndefined();
+    expect(updateMessageKeywords).toHaveBeenLastCalledWith('account-1', 'message-2', {
+      add: ['$label_work'],
+    });
+  });
+
   it('resolves an explicit keyword before a display name that looks like one', async () => {
     const { resolveLabelKeywordValue } = await import('@/lib/label-store');
     const labels = [
