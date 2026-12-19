@@ -30,6 +30,43 @@ describe('AttachmentPreview', () => {
     vi.unstubAllGlobals();
   });
 
+  it('encodes the message and attachment ids in the preview request', async () => {
+    const fetchMock = globalThis.fetch as ReturnType<typeof vi.fn>;
+    render(
+      <AttachmentPreview
+        attachmentId="attachment/one"
+        messageId="message?one"
+        filename="photo.png"
+        mime="image/png"
+        open
+        onClose={() => {}}
+      />
+    );
+
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith(
+        '/api/mail/attachments/attachment%2Fone/download?messageId=message%3Fone'
+      );
+    });
+  });
+
+  it('does not download an unsupported attachment before reporting it', async () => {
+    const fetchMock = globalThis.fetch as ReturnType<typeof vi.fn>;
+    render(
+      <AttachmentPreview
+        attachmentId="attachment-1"
+        messageId="message-1"
+        filename="archive.zip"
+        mime="application/zip"
+        open
+        onClose={() => {}}
+      />
+    );
+
+    expect(await screen.findByText('unsupported')).toBeInTheDocument();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it('revokes the object URL when the preview closes', async () => {
     const { unmount } = render(
       <AttachmentPreview

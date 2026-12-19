@@ -12,7 +12,7 @@ import { waitForLegacyMessageLabelsMigration } from '@/lib/label-migration';
 import type { Label } from '@/lib/types';
 
 const labelSchema = z.object({
-  name: z.string().min(1).max(100),
+  name: z.string().trim().min(1).max(100),
   color: z.string().regex(/^#[0-9A-Fa-f]{6}$/).optional(),
 });
 

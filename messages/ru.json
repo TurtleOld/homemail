@@ -85,7 +85,10 @@
     "importanceError": "Ошибка обновления важности",
     "metaTitle": "Почтовый клиент",
     "metaDescription": "Современный веб-клиент для работы с почтой",
-    "appName": "Почта"
+    "appName": "Почта",
+    "loadError": "Не удалось загрузить письмо",
+    "notificationTitle": "Новое письмо",
+    "notificationBody": "{sender}: {subject}"
   },
   "messageList": {
     "regionLabel": "Список писем",
@@ -167,7 +170,9 @@
     "labelsUpdated": "Метки обновлены",
     "labelsUpdateError": "Ошибка обновления меток",
     "markReadError": "Не удалось отметить письмо прочитанным",
-    "flagUpdateError": "Не удалось обновить письмо"
+    "flagUpdateError": "Не удалось обновить письмо",
+    "toSpam": "В спам",
+    "notSpam": "Это не спам"
   },
   "messageSource": {
     "returnToMessage": "Вернуться к письму",
@@ -350,13 +355,10 @@
       "excludeSender": "исключить отправителя",
       "afterDate": "после даты",
       "beforeDate": "до даты",
-      "filenameField": "поиск по имени файла вложения",
-      "attachmentField": "поиск по содержимому вложений",
-      "attachmentExampleValue": "текст",
-      "exampleInvoice": "письма с файлами, содержащими \"invoice\"",
       "exampleBody": "письма с текстом invoice",
       "exampleExcludeFolder": "исключить папку"
-    }
+    },
+    "deleteSavedError": "Не удалось удалить сохранённый поиск"
   },
   "login": {
     "welcomeBack": "Добро пожаловать",
@@ -1107,5 +1109,8 @@
     "migratedFailed": "Отправка не удалась",
     "migratedRetained": "Запись сохранена для нового планирования",
     "updatedAt": "Отправка: {date}"
+  },
+  "contactAutocomplete": {
+    "contactsCount": "{count, plural, one {# контакт} few {# контакта} many {# контактов} other {# контакта}}"
   }
 }

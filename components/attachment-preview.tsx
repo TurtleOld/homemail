@@ -44,12 +44,20 @@ export function AttachmentPreview({
     let cancelled = false;
     let objectUrl: string | null = null;
 
+    const previewable =
+      mime.startsWith('image/') || mime === 'application/pdf' || mime.startsWith('text/');
+
     const loadAttachment = async () => {
+      if (!previewable) {
+        setLoading(false);
+        setErrorKey('unsupported');
+        return;
+      }
       try {
         setLoading(true);
         setErrorKey(null);
 
-        const url = `/api/mail/attachments/${attachmentId}/download?messageId=${messageId}`;
+        const url = `/api/mail/attachments/${encodeURIComponent(attachmentId)}/download?messageId=${encodeURIComponent(messageId)}`;
         const response = await fetch(url);
 
         if (!response.ok) {
@@ -61,11 +69,9 @@ export function AttachmentPreview({
           if (cancelled) return;
           objectUrl = URL.createObjectURL(blob);
           setContent(objectUrl);
-        } else if (mime.startsWith('text/')) {
+        } else {
           const text = await response.text();
           if (!cancelled) setContent(text);
-        } else {
-          setErrorKey('unsupported');
         }
       } catch {
         if (!cancelled) setErrorKey('loadError');
@@ -86,7 +92,7 @@ export function AttachmentPreview({
   }, [open, attachmentId, messageId, mime]);
 
   const handleDownload = () => {
-    const url = `/api/mail/attachments/${attachmentId}/download?messageId=${messageId}`;
+    const url = `/api/mail/attachments/${encodeURIComponent(attachmentId)}/download?messageId=${encodeURIComponent(messageId)}`;
     window.open(url, '_blank');
   };
 

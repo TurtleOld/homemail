@@ -5,6 +5,12 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SearchBar } from '../search-bar';
 
+const toastError = vi.fn();
+
+vi.mock('sonner', () => ({
+  toast: { error: (...args: unknown[]) => toastError(...args), success: vi.fn() },
+}));
+
 vi.mock('next-intl', () => ({
   useTranslations: () => (key: string) => key,
 }));
@@ -77,6 +83,7 @@ describe('SearchBar', () => {
 
   afterEach(() => {
     vi.unstubAllGlobals();
+    vi.clearAllMocks();
   });
 
   it('clears the structured filter when the input is emptied with Backspace', () => {
@@ -108,5 +115,64 @@ describe('SearchBar', () => {
         expect.objectContaining({ method: 'DELETE' })
       );
     });
+  });
+
+  it('keeps unsupported advanced fields out of the help panel and closes it on Escape or an outside click', async () => {
+    const user = userEvent.setup();
+    renderWithQueryClient(<SearchBar value="" onChange={vi.fn()} placeholder="Search mail" />);
+
+    await user.click(screen.getByTitle('helpAndSaved'));
+    await user.click(await screen.findByRole('menuitem', { name: 'helpMenuItem' }));
+
+    expect(screen.getByText('helpTitle')).toBeInTheDocument();
+    expect(document.body.textContent).not.toContain('filename:');
+    expect(document.body.textContent).not.toContain('attachment:');
+
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(screen.queryByText('helpTitle')).not.toBeInTheDocument();
+
+    await user.click(screen.getByTitle('helpAndSaved'));
+    await user.click(await screen.findByRole('menuitem', { name: 'helpMenuItem' }));
+    expect(screen.getByText('helpTitle')).toBeInTheDocument();
+    fireEvent.pointerDown(document.body);
+    expect(screen.queryByText('helpTitle')).not.toBeInTheDocument();
+  });
+
+  it('reports save and delete errors for saved searches', async () => {
+    const user = userEvent.setup();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (init?.method === 'DELETE' || init?.method === 'POST') {
+          return { ok: false, status: 500, json: async () => ({ error: 'failed' }) };
+        }
+        if (url.includes('/api/mail/filters')) {
+          return {
+            ok: true,
+            json: async () => [{ id: 'filter-1', name: 'Invoices', query: 'from:billing@example.test' }],
+          };
+        }
+        return { ok: true, json: async () => [] };
+      })
+    );
+
+    const { unmount } = renderWithQueryClient(
+      <SearchBar value="" onChange={vi.fn()} placeholder="Search mail" />
+    );
+    await user.click(screen.getByTitle('helpAndSaved'));
+    await screen.findByText('Invoices');
+    await user.click(screen.getByTitle('deleteSavedSearch'));
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith('deleteSavedError'));
+    unmount();
+
+    toastError.mockClear();
+    renderWithQueryClient(<SearchBar value="invoice" onChange={vi.fn()} placeholder="Search mail" />);
+    fireEvent.click(screen.getByTitle('saveSearch'));
+    fireEvent.change(screen.getByPlaceholderText('searchNamePlaceholder'), {
+      target: { value: 'Invoices' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'save' }));
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith('saveError'));
   });
 });

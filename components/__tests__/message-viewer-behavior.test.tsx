@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import type { ReactNode } from 'react';
 import { MessageViewer } from '../message-viewer';
@@ -198,6 +199,92 @@ describe('MessageViewer behaviour', () => {
       expect(toastError).toHaveBeenCalledWith('markReadError');
     });
     expect(onMarkRead).not.toHaveBeenCalled();
+  });
+
+  it('hides inline cid images from the attachment list', async () => {
+    renderViewer(
+      <MessageViewer
+        message={detail({
+          attachments: [
+            {
+              id: 'inline-1',
+              filename: 'logo.png',
+              mime: 'image/png',
+              size: 10,
+              disposition: 'inline',
+            },
+            {
+              id: 'att-1',
+              filename: 'report.pdf',
+              mime: 'application/pdf',
+              size: 20,
+              disposition: 'attachment',
+            },
+          ],
+        })}
+      />
+    );
+
+    expect(await screen.findByText('report.pdf')).toBeInTheDocument();
+    expect(screen.queryByText('logo.png')).not.toBeInTheDocument();
+  });
+
+  it('offers moving a message to spam and back through the overflow menu', async () => {
+    const user = userEvent.setup();
+    const onSpam = vi.fn();
+    const onNotSpam = vi.fn();
+    const { unmount } = renderViewer(<MessageViewer message={detail()} onSpam={onSpam} />);
+
+    await user.click(screen.getByRole('button', { name: 'moreActions' }));
+    await user.click(await screen.findByRole('menuitem', { name: 'toSpam' }));
+    expect(onSpam).toHaveBeenCalledOnce();
+    unmount();
+
+    renderViewer(<MessageViewer message={detail()} isSpam onNotSpam={onNotSpam} />);
+    await user.click(screen.getByRole('button', { name: 'moreActions' }));
+    await user.click(await screen.findByRole('menuitem', { name: 'notSpam' }));
+    expect(onNotSpam).toHaveBeenCalledOnce();
+  });
+
+  it('encodes the message id in message-scoped requests', async () => {
+    const message = detail({ id: 'msg/1' });
+    const fetchMock = vi.fn(async () => ({ ok: true, status: 200, json: async () => [] }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    renderViewer(<MessageViewer message={message} />);
+    fireEvent.click(screen.getByRole('button', { name: 'addToFavorites' }));
+
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith(
+        '/api/mail/messages/msg%2F1/flags',
+        expect.objectContaining({ method: 'POST' })
+      );
+    });
+  });
+
+  it('uses a submenu for labels in the overflow menu', async () => {
+    const user = userEvent.setup();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (String(url).endsWith('/api/mail/labels')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => [
+              { id: 'label-1', name: 'Work', color: '#112233', createdAt: new Date(), updatedAt: new Date() },
+            ],
+          };
+        }
+        return { ok: true, status: 200, json: async () => ({ success: true }) };
+      })
+    );
+
+    renderViewer(<MessageViewer message={detail()} />);
+    await user.click(screen.getByRole('button', { name: 'moreActions' }));
+
+    const trigger = await screen.findByRole('menuitem', { name: 'labels' });
+    expect(trigger).toHaveAttribute('aria-haspopup', 'menu');
   });
 
   it('does not request delivery tracking or render an empty footer separator', async () => {

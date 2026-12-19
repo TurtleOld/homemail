@@ -78,6 +78,32 @@ describe('GET /api/mail/messages/[id]/export?format=pdf with labels', () => {
     });
   });
 
+  it('strips style blocks and decodes entities from the exported body text', async () => {
+    mocks.getMessage.mockResolvedValue({
+      id: 'message-1',
+      threadId: 'thread-1',
+      from: { email: 'sender@example.test', name: 'Sender' },
+      date: new Date('2026-01-01T10:00:00Z'),
+      subject: '',
+      body: {
+        html: '<style>.hidden { color: red; }</style><p>Hello&nbsp;&amp;&nbsp;world &lt;3</p>',
+      },
+      attachments: [],
+      flags: { unread: false, starred: false, important: false, hasAttachments: false },
+    });
+
+    const response = await GET(
+      new NextRequest('https://app.example.test/api/mail/messages/message-1/export?format=pdf'),
+      { params: Promise.resolve({ id: 'message-1' }) },
+    );
+
+    expect(response.status).toBe(200);
+    const bodyText = mocks.drawnTexts.find((text) => text.includes('Hello'));
+    expect(bodyText).toContain('Hello & world <3');
+    expect(bodyText).not.toContain('color: red');
+    expect(mocks.drawnTexts.some((text) => text.includes('без темы'))).toBe(false);
+  });
+
   it('writes the computed label names into the exported PDF', async () => {
     const response = await GET(
       new NextRequest('https://app.example.test/api/mail/messages/message-1/export?format=pdf'),

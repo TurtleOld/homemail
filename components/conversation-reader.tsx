@@ -19,6 +19,9 @@ interface ConversationReaderProps {
   onForward?: () => void;
   onArchive?: () => void;
   onDelete?: () => void;
+  onSpam?: () => void;
+  onNotSpam?: () => void;
+  isSpam?: boolean;
   onStar?: (starred: boolean) => void;
   onMarkRead?: (read: boolean) => void;
   onToggleImportant?: (important: boolean) => void;
@@ -46,6 +49,9 @@ export function ConversationReader({
   onForward,
   onArchive,
   onDelete,
+  onSpam,
+  onNotSpam,
+  isSpam,
   onStar,
   onMarkRead,
   onToggleImportant,
@@ -104,6 +110,9 @@ export function ConversationReader({
                   onForward={onForward}
                   onArchive={onArchive}
                   onDelete={onDelete}
+                  onSpam={onSpam}
+                  onNotSpam={onNotSpam}
+                  isSpam={isSpam}
                   onStar={onStar}
                   onMarkRead={onMarkRead}
                   onToggleImportant={onToggleImportant}

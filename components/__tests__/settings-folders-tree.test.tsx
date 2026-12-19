@@ -123,7 +123,12 @@ describe('Settings folder tree', () => {
     const alpha = await screen.findByText('Alpha', { selector: 'span' });
     const zeta = screen.getByText('Zeta', { selector: 'span' });
     expect(alpha.compareDocumentPosition(zeta) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(screen.getByText('Nested', { selector: 'span' })).toBeInTheDocument();
+    const nested = screen.getByText('Nested', { selector: 'span' });
+    expect(nested).toBeInTheDocument();
+    const alphaRow = alpha.closest('div.rounded-md') as HTMLElement;
+    const nestedRow = nested.closest('div.rounded-md') as HTMLElement;
+    expect(alphaRow.style.marginLeft).toBe('24px');
+    expect(nestedRow.style.marginLeft).toBe('48px');
 
     const collapse = screen.getByRole('button', { name: 'Collapse Projects' });
     expect(collapse).toHaveAttribute('aria-expanded', 'true');

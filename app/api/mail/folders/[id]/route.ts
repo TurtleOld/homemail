@@ -5,7 +5,7 @@ import { getMailProviderForAccount } from '@/lib/get-provider';
 import { oauthReauthorizationResponse } from '@/lib/mail-route-errors';
 
 const updateFolderSchema = z.object({
-  name: z.string().min(1).max(255).optional(),
+  name: z.string().trim().min(1).max(255).optional(),
   parentId: z.string().nullable().optional(),
 });
 
@@ -23,6 +23,9 @@ export async function PUT(
     const { id } = await params;
     const body = await request.json();
     const data = updateFolderSchema.parse(body);
+    if (data.parentId === id) {
+      return NextResponse.json({ error: 'Invalid input' }, { status: 400 });
+    }
 
     const provider = getMailProviderForAccount(session.accountId);
 

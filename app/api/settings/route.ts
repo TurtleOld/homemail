@@ -90,6 +90,7 @@ const settingsSchema = z.object({
         })
         .optional(),
     })
+    .nullable()
     .optional(),
   notifications: z
     .object({
@@ -164,7 +165,12 @@ function mergeSettings(current: Record<string, any>, patch: SettingsPatch): Reco
     signature: patch.signature !== undefined ? patch.signature : current.signature,
     signatures: patch.signatures !== undefined ? patch.signatures : current.signatures,
     theme: patch.theme !== undefined ? patch.theme : current.theme,
-    customTheme: patch.customTheme !== undefined ? patch.customTheme : current.customTheme,
+    customTheme:
+      patch.customTheme === null
+        ? undefined
+        : patch.customTheme !== undefined
+          ? patch.customTheme
+          : current.customTheme,
     autoReply: patch.autoReply
       ? {
           ...current.autoReply,

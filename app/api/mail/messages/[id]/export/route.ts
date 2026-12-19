@@ -1,5 +1,6 @@
-import { readFile } from 'node:fs/promises';
+import { access, readFile } from 'node:fs/promises';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { NextRequest, NextResponse } from 'next/server';
 import { getSession } from '@/lib/session';
 import { getMailProviderForAccount } from '@/lib/get-provider';
@@ -9,6 +10,55 @@ import { logger } from '@/lib/logger';
 import { oauthReauthorizationResponse } from '@/lib/mail-route-errors';
 
 let pdfFontBase64: string | null = null;
+
+/**
+ * Looks for the bundled font walking up from a starting directory.
+ *
+ * Args:
+ *   startDir: Directory where the upward search begins.
+ *
+ * Returns:
+ *   Absolute font path, or null when no ancestor contains it.
+ */
+async function findPdfFont(startDir: string): Promise<string | null> {
+  let current = startDir;
+  for (;;) {
+    const candidate = path.join(current, 'public', 'fonts', 'Geist-Regular.ttf');
+    try {
+      await access(candidate);
+      return candidate;
+    } catch {
+      // Keep walking up until the filesystem root.
+    }
+    const parent = path.dirname(current);
+    if (parent === current) {
+      return null;
+    }
+    current = parent;
+  }
+}
+
+/**
+ * Resolves the absolute path of the bundled Unicode font.
+ *
+ * Looks next to the current module first so the route does not depend on the
+ * process working directory that differs between dev and deployment.
+ *
+ * Returns:
+ *   Absolute path of the font file.
+ *
+ * Raises:
+ *   Error: The bundled font is absent from every ancestor directory.
+ */
+async function resolvePdfFontPath(): Promise<string> {
+  const moduleDir = path.dirname(fileURLToPath(import.meta.url));
+  const fontPath =
+    (await findPdfFont(moduleDir)) ?? (await findPdfFont(process.cwd()));
+  if (!fontPath) {
+    throw new Error('Geist-Regular.ttf not found');
+  }
+  return fontPath;
+}
 
 /**
  * Loads the Unicode font embedded into exported PDFs.
@@ -21,9 +71,81 @@ let pdfFontBase64: string | null = null;
  */
 async function loadPdfFont(): Promise<string> {
   if (pdfFontBase64) return pdfFontBase64;
-  const fontPath = path.join(process.cwd(), 'public', 'fonts', 'Geist-Regular.ttf');
+  const fontPath = await resolvePdfFontPath();
   pdfFontBase64 = (await readFile(fontPath)).toString('base64');
   return pdfFontBase64;
+}
+
+const NAMED_ENTITIES: Record<string, string> = {
+  nbsp: ' ',
+  amp: '&',
+  lt: '<',
+  gt: '>',
+  quot: '"',
+  apos: "'",
+};
+
+/**
+ * Decodes the numeric and named HTML entities found in message text.
+ *
+ * Args:
+ *   text: Text extracted from an HTML body.
+ *
+ * Returns:
+ *   Text with HTML entities replaced by their character values.
+ */
+function decodeHtmlEntities(text: string): string {
+  return text
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex: string) =>
+      String.fromCodePoint(parseInt(hex, 16)),
+    )
+    .replace(/&#(\d+);/g, (_, decimal: string) =>
+      String.fromCodePoint(parseInt(decimal, 10)),
+    )
+    .replace(/&([a-z]+);/gi, (entity, name: string) =>
+      NAMED_ENTITIES[name.toLowerCase()] ?? entity,
+    );
+}
+
+/**
+ * Converts HTML body markup into readable plain text for the PDF.
+ *
+ * Args:
+ *   html: Sanitized message body HTML.
+ *
+ * Returns:
+ *   Text with hidden blocks removed and entities decoded.
+ */
+function htmlToPlainText(html: string): string {
+  const withoutHiddenBlocks = html.replace(
+    /<(script|style|head)\b[^>]*>[\s\S]*?<\/\1>/gi,
+    ' ',
+  );
+  const withBreaks = withoutHiddenBlocks
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(?:p|div|li|tr|h[1-6])>/gi, '\n');
+  const withoutTags = withBreaks.replace(/<[^>]*>/g, '');
+  return decodeHtmlEntities(withoutTags)
+    .replace(/\r\n?/g, '\n')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+/**
+ * Turns a message body into plain text suitable for PDF output.
+ *
+ * Args:
+ *   body: Text and HTML body parts of the message.
+ *
+ * Returns:
+ *   Plain text with HTML blocks stripped and entities decoded.
+ */
+function toPdfBodyText(body: { text?: string; html?: string } | undefined): string {
+  if (body?.text) {
+    return body.text;
+  }
+  return body?.html ? htmlToPlainText(body.html) : '';
 }
 
 function formatEmailAddress(addr: { email: string; name?: string }): string {
@@ -101,7 +223,7 @@ export async function GET(
           y += ccLines.length * 7;
         }
 
-        const subjectText = `Subject: ${message.subject || '(без темы)'}`;
+        const subjectText = `Subject: ${message.subject || ''}`;
         const subjectLines = doc.splitTextToSize(subjectText, maxWidth);
         doc.text(subjectLines, margin, y);
         y += subjectLines.length * 7;
@@ -123,7 +245,7 @@ export async function GET(
         doc.line(margin, y, pageWidth - margin, y);
         y += 10;
 
-        const bodyText = message.body?.text || message.body?.html?.replace(/<[^>]*>/g, '') || '';
+        const bodyText = toPdfBodyText(message.body);
         const lines = doc.splitTextToSize(bodyText, maxWidth);
 
         doc.setFontSize(11);

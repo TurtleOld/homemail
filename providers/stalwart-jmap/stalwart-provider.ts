@@ -834,7 +834,7 @@ async function renderBodyParts(
     if (typeof value !== 'string' || value.length === 0) continue;
     if (mode === 'html') {
       chunks.push(isHtml ? value : escapeHtmlText(value));
-    } else {
+    } else if (!isHtml) {
       chunks.push(value);
     }
   }

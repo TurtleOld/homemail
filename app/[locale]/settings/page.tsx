@@ -100,7 +100,7 @@ interface UserSettings {
       background?: string;
       foreground?: string;
     };
-  };
+  } | null;
 }
 
 async function getSettings(): Promise<UserSettings> {
@@ -782,29 +782,13 @@ function ThemeTab({ initialSettings }: { readonly initialSettings: UserSettings 
 
   const handleThemeChange = (newTheme: UserSettings['theme']) => {
     setTheme(newTheme);
-
-    // Check if we have a color scheme active
-    const hasColorScheme = !['light', 'dark', 'system'].includes(selectedPreset);
-
-    if (hasColorScheme) {
-      // Keep the color scheme when changing base theme
-      const colors = selectedPreset === 'custom' ? customColors : getPresetColors(selectedPreset);
-      applyTheme(newTheme, colors);
-      saveMutation.mutate({
-        ...initialSettings,
-        theme: newTheme,
-        customTheme: { name: selectedPreset, colors },
-      });
-    } else {
-      // No color scheme, just change base theme
-      setSelectedPreset(newTheme);
-      applyTheme(newTheme);
-      saveMutation.mutate({
-        ...initialSettings,
-        theme: newTheme,
-        customTheme: undefined,
-      });
-    }
+    setSelectedPreset(newTheme);
+    applyTheme(newTheme);
+    saveMutation.mutate({
+      ...initialSettings,
+      theme: newTheme,
+      customTheme: null,
+    });
   };
 
   const handleCustomColorChange = (colorType: 'primary' | 'secondary' | 'accent', value: string) => {
@@ -1447,7 +1431,7 @@ function FiltersTab() {
               toast.success(t('ruleSaved'));
             }
           } catch {
-            toast.error(t('ruleSaveError'));
+            throw new Error(t('ruleSaveError'));
           }
         }}
         folders={folders}
@@ -1462,14 +1446,20 @@ function InterfaceTab({ initialSettings }: { readonly initialSettings: UserSetti
   const t = useTranslations('settings.interface');
   const common = useTranslations('common');
   const [density, setDensity] = useState<'compact' | 'comfortable' | 'spacious'>(() => initialSettings.ui?.density || 'comfortable');
-  const [messagesPerPage, setMessagesPerPage] = useState(() => initialSettings.ui?.messagesPerPage || 50);
+  const [messagesPerPageInput, setMessagesPerPageInput] = useState(() =>
+    String(initialSettings.ui?.messagesPerPage || 50)
+  );
   const [sortBy, setSortBy] = useState<'date' | 'from' | 'subject' | 'size'>(() => initialSettings.ui?.sortBy || 'date');
   const [sortOrder, setSortOrder] = useState<'asc' | 'desc'>(() => initialSettings.ui?.sortOrder || 'desc');
   const [groupBy, setGroupBy] = useState<'none' | 'date' | 'sender'>(() => initialSettings.ui?.groupBy || 'none');
 
   const saveMutation = useMutation({
-    mutationFn: () =>
-      saveSettings({
+    mutationFn: () => {
+      const parsed = parseInt(messagesPerPageInput, 10);
+      const messagesPerPage = Number.isFinite(parsed)
+        ? Math.max(10, Math.min(100, parsed))
+        : 50;
+      return saveSettings({
         ...initialSettings,
         ui: {
           density,
@@ -1478,7 +1468,8 @@ function InterfaceTab({ initialSettings }: { readonly initialSettings: UserSetti
           sortOrder,
           groupBy,
         },
-      }),
+      });
+    },
     onSuccess: (savedSettings) => {
       queryClient.setQueryData<UserSettings>(['settings'], savedSettings);
       window.localStorage.setItem('homemail-settings-updated-at', Date.now().toString());
@@ -1550,8 +1541,8 @@ function InterfaceTab({ initialSettings }: { readonly initialSettings: UserSetti
               type="number"
               min="10"
               max="100"
-              value={messagesPerPage}
-              onChange={(e) => setMessagesPerPage(Math.max(10, Math.min(100, parseInt(e.target.value, 10) || 50)))}
+              value={messagesPerPageInput}
+              onChange={(e) => setMessagesPerPageInput(e.target.value)}
             />
             <p className="text-xs text-muted-foreground">
               {t('messagesPerPageHelp')}
@@ -2494,6 +2485,7 @@ function FoldersTab() {
           className={`flex items-center justify-between rounded-md border bg-card p-3 ${
             level > 0 ? 'ml-6' : ''
           }`}
+          style={level > 0 ? { marginLeft: `${level * 24}px` } : undefined}
         >
           <div className="flex items-center gap-2 flex-1 min-w-0">
             {hasChildren && (

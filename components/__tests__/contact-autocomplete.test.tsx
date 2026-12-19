@@ -5,6 +5,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ContactAutocomplete } from '@/components/contact-autocomplete';
 import type { Contact, ContactGroup } from '@/lib/types';
 
+vi.mock('next-intl', () => ({
+  useTranslations: () => (key: string, values?: Record<string, unknown>) =>
+    key === 'contactsCount' ? `${values?.count} contacts` : key,
+}));
+
 const alice: Contact = {
   id: 'contact-alice',
   email: 'alice@example.test',
@@ -128,6 +133,27 @@ describe('ContactAutocomplete', () => {
     fireEvent.click(option);
 
     expect(onChange).toHaveBeenCalledWith('Bob <bob@example.test>');
+  });
+
+  it('selects a matching @group with the keyboard and localizes the member count', async () => {
+    const onChange = vi.fn();
+    renderAutocomplete({
+      value: '@te',
+      onChange,
+      multiple: true,
+    });
+    const input = screen.getByPlaceholderText('To');
+
+    fireEvent.focus(input);
+    fireEvent.change(input, { target: { value: '@te' } });
+
+    expect(await screen.findByText('2 contacts')).toBeInTheDocument();
+    fireEvent.keyDown(input, { key: 'ArrowDown' });
+    fireEvent.keyDown(input, { key: 'Enter' });
+
+    expect(onChange).toHaveBeenCalledWith(
+      'Alice <alice@example.test>, Bob <bob@example.test>'
+    );
   });
 
   it('expands an @group into the addresses of its members instead of keeping the trigger', async () => {

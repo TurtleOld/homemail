@@ -8,6 +8,9 @@ import {
   DropdownMenuItem,
   DropdownMenuLabel,
   DropdownMenuSeparator,
+  DropdownMenuSub,
+  DropdownMenuSubContent,
+  DropdownMenuSubTrigger,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { cn } from '@/lib/utils';
@@ -35,9 +38,15 @@ interface QuickFiltersProps {
   activeFilter?: QuickFilterType;
   onFilterChange: (filter?: QuickFilterType) => void;
   className?: string;
+  asSubmenu?: boolean;
 }
 
-export function QuickFilters({ activeFilter, onFilterChange, className }: QuickFiltersProps) {
+export function QuickFilters({
+  activeFilter,
+  onFilterChange,
+  className,
+  asSubmenu = false,
+}: QuickFiltersProps) {
   const [isOpen, setIsOpen] = useState(false);
   const t = useTranslations('quickFilters');
 
@@ -80,6 +89,52 @@ export function QuickFilters({ activeFilter, onFilterChange, className }: QuickF
     { status: [], attachments: [], markers: [] } as Record<QuickFilter['category'], QuickFilter[]>
   );
 
+  const menuContent = Object.entries(filtersByCategory).map(([category, filters]) => (
+    <div key={category}>
+      <DropdownMenuLabel className="px-2 py-1.5 text-[11px] font-semibold uppercase tracking-[0.14em] text-muted-foreground">
+        {CATEGORIES[category as keyof typeof CATEGORIES]}
+      </DropdownMenuLabel>
+      {filters.map((filter) => (
+        <DropdownMenuItem
+          key={filter.type}
+          onClick={() => {
+            if (activeFilter === filter.type) {
+              onFilterChange(undefined);
+            } else {
+              onFilterChange(filter.type);
+            }
+            setIsOpen(false);
+          }}
+          className={cn(
+            'flex min-h-9 cursor-pointer items-center gap-2 rounded-lg px-2 text-foreground/80 focus:bg-[hsl(var(--surface-selected))]',
+            activeFilter === filter.type && 'mail-selected-surface font-medium text-foreground'
+          )}
+        >
+          {filter.icon}
+          <span className="flex-1">{filter.label}</span>
+          {activeFilter === filter.type && <Check className="h-4 w-4 text-primary" />}
+        </DropdownMenuItem>
+      ))}
+      {category !== 'markers' && <DropdownMenuSeparator className="bg-border/70" />}
+    </div>
+  ));
+
+  const triggerLabel = activeFilterData ? activeFilterData.label : t('button');
+
+  if (asSubmenu) {
+    return (
+      <DropdownMenuSub>
+        <DropdownMenuSubTrigger>
+          <Filter className="mr-2 h-4 w-4" />
+          {triggerLabel}
+        </DropdownMenuSubTrigger>
+        <DropdownMenuSubContent className="w-60 rounded-xl border-border bg-popover p-1 shadow-lg">
+          {menuContent}
+        </DropdownMenuSubContent>
+      </DropdownMenuSub>
+    );
+  }
+
   return (
     <div className={cn('flex items-center gap-2 max-md:gap-1', className)}>
       <DropdownMenu open={isOpen} onOpenChange={setIsOpen}>
@@ -98,44 +153,14 @@ export function QuickFilters({ activeFilter, onFilterChange, className }: QuickF
             }
           >
             <Filter className="h-4 w-4 max-md:h-3 max-md:w-3" />
-            <span className="max-md:text-xs">
-              {activeFilterData ? activeFilterData.label : t('button')}
-            </span>
+            <span className="max-md:text-xs">{triggerLabel}</span>
           </Button>
         </DropdownMenuTrigger>
         <DropdownMenuContent
           align="start"
           className="w-60 rounded-xl border-border bg-popover p-1 shadow-lg"
         >
-          {Object.entries(filtersByCategory).map(([category, filters]) => (
-            <div key={category}>
-              <DropdownMenuLabel className="px-2 py-1.5 text-[11px] font-semibold uppercase tracking-[0.14em] text-muted-foreground">
-                {CATEGORIES[category as keyof typeof CATEGORIES]}
-              </DropdownMenuLabel>
-              {filters.map((filter) => (
-                <DropdownMenuItem
-                  key={filter.type}
-                  onClick={() => {
-                    if (activeFilter === filter.type) {
-                      onFilterChange(undefined);
-                    } else {
-                      onFilterChange(filter.type);
-                    }
-                    setIsOpen(false);
-                  }}
-                  className={cn(
-                    'flex min-h-9 cursor-pointer items-center gap-2 rounded-lg px-2 text-foreground/80 focus:bg-[hsl(var(--surface-selected))]',
-                    activeFilter === filter.type && 'mail-selected-surface font-medium text-foreground'
-                  )}
-                >
-                  {filter.icon}
-                  <span className="flex-1">{filter.label}</span>
-                  {activeFilter === filter.type && <Check className="h-4 w-4 text-primary" />}
-                </DropdownMenuItem>
-              ))}
-              {category !== 'markers' && <DropdownMenuSeparator className="bg-border/70" />}
-            </div>
-          ))}
+          {menuContent}
         </DropdownMenuContent>
       </DropdownMenu>
       {activeFilter && (

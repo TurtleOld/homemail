@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AutoArchiveSettings } from '../auto-archive-settings';
@@ -53,5 +53,17 @@ describe('AutoArchiveSettings', () => {
     await waitFor(() => {
       expect(select).toHaveValue('mailbox-inbox');
     });
+  });
+
+  it('lets the day input be cleared without snapping back to the default', async () => {
+    renderWithQueryClient(<AutoArchiveSettings />);
+    const input = screen.getByRole('spinbutton') as HTMLInputElement;
+    expect(input).toHaveValue(30);
+
+    fireEvent.change(input, { target: { value: '' } });
+    expect(input).toHaveValue(null);
+
+    fireEvent.change(input, { target: { value: '7' } });
+    expect(input).toHaveValue(7);
   });
 });

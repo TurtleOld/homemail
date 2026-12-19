@@ -39,7 +39,7 @@ async function createLabel(label: { name: string; color?: string }): Promise<Lab
 }
 
 async function updateLabel(id: string, label: { name?: string; color?: string }): Promise<Label> {
-  const res = await fetch(`/api/mail/labels/${id}`, {
+  const res = await fetch(`/api/mail/labels/${encodeURIComponent(id)}`, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(label),
@@ -81,6 +81,7 @@ export function LabelsManager() {
   const [editingLabel, setEditingLabel] = useState<Label | null>(null);
   const [labelName, setLabelName] = useState('');
   const [labelColor, setLabelColor] = useState(DEFAULT_ACCENT_HEX);
+  const [labelColorInput, setLabelColorInput] = useState(DEFAULT_ACCENT_HEX);
 
   const queryClient = useQueryClient();
 
@@ -93,6 +94,8 @@ export function LabelsManager() {
     mutationFn: createLabel,
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['labels'] });
+      queryClient.invalidateQueries({ queryKey: ['messages'] });
+      queryClient.invalidateQueries({ queryKey: ['mail-quota'] });
       setIsDialogOpen(false);
       resetForm();
       toast.success(t('createSuccess'));
@@ -107,6 +110,8 @@ export function LabelsManager() {
       updateLabel(id, label),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['labels'] });
+      queryClient.invalidateQueries({ queryKey: ['messages'] });
+      queryClient.invalidateQueries({ queryKey: ['mail-quota'] });
       setIsDialogOpen(false);
       resetForm();
       toast.success(t('updateSuccess'));
@@ -120,6 +125,8 @@ export function LabelsManager() {
     mutationFn: deleteLabel,
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['labels'] });
+      queryClient.invalidateQueries({ queryKey: ['messages'] });
+      queryClient.invalidateQueries({ queryKey: ['mail-quota'] });
       toast.success(t('deleteSuccess'));
     },
     onError: (error: Error) => {
@@ -128,16 +135,20 @@ export function LabelsManager() {
   });
 
   const resetForm = () => {
+    const defaultColor = getActiveAccentHex();
     setLabelName('');
-    setLabelColor(getActiveAccentHex());
+    setLabelColor(defaultColor);
+    setLabelColorInput(defaultColor);
     setEditingLabel(null);
   };
 
   const handleOpenDialog = (label?: Label) => {
     if (label) {
+      const color = label.color || getActiveAccentHex();
       setEditingLabel(label);
       setLabelName(label.name);
-      setLabelColor(label.color || getActiveAccentHex());
+      setLabelColor(color);
+      setLabelColorInput(color);
     } else {
       resetForm();
     }
@@ -155,13 +166,16 @@ export function LabelsManager() {
       return;
     }
 
+    const validColor = /^#[0-9A-Fa-f]{6}$/.test(labelColorInput)
+      ? labelColorInput
+      : labelColor;
     if (editingLabel) {
       updateMutation.mutate({
         id: editingLabel.id,
-        label: { name: labelName.trim(), color: labelColor },
+        label: { name: labelName.trim(), color: validColor },
       });
     } else {
-      createMutation.mutate({ name: labelName.trim(), color: labelColor });
+      createMutation.mutate({ name: labelName.trim(), color: validColor });
     }
   };
 
@@ -247,14 +261,18 @@ export function LabelsManager() {
                   <input
                     type="color"
                     value={labelColor}
-                    onChange={(e) => setLabelColor(e.target.value)}
+                    onChange={(e) => {
+                      setLabelColor(e.target.value);
+                      setLabelColorInput(e.target.value);
+                    }}
                     className="h-10 w-20 rounded border cursor-pointer"
                   />
                   <Input
                     type="text"
-                    value={labelColor}
+                    value={labelColorInput}
                     onChange={(e) => {
                       const value = e.target.value;
+                      setLabelColorInput(value);
                       if (/^#[0-9A-Fa-f]{6}$/.test(value)) {
                         setLabelColor(value);
                       }
@@ -268,7 +286,10 @@ export function LabelsManager() {
                     <button
                       key={color}
                       type="button"
-                      onClick={() => setLabelColor(color)}
+                      onClick={() => {
+                        setLabelColor(color);
+                        setLabelColorInput(color);
+                      }}
                       className={`w-8 h-8 rounded-full border-2 transition-all ${
                         labelColor === color ? 'border-primary scale-110' : 'border-border hover:border-primary/50'
                       }`}

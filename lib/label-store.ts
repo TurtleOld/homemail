@@ -528,16 +528,17 @@ export function labelsFromKeywords(
 }
 
 /**
- * Resolves one tag value against the account's label metadata.
+ * Resolves an exact tag reference before considering comma-separated values.
  *
  * Args:
  *   value: Label id, display name, or keyword from a search condition.
  *   labels: Account label metadata.
  *
  * Returns:
- *   The label's keyword, or the original value when no label matches.
+ *   The label's keyword, or undefined when no label or explicit keyword
+ *   matches the whole value.
  */
-export function resolveLabelKeywordValue(value: string, labels: Label[]): string {
+function resolveExactLabelKeyword(value: string, labels: Label[]): string | undefined {
   const trimmed = value.trim();
   const lower = trimmed.toLowerCase();
 
@@ -554,19 +555,36 @@ export function resolveLabelKeywordValue(value: string, labels: Label[]): string
   }
 
   const byName = labels.find((label) => label.name.toLowerCase() === lower);
-  if (byName) {
-    return labelKeyword(byName);
-  }
+  return byName ? labelKeyword(byName) : undefined;
+}
 
-  const derived = labelKeywordFromTagValue(trimmed);
+/**
+ * Resolves one tag value against the account's label metadata.
+ *
+ * Args:
+ *   value: Label id, display name, or keyword from a search condition.
+ *   labels: Account label metadata.
+ *
+ * Returns:
+ *   The label's keyword, or the original value when no label matches.
+ */
+export function resolveLabelKeywordValue(value: string, labels: Label[]): string {
+  const exactKeyword = resolveExactLabelKeyword(value, labels);
+  if (exactKeyword !== undefined) return exactKeyword;
+
+  const derived = labelKeywordFromTagValue(value).toLowerCase();
   const byDerivedKeyword = labels.find(
-    (label) => labelKeyword(label).toLowerCase() === derived.toLowerCase(),
+    (label) => labelKeyword(label).toLowerCase() === derived,
   );
   return byDerivedKeyword ? labelKeyword(byDerivedKeyword) : value;
 }
 
 /**
  * Resolves the tag values of one filter condition against label metadata.
+ *
+ * An exact label name wins over comma splitting so a quoted label like
+ * `Acme, Inc.` stays one keyword; otherwise a comma list becomes an array of
+ * keywords that both JMAP search and auto-sort consume.
  *
  * Args:
  *   condition: Filter condition to inspect.
@@ -587,6 +605,18 @@ function resolveLabelCondition(condition: FilterCondition, labels: Label[]): Fil
     return { ...condition, value };
   }
   if (typeof condition.value === 'string') {
+    const exactValue = resolveExactLabelKeyword(condition.value, labels);
+    if (exactValue !== undefined) {
+      return { ...condition, value: exactValue };
+    }
+    const entries = condition.value
+      .split(',')
+      .map((entry) => entry.trim())
+      .filter(Boolean);
+    if (entries.length > 1) {
+      const value = entries.map((entry) => resolveLabelKeywordValue(entry, labels));
+      return { ...condition, value };
+    }
     return { ...condition, value: resolveLabelKeywordValue(condition.value, labels) };
   }
   return condition;

@@ -85,7 +85,10 @@
     "importanceError": "Failed to update importance",
     "metaTitle": "Mail Client",
     "metaDescription": "Modern web mail client",
-    "appName": "Mail"
+    "appName": "Mail",
+    "loadError": "Failed to load message",
+    "notificationTitle": "New message",
+    "notificationBody": "{sender}: {subject}"
   },
   "messageList": {
     "regionLabel": "Message list",
@@ -167,7 +170,9 @@
     "labelsUpdated": "Labels updated",
     "labelsUpdateError": "Failed to update labels",
     "markReadError": "Could not mark message as read",
-    "flagUpdateError": "Could not update message"
+    "flagUpdateError": "Could not update message",
+    "toSpam": "To spam",
+    "notSpam": "Not spam"
   },
   "messageSource": {
     "returnToMessage": "Return to message",
@@ -350,13 +355,10 @@
       "excludeSender": "exclude a sender",
       "afterDate": "after date",
       "beforeDate": "before date",
-      "filenameField": "search by attachment filename",
-      "attachmentField": "search attachment contents",
-      "attachmentExampleValue": "text",
-      "exampleInvoice": "messages with files containing \"invoice\"",
       "exampleBody": "messages containing invoice",
       "exampleExcludeFolder": "exclude a folder"
-    }
+    },
+    "deleteSavedError": "Failed to delete saved search"
   },
   "login": {
     "welcomeBack": "Welcome back",
@@ -1107,5 +1109,8 @@
     "migratedFailed": "Delivery failed",
     "migratedRetained": "Retained for rescheduling",
     "updatedAt": "Send at: {date}"
+  },
+  "contactAutocomplete": {
+    "contactsCount": "{count, plural, one {# contact} other {# contacts}}"
   }
 }
