@@ -349,6 +349,54 @@ describe('JMAPClient SieveScript/set destroy', () => {
   });
 });
 
+describe('JMAPClient activateSieveScript', () => {
+  it('activates an existing script through onSuccessActivateScript without updating it', async () => {
+    const client = sieveClient();
+    const uploadBlob = vi.spyOn(client, 'uploadBlob');
+    const requestWithUsing = vi.spyOn(client, 'requestWithUsing').mockResolvedValue({
+      methodResponses: [
+        ['SieveScript/set', { accountId: 'account-1', newState: 'script-state-2' }, '0'],
+      ],
+    });
+
+    await client.activateSieveScript('managed', 'account-1', { ifInState: 'script-state-1' });
+
+    expect(uploadBlob).not.toHaveBeenCalled();
+    expect(requestWithUsing).toHaveBeenCalledTimes(1);
+    expect(requestWithUsing.mock.calls[0][0]).toEqual([
+      [
+        'SieveScript/set',
+        {
+          accountId: 'account-1',
+          ifInState: 'script-state-1',
+          onSuccessActivateScript: 'managed',
+        },
+        '0',
+      ],
+    ]);
+    const wireRequest = JSON.stringify(requestWithUsing.mock.calls);
+    expect(wireRequest).not.toContain('"update"');
+    expect(wireRequest).not.toContain('"create"');
+  });
+
+  it('raises a state mismatch error when activation finds the state changed', async () => {
+    const client = sieveClient();
+    vi.spyOn(client, 'requestWithUsing').mockResolvedValue({
+      methodResponses: [
+        [
+          'error',
+          { type: 'stateMismatch', description: 'Sieve script state changed' },
+          '0',
+        ],
+      ],
+    });
+
+    await expect(
+      client.activateSieveScript('managed', 'account-1', { ifInState: 'script-state-1' })
+    ).rejects.toMatchObject({ name: 'SieveStateMismatchError' });
+  });
+});
+
 describe('JMAPClient SieveScript/set write state', () => {
   it('passes ifInState when saving a script', async () => {
     const client = clientWithUploadedBlob('blob-1');

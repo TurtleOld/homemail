@@ -39,6 +39,18 @@ describe('label keyword helpers', () => {
     expect(second.length).toBeLessThanOrEqual(255);
   });
 
+  it('fits an oversized keyword before checking whether it is taken', () => {
+    const oversized = `$label_${'a'.repeat(300)}`;
+    const fitted = oversized.slice(0, 255);
+
+    const fresh = uniqueLabelKeyword(oversized, new Set());
+    const collision = uniqueLabelKeyword(oversized, new Set([fitted]));
+
+    expect(fresh).toBe(fitted);
+    expect(collision).toBe(`${fitted.slice(0, 253)}_2`);
+    expect(collision.length).toBeLessThanOrEqual(255);
+  });
+
   it('recognizes only prefixed label keywords', () => {
     expect(isLabelKeyword('$label_work')).toBe(true);
     expect(isLabelKeyword('$seen')).toBe(false);

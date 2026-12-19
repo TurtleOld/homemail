@@ -93,6 +93,7 @@ function restoreRequest(body: Buffer): NextRequest {
 describe('backup restore validation', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mocks.writeStorage.mockReset();
     mocks.getSession.mockResolvedValue({ accountId: ACCOUNT_ID });
     mocks.checkRateLimit.mockReturnValue({ allowed: true, remaining: 9, resetAt: 0 });
     mocks.readStorage.mockResolvedValue([]);
@@ -171,6 +172,137 @@ describe('backup restore validation', () => {
       errors: ['Failed to restore labels.json'],
     });
     expect(mocks.writeStorage).not.toHaveBeenCalled();
+  });
+
+  it('rejects too many managed label keywords before rewriting labels', async () => {
+    const existingLabels = Array.from({ length: 1001 }, (_, index) => ({
+      ...LABEL,
+      id: `label-existing-${index}`,
+      name: `Existing ${index}`,
+      keyword: `$label_existing_${index}`,
+    }));
+    mocks.readStorage.mockImplementation(async (key: string, fallback: unknown) => {
+      if (key.startsWith('labels:')) return existingLabels;
+      if (key.startsWith('labelKeywordsMigrated:')) {
+        return {
+          completedAt: Date.now(),
+          migratedIds: [],
+          migratedLabelsByMessageId: {},
+          suppressedByMessageId: {},
+          pendingSuppressions: {},
+        };
+      }
+      return fallback;
+    });
+
+    const response = await POST(
+      restoreRequest(
+        archiveOf({
+          'labels.json': [LABEL],
+          'messageLabels.json': { 'message-1': ['label-work'] },
+        })
+      )
+    );
+
+    expect(response.status).toBe(502);
+    expect(await response.json()).toEqual({
+      error: 'Failed to apply message labels to JMAP',
+      errors: ['Failed to restore messageLabels.json'],
+    });
+    expect(mocks.writeStorage).not.toHaveBeenCalled();
+    expect(mocks.getMessageIdsByKeyword).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['$label_work', '$label_Work'],
+    ['$label_Work', '$label_work'],
+  ])('reuses stored keyword %s when the archive has %s', async (storedKeyword, importedKeyword) => {
+    const existingLabels = [
+      { ...LABEL, id: 'label-existing-work', name: 'Existing Work', keyword: storedKeyword },
+      ...Array.from({ length: 999 }, (_, index) => ({
+        ...LABEL,
+        id: `label-prev-${index}`,
+        name: `Previous ${index}`,
+        keyword: `$label_prev_${index}`,
+      })),
+    ];
+    const restoredLabels = [{ ...LABEL, keyword: importedKeyword }];
+    let storedLabels: unknown[] = existingLabels;
+    mocks.readStorage.mockImplementation(async (key: string, fallback: unknown) => {
+      if (key.startsWith('labels:')) return storedLabels;
+      if (key.startsWith('labelKeywordsMigrated:')) {
+        return {
+          completedAt: Date.now(),
+          migratedIds: [],
+          migratedLabelsByMessageId: {},
+          suppressedByMessageId: {},
+          pendingSuppressions: {},
+        };
+      }
+      return fallback;
+    });
+    mocks.writeStorage.mockImplementationOnce(async (key: string, value: unknown) => {
+      if (key.startsWith('labels:')) storedLabels = value as unknown[];
+    });
+    mocks.getMessageIdsByKeyword.mockImplementation(async (_id, keyword) =>
+      keyword === storedKeyword ? ['message-1'] : []
+    );
+
+    const response = await POST(
+      restoreRequest(
+        archiveOf({
+          'labels.json': restoredLabels,
+          'messageLabels.json': { 'message-1': ['label-work'] },
+        })
+      )
+    );
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ success: true });
+    expect(mocks.getMessageIdsByKeyword).toHaveBeenCalledTimes(1000);
+    expect(mocks.getMessageIdsByKeyword).not.toHaveBeenCalledWith(ACCOUNT_ID, importedKeyword);
+    expect(mocks.updateMessagesKeywords).not.toHaveBeenCalled();
+    expect(mocks.writeStorage).toHaveBeenCalledWith(`labels:${ACCOUNT_ID}`, [
+      { ...LABEL, keyword: storedKeyword },
+    ]);
+  });
+
+  it('rejects too many label keywords without backfilling a stored label keyword', async () => {
+    const existingLabels = [
+      { id: 'label-legacy', name: 'Legacy', color: '#112233' },
+      ...Array.from({ length: 1000 }, (_, index) => ({
+        ...LABEL,
+        id: `label-existing-${index}`,
+        name: `Existing ${index}`,
+        keyword: `$label_existing_${index}`,
+      })),
+    ];
+    mocks.readStorage.mockImplementation(async (key: string, fallback: unknown) => {
+      if (key.startsWith('labels:')) return existingLabels;
+      if (key.startsWith('labelKeywordsMigrated:')) {
+        return {
+          completedAt: Date.now(),
+          migratedIds: [],
+          migratedLabelsByMessageId: {},
+          suppressedByMessageId: {},
+          pendingSuppressions: {},
+        };
+      }
+      return fallback;
+    });
+
+    const response = await POST(
+      restoreRequest(
+        archiveOf({
+          'labels.json': [LABEL],
+          'messageLabels.json': { 'message-1': ['label-work'] },
+        })
+      )
+    );
+
+    expect(response.status).toBe(502);
+    expect(mocks.writeStorage).not.toHaveBeenCalled();
+    expect(mocks.getMailProviderForAccount).not.toHaveBeenCalled();
   });
 
   it('does not apply messageLabels when labels.json is rejected', async () => {

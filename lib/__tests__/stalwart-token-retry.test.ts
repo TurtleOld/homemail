@@ -28,11 +28,41 @@ const mocks = vi.hoisted(() => ({
     Promise.resolve([]),
   sendEmail: (_accessToken: string): Promise<string> => Promise.resolve('submission-1'),
   createAndSendEmail: (_accessToken: string): Promise<string> => Promise.resolve('email-1'),
+  discoveryUrls: [] as string[],
+  failingDiscoveryUrls: new Set<string>(),
 }));
 
 vi.mock('@/lib/oauth-discovery', () => ({
+  /**
+   * Discovery stub that records candidate URLs and can fail selected ones.
+   */
   OAuthDiscovery: class {
+    private readonly discoveryUrl: string;
+
+    /**
+     * Creates a discovery stub bound to one metadata URL.
+     *
+     * Args:
+     *   discoveryUrl: Metadata URL the client would fetch.
+     */
+    constructor(discoveryUrl: string) {
+      this.discoveryUrl = discoveryUrl;
+    }
+
+    /**
+     * Returns minimal token endpoint metadata unless this candidate fails.
+     *
+     * Returns:
+     *   Discovery document with the token endpoint.
+     *
+     * Raises:
+     *   Error: This candidate URL is configured to fail.
+     */
     async discover() {
+      mocks.discoveryUrls.push(this.discoveryUrl);
+      if (mocks.failingDiscoveryUrls.has(this.discoveryUrl)) {
+        throw new Error(`Discovery unreachable: ${this.discoveryUrl}`);
+      }
       return { token_endpoint: 'https://idp.example.test/token' };
     }
   },
@@ -202,11 +232,37 @@ describe('StalwartJMAPProvider token recovery', () => {
     mocks.identities = async () => [];
     mocks.sendEmail = async () => 'submission-1';
     mocks.createAndSendEmail = async () => 'email-1';
+    mocks.discoveryUrls.length = 0;
+    mocks.failingDiscoveryUrls.clear();
   });
 
   afterEach(() => {
     globalThis.fetch = originalFetch;
     vi.unstubAllEnvs();
+  });
+
+  it('refreshes the token through the next discovery candidate when the first is unreachable', async () => {
+    const firstDiscoveryUrl = 'http://127.0.0.1:8080/.well-known/oauth-authorization-server';
+    const fallbackDiscoveryUrl = 'http://stalwart:8080/.well-known/oauth-authorization-server';
+    mocks.failingDiscoveryUrls.add(firstDiscoveryUrl);
+    tokenEndpointReturns(200, {
+      access_token: 'fresh-token',
+      refresh_token: 'refresh-2',
+      expires_in: 3600,
+    });
+    mocks.identities = async (accessToken) => {
+      if (accessToken === 'stale-token') {
+        throw Object.assign(new Error('JMAP request failed: 401'), { status: 401 });
+      }
+      return [{ id: 'identity-1', email: 'alias@example.test' }];
+    };
+    const StalwartJMAPProvider = await loadProvider();
+
+    await expect(
+      new StalwartJMAPProvider().getIdentityEmails('user@example.test')
+    ).resolves.toEqual(['alias@example.test']);
+
+    expect(mocks.discoveryUrls).toEqual([firstDiscoveryUrl, fallbackDiscoveryUrl]);
   });
 
   it('refreshes the token once and repeats a call the server rejected', async () => {

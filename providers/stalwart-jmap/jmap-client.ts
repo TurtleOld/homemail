@@ -2993,6 +2993,55 @@ export class JMAPClient {
     return { id: created.id, blobId };
   }
 
+  /**
+   * Activates an existing Sieve script without changing its content.
+   *
+   * RFC 9661 allows `onSuccessActivateScript` to name an existing script id
+   * directly, which is the only way to reactivate a read-only system script.
+   *
+   * Args:
+   *   id: Identifier of the script to activate.
+   *   accountId: Account owning the script.
+   *   options: Optional state guard for the SieveScript/set request.
+   *
+   * Raises:
+   *   SieveStateMismatchError: The script state changed before the request.
+   *   Error: The server rejected the activation.
+   */
+  async activateSieveScript(
+    id: string,
+    accountId?: string,
+    options: { ifInState?: string } = {}
+  ): Promise<void> {
+    const targetAccountId = accountId || this.accountId;
+    await this.requireCapability(JMAP_SIEVE_CAPABILITY, targetAccountId);
+
+    const requestBody: Record<string, unknown> = {
+      accountId: targetAccountId,
+      onSuccessActivateScript: id,
+    };
+    if (options.ifInState) {
+      requestBody.ifInState = options.ifInState;
+    }
+
+    const response = await this.requestWithUsing(
+      [['SieveScript/set', requestBody, '0']],
+      this.SIEVE_USING
+    );
+    const res = response.methodResponses[0];
+    if (res[0] === 'error') {
+      const errorData = res[1] as { type?: string; description?: string };
+      const message = `SieveScript/set error (${errorData.type || 'unknown'}): ${errorData.description || 'unknown'}`;
+      if (errorData.type === 'stateMismatch') {
+        throw new SieveStateMismatchError(message);
+      }
+      throw new Error(message);
+    }
+    if (res[0] !== 'SieveScript/set') {
+      throw new Error('Invalid SieveScript/set response');
+    }
+  }
+
   async deleteSieveScript(
     id: string,
     accountId?: string,

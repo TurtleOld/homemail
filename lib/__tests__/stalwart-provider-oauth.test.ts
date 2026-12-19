@@ -118,6 +118,11 @@ describe('StalwartJMAPProvider authentication', () => {
     });
     expect(mocks.oauthConfigs[0]).toMatchObject({
       discoveryUrl: 'https://stalwart.example.com/.well-known/oauth-authorization-server',
+      discoveryUrls: [
+        'https://stalwart.example.com/.well-known/oauth-authorization-server',
+        'http://stalwart:8080/.well-known/oauth-authorization-server',
+        'https://mail.example.test/.well-known/oauth-authorization-server',
+      ],
     });
   });
 

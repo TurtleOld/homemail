@@ -158,6 +158,23 @@ export async function withLabelMutationLock<T>(
 }
 
 /**
+ * Loads an account's active label metadata without backfilling storage.
+ *
+ * Restore validation only needs normalized keywords before deciding whether to
+ * write anything, so missing keywords must not be persisted here.
+ *
+ * Args:
+ *   accountId: Account whose labels are read.
+ *
+ * Returns:
+ *   Normalized active labels derived from the stored metadata.
+ */
+export async function loadLabelsReadOnly(accountId: string): Promise<Label[]> {
+  const stored = await readStorage<unknown>(labelsStorageKey(accountId), []);
+  return normalizeLabels(stored).labels.filter((label) => !label.deleting);
+}
+
+/**
  * Loads an account's active label metadata, backfilling legacy keywords.
  *
  * Labels marked as deleting stay hidden from active consumers until cleanup

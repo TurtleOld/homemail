@@ -213,6 +213,8 @@ function findHtmlCommentEnd(html: string, start: number): number {
  *
  * A `>` inside an attribute value does not close the tag, so an attribute such
  * as `alt=">"` cannot truncate the tag before its real attributes are read.
+ * A quote opens a quoted value only at the start of an attribute value after
+ * `=` and optional whitespace; a quote inside an unquoted value is part of it.
  *
  * Args:
  *   html: Document or fragment to scan.
@@ -223,17 +225,39 @@ function findHtmlCommentEnd(html: string, start: number): number {
  */
 function findTagEnd(html: string, from: number): number {
   let quote: string | null = null;
+  let awaitingValue = false;
+  let inUnquotedValue = false;
   for (let index = from; index < html.length; index += 1) {
-    const character = html[index];
+    const character = html[index]!;
     if (quote) {
       if (character === quote) quote = null;
       continue;
     }
-    if (character === '"' || character === "'") {
-      quote = character;
+    if (inUnquotedValue) {
+      if (/\s/.test(character)) {
+        inUnquotedValue = false;
+      } else if (character === '>') {
+        return index + 1;
+      }
       continue;
     }
-    if (character === '>') return index + 1;
+    if (awaitingValue) {
+      if (/\s/.test(character)) continue;
+      awaitingValue = false;
+      if (character === '"' || character === "'") {
+        quote = character;
+      } else if (character === '>') {
+        return index + 1;
+      } else {
+        inUnquotedValue = true;
+      }
+      continue;
+    }
+    if (character === '=') {
+      awaitingValue = true;
+    } else if (character === '>') {
+      return index + 1;
+    }
   }
   return html.length;
 }

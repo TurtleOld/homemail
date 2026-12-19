@@ -198,16 +198,29 @@ export async function applyForwardingSettings(
     if (typeof provider.deleteSieveScript !== 'function') {
       throw unsupportedSieve();
     }
-    const { scripts, state } = await listScripts(accountId, provider);
-    const managed = scripts.find((script) => script.name === FORWARDING_SCRIPT_NAME);
+    let current = await listScripts(accountId, provider);
+    const managed = current.scripts.find((script) => script.name === FORWARDING_SCRIPT_NAME);
     if (managed) {
       await provider.deleteSieveScript(managed.id, accountId, {
-        ...(state ? { state } : {}),
+        ...(current.state ? { state: current.state } : {}),
         isActive: managed.isActive,
       });
+      current = await listScripts(accountId, provider);
     }
-    const remaining = scripts.filter((script) => script.id !== managed?.id);
-    const active = managed?.isActive ? null : remaining.find((script) => script.isActive) ?? null;
+    let active = current.scripts.find((script) => script.isActive) ?? null;
+    const systemManaged = current.scripts.find(isSystemManagedScript);
+    if (
+      !active &&
+      systemManaged &&
+      typeof provider.activateSieveScript === 'function'
+    ) {
+      // Stalwart 1.x deactivates its generated script when another script
+      // takes the active slot, so deleting forwarding gives the slot back.
+      await provider.activateSieveScript(systemManaged.id, accountId, {
+        ...(current.state ? { ifInState: current.state } : {}),
+      });
+      active = systemManaged;
+    }
     return {
       enabled: false,
       email: '',

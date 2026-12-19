@@ -466,6 +466,17 @@ describe('preview and paste helpers', () => {
     expect(extracted.html).toBe('');
   });
 
+  it('cleans an image tag that follows a tag with a stray or embedded quote', () => {
+    for (const prefix of ['<div ">', '<div a=x">', '<div a=x"y>', '<div a=x="y>']) {
+      const html = `${prefix}<img src="data:image/png;base64,AAAA">`;
+
+      expect(stripUnsafeInlineImageTags(html)).toBe(prefix);
+      expect(resolveInlineImageSources(html, [])).toBe(prefix);
+      expect(extractInlineImageFilesFromHtml(html).html).toBe(prefix);
+      expect(preparePastedHtmlInlineImages(html).images).toHaveLength(1);
+    }
+  });
+
   it('skips comments before cleaning the real image tag that follows them', () => {
     const html =
       '<!-- <img alt=" --><img src="data:image/png;base64,AAAA">';
