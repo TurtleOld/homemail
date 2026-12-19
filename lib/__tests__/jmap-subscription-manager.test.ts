@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   FALLBACK_POLL_INTERVAL_MS,
   SSE_ACTIVITY_TIMEOUT_MS,
+  SSE_MAX_BUFFER_CHARS,
   SSE_OPEN_TIMEOUT_MS,
   SSE_RETRY_INTERVAL_MS,
   SYNC_RETRY_INTERVAL_MS,
@@ -107,7 +108,10 @@ describe('shared eventSourceUrl subscriptions', () => {
           });
         },
       });
-      return new Response(body, { status: 200 });
+      return new Response(body, {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' },
+      });
     });
 
     let releaseSync: (() => void) | undefined;
@@ -155,6 +159,147 @@ describe('shared eventSourceUrl subscriptions', () => {
 
     unsubscribe();
   });
+
+  it('dispatches state events when CRLF and CR line endings are split across chunks', async () => {
+    let streamController: ReadableStreamDefaultController<Uint8Array> | undefined;
+    const encoder = new TextEncoder();
+    const openEvents = vi.fn(async (_accountId: string, signal: AbortSignal) => {
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          streamController = controller;
+          signal.addEventListener('abort', () => {
+            try {
+              controller.close();
+            } catch {
+              // Stream already closed.
+            }
+          });
+        },
+      });
+      return new Response(body, {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' },
+      });
+    });
+    const sync = vi.fn(async () => ({
+      events: [],
+      state: { mailboxState: 'm1', emailObjectState: 'e1' },
+    }));
+
+    const unsubscribe = subscribeToSharedJmapUpdates(
+      'account-crlf-split',
+      { openEvents, sync },
+      vi.fn()
+    );
+    await flush();
+    expect(sync).toHaveBeenCalledTimes(1);
+
+    streamController?.enqueue(encoder.encode('event: state\r'));
+    streamController?.enqueue(encoder.encode('\ndata: {}\r'));
+    streamController?.enqueue(encoder.encode('\n\r\n'));
+    await flush();
+    expect(sync).toHaveBeenCalledTimes(2);
+
+    streamController?.enqueue(encoder.encode('event: state\rdata'));
+    streamController?.enqueue(encoder.encode(': {}\r\r'));
+    await flush();
+    expect(sync).toHaveBeenCalledTimes(3);
+
+    unsubscribe();
+  });
+
+  it('falls back to polling when the event source returns a non-stream content type', async () => {
+    let cancelled = false;
+    const openEvents = vi.fn(async (_accountId: string, signal: AbortSignal) => {
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          signal.addEventListener('abort', () => {
+            try {
+              controller.close();
+            } catch {
+              // Stream already closed.
+            }
+          });
+        },
+        cancel() {
+          cancelled = true;
+        },
+      });
+      return new Response(body, {
+        status: 200,
+        headers: { 'Content-Type': 'text/html; note=text/event-stream' },
+      });
+    });
+    const sync = vi.fn(async () => ({
+      events: [],
+      state: { mailboxState: 'm1', emailObjectState: 'e1' },
+    }));
+
+    const unsubscribe = subscribeToSharedJmapUpdates(
+      'account-wrong-content-type',
+      { openEvents, sync },
+      vi.fn()
+    );
+    await flush();
+
+    expect(cancelled).toBe(true);
+    expect(sync).toHaveBeenCalledTimes(1);
+    unsubscribe();
+  });
+
+  it('stops reading and falls back when the SSE buffer exceeds its limit', async () => {
+    let cancelled = false;
+    const encoder = new TextEncoder();
+    const openEvents = vi.fn(async (_accountId: string, _signal: AbortSignal) => {
+      const chunk = encoder.encode('x'.repeat(SSE_MAX_BUFFER_CHARS + 1));
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(chunk);
+        },
+        cancel() {
+          cancelled = true;
+        },
+      });
+      return new Response(body, {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' },
+      });
+    });
+    const sync = vi.fn(async () => ({
+      events: [],
+      state: { mailboxState: 'm1', emailObjectState: 'e1' },
+    }));
+
+    const unsubscribe = subscribeToSharedJmapUpdates(
+      'account-large-buffer',
+      { openEvents, sync },
+      vi.fn()
+    );
+    await flush();
+
+    expect(cancelled).toBe(true);
+    expect(sync).toHaveBeenCalled();
+    unsubscribe();
+  });
+
+  it('registers the subscriber before a synchronous open failure', () => {
+    const openEvents = vi.fn(() => {
+      throw new OAuthReauthorizationRequiredError();
+    });
+    const listener = vi.fn();
+
+    const unsubscribe = subscribeToSharedJmapUpdates(
+      'account-sync-open-failure',
+      { openEvents, sync: vi.fn() },
+      listener
+    );
+
+    expect(listener).toHaveBeenCalledWith({
+      type: 'oauth.reauthorization_required',
+      data: { accountId: 'account-sync-open-failure', requiresOAuth: true },
+    });
+    unsubscribe();
+  });
 });
 
 describe('shared polling fallback', () => {
@@ -188,6 +333,28 @@ describe('shared polling fallback', () => {
     unsubscribes.forEach((unsubscribe) => unsubscribe());
     await vi.advanceTimersByTimeAsync(60_000);
     expect(sync).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not retry opening the event source when the session advertises none', async () => {
+    const openEvents = vi.fn(async () => null);
+    const sync = vi.fn(async () => ({
+      events: [],
+      state: { mailboxState: 'm1', emailObjectState: 'e1' },
+    }));
+
+    const unsubscribe = subscribeToSharedJmapUpdates(
+      'account-without-event-source',
+      { openEvents, sync },
+      vi.fn()
+    );
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(openEvents).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(SSE_RETRY_INTERVAL_MS + FALLBACK_POLL_INTERVAL_MS);
+    expect(openEvents).toHaveBeenCalledTimes(1);
+    expect(sync.mock.calls.length).toBeGreaterThanOrEqual(3);
+
+    unsubscribe();
   });
 
   it('falls back to polling when opening the event source fails', async () => {
@@ -258,7 +425,10 @@ describe('sync retry after transient failure', () => {
           });
         },
       });
-      return new Response(body, { status: 200 });
+      return new Response(body, {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' },
+      });
     });
     let attempt = 0;
     const sync = vi.fn(async (_accountId: string, state?: { mailboxState: string; emailObjectState: string }) => {
@@ -353,6 +523,90 @@ describe('event source timeouts and recovery', () => {
     unsubscribe();
   });
 
+  it('keeps a healthy stream alive across 30-second server pings', async () => {
+    let streamController: ReadableStreamDefaultController<Uint8Array> | undefined;
+    const encoder = new TextEncoder();
+    const openEvents = vi.fn(async (_accountId: string, signal: AbortSignal) => {
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          streamController = controller;
+          signal.addEventListener('abort', () => {
+            try {
+              controller.close();
+            } catch {
+              // Stream already closed.
+            }
+          });
+        },
+      });
+      return new Response(body, {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' },
+      });
+    });
+    const sync = vi.fn(async () => ({
+      events: [],
+      state: { mailboxState: 'm1', emailObjectState: 'e1' },
+    }));
+    const unsubscribe = subscribeToSharedJmapUpdates(
+      'account-ping-30s',
+      { openEvents, sync },
+      vi.fn()
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    expect(openEvents).toHaveBeenCalledTimes(1);
+    expect(sync).toHaveBeenCalledTimes(1);
+
+    for (let ping = 0; ping < 2; ping += 1) {
+      await vi.advanceTimersByTimeAsync(30_000);
+      streamController?.enqueue(encoder.encode(': ping\n\n'));
+      await vi.advanceTimersByTimeAsync(0);
+    }
+
+    expect(openEvents).toHaveBeenCalledTimes(1);
+    expect(sync).toHaveBeenCalledTimes(1);
+    unsubscribe();
+  });
+
+  it('cancels a response body that arrives after the open timeout', async () => {
+    let resolveOpen: ((response: Response) => void) | undefined;
+    const openEvents = vi.fn(
+      () =>
+        new Promise<Response | null>((resolve) => {
+          resolveOpen = resolve;
+        })
+    );
+    const sync = vi.fn(async () => ({
+      events: [],
+      state: { mailboxState: 'm1', emailObjectState: 'e1' },
+    }));
+    const unsubscribe = subscribeToSharedJmapUpdates(
+      'account-late-response',
+      { openEvents, sync },
+      vi.fn()
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(SSE_OPEN_TIMEOUT_MS);
+    expect(sync).toHaveBeenCalledTimes(1);
+
+    let cancelled = false;
+    const body = new ReadableStream<Uint8Array>({
+      cancel() {
+        cancelled = true;
+      },
+    });
+    resolveOpen?.(
+      new Response(body, {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' },
+      })
+    );
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(cancelled).toBe(true);
+    unsubscribe();
+  });
+
   it('falls back when the stream goes silent, then returns to one SSE connection from polling', async () => {
     const controllers: ReadableStreamDefaultController<Uint8Array>[] = [];
     const encoder = new TextEncoder();
@@ -369,7 +623,10 @@ describe('event source timeouts and recovery', () => {
           });
         },
       });
-      return new Response(body, { status: 200 });
+      return new Response(body, {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' },
+      });
     });
     const sync = vi.fn(async () => ({
       events: [],
@@ -428,7 +685,10 @@ describe('provider subscription multiplexing', () => {
           streamController = controller;
         },
       });
-      return new Response(body, { status: 200 });
+      return new Response(body, {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' },
+      });
     });
     vi.stubGlobal('fetch', fetchMock);
 

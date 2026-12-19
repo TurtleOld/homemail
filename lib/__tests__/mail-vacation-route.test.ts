@@ -27,6 +27,7 @@ import { createSieveProvider } from './support/sieve-provider-fixture';
 function createVacationProvider() {
   let state = {
     id: 'singleton',
+    state: 'vacation-state-1',
     isEnabled: false,
     fromDate: null as string | null,
     toDate: null as string | null,
@@ -89,7 +90,9 @@ describe('/api/mail/vacation', () => {
     const response = await POST(request('POST', updates));
 
     expect(response.status).toBe(200);
-    expect(vacation.setVacationResponse).toHaveBeenCalledWith('account-1', updates);
+    expect(vacation.setVacationResponse).toHaveBeenCalledWith('account-1', updates, {
+      ifInState: 'vacation-state-1',
+    });
     const after = await GET(request('GET'));
     await expect(after.json()).resolves.toMatchObject(updates);
   });
@@ -173,7 +176,7 @@ describe('/api/mail/vacation', () => {
         subject: 'Away',
         textBody: 'Back later',
       },
-      { ifInState: 'state-1' }
+      { ifInState: 'vacation-state-1' }
     );
   });
 
@@ -208,7 +211,7 @@ describe('/api/mail/vacation', () => {
           subject: 'Updated subject',
           textBody: 'Updated body',
         },
-        { ifInState: 'state-1' }
+        { ifInState: 'vacation-state-1' }
       );
     }
   );
@@ -239,7 +242,7 @@ describe('/api/mail/vacation', () => {
     expect(vacation.setVacationResponse).not.toHaveBeenCalled();
   });
 
-  it('reports the new active script when vacation saving hits a state mismatch', async () => {
+  it('reports a VacationResponse state mismatch without mixing in the Sieve conflict check', async () => {
     const vacation = createVacationProvider();
     const sieve = createSieveProvider([
       { id: 'vacation', name: 'vacation', content: '', isActive: true },
@@ -258,16 +261,36 @@ describe('/api/mail/vacation', () => {
     const response = await POST(request('POST', { isEnabled: true, subject: 'Away' }));
 
     expect(response.status).toBe(409);
-    await expect(response.json()).resolves.toEqual({
-      error: 'Another Sieve script is active',
-      code: 'active_script_conflict',
-      activeScript: { id: 'script-b', name: 'beta' },
+    await expect(response.json()).resolves.toMatchObject({
+      code: 'state_mismatch',
+      error: expect.stringMatching(/try again/i),
     });
     expect(setVacationResponse).toHaveBeenCalledWith(
       'account-1',
       { isEnabled: true, subject: 'Away' },
-      { ifInState: 'state-1' }
+      { ifInState: 'vacation-state-1' }
     );
+  });
+
+  it('uses the VacationResponse state instead of the SieveScript state', async () => {
+    const vacation = createVacationProvider();
+    const sieve = createSieveProvider([
+      { id: 'vacation', name: 'vacation', content: '', isActive: true },
+    ]);
+    mocks.getMailProviderForAccount.mockReturnValue({
+      ...vacation.provider,
+      ...(sieve.provider as unknown as Record<string, unknown>),
+    });
+
+    const response = await POST(request('POST', { isEnabled: true, subject: 'Away' }));
+
+    expect(response.status).toBe(200);
+    expect(vacation.setVacationResponse).toHaveBeenCalledWith(
+      'account-1',
+      { isEnabled: true, subject: 'Away' },
+      { ifInState: 'vacation-state-1' }
+    );
+    expect(sieve.provider.getSieveScriptsWithState).toHaveBeenCalled();
   });
 
   it('returns state_mismatch when vacation saving hits a state mismatch without another active script', async () => {
@@ -306,7 +329,11 @@ describe('/api/mail/vacation', () => {
     const response = await POST(request('POST', { isEnabled: true }));
 
     expect(response.status).toBe(200);
-    expect(vacation.setVacationResponse).toHaveBeenCalledWith('account-1', { isEnabled: true });
+    expect(vacation.setVacationResponse).toHaveBeenCalledWith(
+      'account-1',
+      { isEnabled: true },
+      { ifInState: 'vacation-state-1' }
+    );
   });
 
   it('rejects an invalid date value', async () => {

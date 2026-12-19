@@ -312,7 +312,7 @@ describe('StalwartJMAPProvider saveDraft attachments', () => {
     );
     const body = setArgs(request, 0).create!.draft1!;
     expect(body.bodyStructure).toEqual({
-      type: 'multipart/related; type="text/html"',
+      type: 'multipart/related',
       subParts: [
         { partId: 'body', type: 'text/html' },
         {
@@ -392,7 +392,7 @@ describe('StalwartJMAPProvider saveDraft attachments', () => {
       type: 'multipart/mixed',
       subParts: [
         {
-          type: 'multipart/related; type="text/html"',
+          type: 'multipart/related',
           subParts: [
             { partId: 'body', type: 'text/html' },
             {

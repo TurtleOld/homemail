@@ -1,4 +1,5 @@
 import { OAuthDiscovery } from './oauth-discovery';
+import { fetchOAuthEndpoint } from './oauth-http';
 import { OAuthTokenStore, withAccountTokenLock, type StoredToken } from './oauth-token-store';
 import { JMAPClient } from '../providers/stalwart-jmap/jmap-client';
 import { logger } from './logger';
@@ -260,7 +261,7 @@ export class OAuthJMAPClient {
       body.append('client_id', this.config.clientId);
 
       await lease?.assertHeld();
-      const response = await fetch(discovery.token_endpoint, {
+      const response = await fetchOAuthEndpoint(discovery.token_endpoint, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/x-www-form-urlencoded',
@@ -364,7 +365,7 @@ export class OAuthJMAPClient {
       body.append('token_type_hint', hint);
       body.append('client_id', this.config.clientId);
 
-      const response = await fetch(revocationUrl, {
+      const response = await fetchOAuthEndpoint(revocationUrl, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/x-www-form-urlencoded',

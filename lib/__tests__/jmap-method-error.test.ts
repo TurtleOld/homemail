@@ -78,6 +78,7 @@ describe('JMAPClient method errors', () => {
       { type: 'forbidden', description: 'identity not allowed' },
       '0',
     ]);
+    vi.spyOn(client, 'getSession').mockResolvedValue(SUBMISSION_SESSION as never);
     vi.spyOn(client, 'getIdentities').mockResolvedValue([]);
 
     await expect(client.setIdentities([{ email: 'user@example.test' }])).rejects.toThrow(

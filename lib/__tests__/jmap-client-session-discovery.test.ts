@@ -8,6 +8,7 @@
 
 import { describe, expect, it, vi } from 'vitest';
 import { JMAPClient } from '@/providers/stalwart-jmap/jmap-client';
+import { isCredentialRejection } from '@/lib/oauth-errors';
 
 const SESSION_RESOURCE = {
   apiUrl: 'http://127.0.0.1:8080/jmap/',
@@ -52,6 +53,30 @@ describe('JMAPClient session discovery', () => {
         'http://127.0.0.1:8080/.well-known/jmap',
       ]);
       expect(fetchMock.mock.calls.every(([, init]) => init?.method !== 'POST')).toBe(true);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('does not retry /.well-known/jmap when the direct session endpoint answers 401', async () => {
+    const client = new JMAPClient('http://127.0.0.1:8080', 'token', 'account-401');
+    const fetchMock = vi.fn(async (url: string | URL) => {
+      if (String(url).endsWith('/jmap/session')) {
+        return new Response('', { status: 401 });
+      }
+      return new Response('unexpected request', { status: 500 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    try {
+      const failure = await client.getSession().catch((caught: unknown) => caught);
+
+      expect(failure).toBeInstanceOf(Error);
+      expect((failure as Error).message).toContain('401');
+      expect(isCredentialRejection(failure)).toBe(true);
+      expect(fetchMock.mock.calls.map(([url]) => String(url))).toEqual([
+        'http://127.0.0.1:8080/jmap/session',
+      ]);
     } finally {
       vi.unstubAllGlobals();
     }

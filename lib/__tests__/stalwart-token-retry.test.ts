@@ -21,9 +21,13 @@ const mocks = vi.hoisted(() => ({
   store: { token: null as StoredTokenRecord | null },
   sessionCalls: [] as string[],
   identityCalls: [] as string[],
+  sendEmailCalls: [] as string[],
+  createAndSendEmailCalls: [] as string[],
   session: (_accessToken: string): Promise<unknown> => Promise.resolve(undefined),
   identities: (_accessToken: string): Promise<Array<{ id: string; email: string }>> =>
     Promise.resolve([]),
+  sendEmail: (_accessToken: string): Promise<string> => Promise.resolve('submission-1'),
+  createAndSendEmail: (_accessToken: string): Promise<string> => Promise.resolve('email-1'),
 }));
 
 vi.mock('@/lib/oauth-discovery', () => ({
@@ -77,6 +81,37 @@ vi.mock('@/providers/stalwart-jmap/jmap-client', () => ({
     async getIdentities() {
       mocks.identityCalls.push(this.accessToken);
       return mocks.identities(this.accessToken);
+    }
+
+    async getMailboxes() {
+      return [
+        { id: 'drafts-1', role: 'drafts' },
+        { id: 'sent-1', role: 'sent' },
+      ];
+    }
+
+    async getEmailSubmission() {
+      return {
+        id: 'sub-1',
+        emailId: 'email-1',
+        identityId: 'identity-1',
+        sendAt: '2026-12-20T10:00:00Z',
+        undoStatus: 'pending',
+      };
+    }
+
+    async cancelEmailSubmission() {}
+
+    async setEmailFlags() {}
+
+    async sendEmail() {
+      mocks.sendEmailCalls.push(this.accessToken);
+      return mocks.sendEmail(this.accessToken);
+    }
+
+    async createAndSendEmail() {
+      mocks.createAndSendEmailCalls.push(this.accessToken);
+      return mocks.createAndSendEmail(this.accessToken);
     }
   },
 }));
@@ -161,8 +196,12 @@ describe('StalwartJMAPProvider token recovery', () => {
     mocks.store.token = { ...STALE_TOKEN };
     mocks.sessionCalls.length = 0;
     mocks.identityCalls.length = 0;
+    mocks.sendEmailCalls.length = 0;
+    mocks.createAndSendEmailCalls.length = 0;
     mocks.session = () => Promise.resolve(SESSION);
     mocks.identities = async () => [];
+    mocks.sendEmail = async () => 'submission-1';
+    mocks.createAndSendEmail = async () => 'email-1';
   });
 
   afterEach(() => {
@@ -178,7 +217,7 @@ describe('StalwartJMAPProvider token recovery', () => {
     });
     mocks.identities = async (accessToken) => {
       if (accessToken === 'stale-token') {
-        throw new Error('JMAP request failed: 401');
+        throw Object.assign(new Error('JMAP request failed: 401'), { status: 401 });
       }
       return [{ id: 'identity-1', email: 'alias@example.test' }];
     };
@@ -200,7 +239,7 @@ describe('StalwartJMAPProvider token recovery', () => {
     });
     mocks.session = async (accessToken) => {
       if (accessToken === 'stale-token') {
-        throw new Error('JMAP request failed: 403');
+        throw Object.assign(new Error('JMAP request failed: 403'), { status: 403 });
       }
       return SESSION;
     };
@@ -220,7 +259,7 @@ describe('StalwartJMAPProvider token recovery', () => {
       expires_in: 3600,
     });
     mocks.identities = async () => {
-      throw new Error('JMAP request failed: 401');
+      throw Object.assign(new Error('JMAP request failed: 401'), { status: 401 });
     };
     const StalwartJMAPProvider = await loadProvider();
     const { OAuthReauthorizationRequiredError } = await import('@/lib/oauth-errors');
@@ -236,7 +275,7 @@ describe('StalwartJMAPProvider token recovery', () => {
   it('reports reauthorization when the refresh token is refused for good', async () => {
     tokenEndpointReturns(400, { error: 'invalid_grant' });
     mocks.identities = async () => {
-      throw new Error('JMAP request failed: 401');
+      throw Object.assign(new Error('JMAP request failed: 401'), { status: 401 });
     };
     const StalwartJMAPProvider = await loadProvider();
     const { OAuthReauthorizationRequiredError } = await import('@/lib/oauth-errors');
@@ -247,6 +286,52 @@ describe('StalwartJMAPProvider token recovery', () => {
 
     expect(failure).toBeInstanceOf(OAuthReauthorizationRequiredError);
     expect(mocks.identityCalls).toHaveLength(1);
+  });
+
+  it('refreshes the token and retries when an immediate send is rejected with 401', async () => {
+    tokenEndpointReturns(200, {
+      access_token: 'fresh-token',
+      refresh_token: 'refresh-2',
+      expires_in: 3600,
+    });
+    mocks.sendEmail = async (accessToken) => {
+      if (accessToken === 'stale-token') {
+        throw Object.assign(new Error('JMAP request failed: 401'), { status: 401 });
+      }
+      return 'submission-2';
+    };
+    const StalwartJMAPProvider = await loadProvider();
+
+    await expect(
+      new StalwartJMAPProvider().sendScheduledSubmissionNow('user@example.test', 'sub-1')
+    ).resolves.toBe('email-1');
+    expect(mocks.sendEmailCalls).toEqual(['stale-token', 'fresh-token']);
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('refreshes the token and retries when an email send is rejected with 401', async () => {
+    tokenEndpointReturns(200, {
+      access_token: 'fresh-token',
+      refresh_token: 'refresh-2',
+      expires_in: 3600,
+    });
+    mocks.createAndSendEmail = async (accessToken) => {
+      if (accessToken === 'stale-token') {
+        throw Object.assign(new Error('JMAP request failed: 401'), { status: 401 });
+      }
+      return 'email-9';
+    };
+    const StalwartJMAPProvider = await loadProvider();
+
+    await expect(
+      new StalwartJMAPProvider().sendMessage('user@example.test', {
+        to: ['recipient@example.test'],
+        subject: 'Hello',
+        html: '<p>Body</p>',
+      })
+    ).resolves.toEqual({ messageId: 'email-9' });
+    expect(mocks.createAndSendEmailCalls).toEqual(['stale-token', 'fresh-token']);
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
   });
 
   it('leaves a server failure untouched instead of ending the session', async () => {

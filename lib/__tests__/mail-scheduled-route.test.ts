@@ -27,6 +27,7 @@ vi.mock('@/lib/logger', () => ({
 import { GET, POST } from '@/app/api/mail/scheduled/route';
 import { POST as cancelScheduled } from '@/app/api/mail/scheduled/[id]/cancel/route';
 import { POST as sendScheduledNow } from '@/app/api/mail/scheduled/[id]/send-now/route';
+import { ScheduledSendRecoveryError, SendUnknownError } from '@/providers/mail-provider';
 
 const provider = {
   getDelayedSendCapability: vi.fn(),
@@ -231,6 +232,42 @@ describe('scheduled mail routes', () => {
     expect(await response.json()).toEqual({
       error: 'Scheduled message is no longer pending',
       code: 'submission_conflict',
+    });
+  });
+
+  it('reports an unknown send outcome from send-now as 502', async () => {
+    provider.sendScheduledSubmissionNow.mockRejectedValue(
+      new SendUnknownError('connection dropped after submission')
+    );
+
+    const response = await sendScheduledNow(
+      new NextRequest('https://app.example.test/api/mail/scheduled/sub-1/send-now', {
+        method: 'POST',
+      }),
+      { params: Promise.resolve({ id: 'sub-1' }) }
+    );
+
+    expect(response.status).toBe(502);
+    expect(await response.json()).toEqual({
+      error: 'Send outcome is unknown; check Sent before retrying',
+      code: 'send_outcome_unknown',
+    });
+  });
+
+  it('tells the user where to find the message after recovering it to Drafts', async () => {
+    provider.sendScheduledSubmissionNow.mockRejectedValue(new ScheduledSendRecoveryError(true));
+
+    const response = await sendScheduledNow(
+      new Request('https://app.example.test/api/mail/scheduled/sub-1/send-now', {
+        method: 'POST',
+      }),
+      { params: Promise.resolve({ id: 'sub-1' }) }
+    );
+
+    expect(response.status).toBe(502);
+    expect(await response.json()).toEqual({
+      error: 'Scheduled send canceled. The message is in Drafts.',
+      code: 'scheduled_send_canceled',
     });
   });
 

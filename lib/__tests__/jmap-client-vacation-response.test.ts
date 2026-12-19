@@ -65,6 +65,7 @@ describe('JMAPClient getVacationResponse', () => {
     );
     expect(response).toEqual({
       id: 'singleton',
+      state: 'state-1',
       isEnabled: true,
       fromDate: '2026-12-20T00:00:00Z',
       toDate: '2026-12-31T23:59:00Z',
@@ -84,6 +85,7 @@ describe('JMAPClient getVacationResponse', () => {
 
     await expect(client.getVacationResponse('account-1')).resolves.toEqual({
       id: 'singleton',
+      state: 's',
       isEnabled: false,
       fromDate: null,
       toDate: null,

@@ -32,7 +32,6 @@ type ActiveScriptRef = { id: string; name: string | null };
 
 type SieveSnapshot = {
   activeScript: ActiveScriptRef | null;
-  state?: string;
 };
 
 function isVacationOwnScript(script: { id: string; name: string | null }): boolean {
@@ -45,13 +44,10 @@ async function readSieveSnapshot(
 ): Promise<SieveSnapshot | null> {
   try {
     let scripts;
-    let state: string | undefined;
     if (typeof provider.getSieveScriptsWithState === 'function') {
-      const listed = await provider.getSieveScriptsWithState(accountId, {
-        includeContent: false,
-      });
-      scripts = listed.scripts;
-      state = listed.state;
+      scripts = (
+        await provider.getSieveScriptsWithState(accountId, { includeContent: false })
+      ).scripts;
     } else if (typeof provider.getSieveScripts === 'function') {
       scripts = await provider.getSieveScripts(accountId, { includeContent: false });
     } else {
@@ -62,7 +58,6 @@ async function readSieveSnapshot(
     );
     return {
       activeScript: active ? { id: active.id, name: active.name ?? null } : null,
-      state,
     };
   } catch (error) {
     if (error instanceof UnsupportedCapabilityError) {
@@ -153,7 +148,11 @@ export async function POST(request: NextRequest) {
       );
     }
     const { confirmSwitchActiveScriptId: _confirmSwitchActiveScriptId, ...updates } = data;
-    const state = sieveSnapshot?.state;
+    const currentVacation =
+      typeof provider.getVacationResponse === 'function'
+        ? await provider.getVacationResponse(session.accountId)
+        : undefined;
+    const state = currentVacation?.state;
     try {
       if (state !== undefined) {
         await provider.setVacationResponse(session.accountId, updates, {
@@ -164,22 +163,9 @@ export async function POST(request: NextRequest) {
       }
     } catch (error) {
       if (error instanceof SieveStateMismatchError) {
-        const latest = await readSieveSnapshot(session.accountId, provider).catch(
-          () => null
-        );
-        if (latest?.activeScript) {
-          return NextResponse.json(
-            {
-              error: 'Another Sieve script is active',
-              code: 'active_script_conflict',
-              activeScript: latest.activeScript,
-            },
-            { status: 409 }
-          );
-        }
         return NextResponse.json(
           {
-            error: 'Sieve script state changed. Reload and try again.',
+            error: 'Auto-reply settings changed. Reload and try again.',
             code: 'state_mismatch',
           },
           { status: 409 }

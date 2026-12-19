@@ -86,7 +86,7 @@ describe('OAuthJMAPClient.handleJMAPRequest', () => {
     tokenEndpointReturns(200, { access_token: 'new-token', refresh_token: 'refresh-2', expires_in: 3600 });
     const requestFn = vi
       .fn()
-      .mockRejectedValueOnce(new Error('JMAP discovery failed: 401 Unauthorized'))
+      .mockRejectedValueOnce(Object.assign(new Error('JMAP discovery failed: 401 Unauthorized'), { status: 401 }))
       .mockResolvedValueOnce('ok');
 
     await expect(makeClient('account-retry').handleJMAPRequest(requestFn)).resolves.toBe('ok');
@@ -97,7 +97,7 @@ describe('OAuthJMAPClient.handleJMAPRequest', () => {
 
   it('reports reauthorization when the refresh token is refused for good', async () => {
     tokenEndpointReturns(400, { error: 'invalid_grant' });
-    const requestFn = vi.fn().mockRejectedValue(new Error('JMAP discovery failed: 401 Unauthorized'));
+    const requestFn = vi.fn().mockRejectedValue(Object.assign(new Error('JMAP discovery failed: 401 Unauthorized'), { status: 401 }));
 
     await expect(makeClient('account-terminal').handleJMAPRequest(requestFn)).rejects.toBeInstanceOf(
       OAuthReauthorizationRequiredError
@@ -107,7 +107,7 @@ describe('OAuthJMAPClient.handleJMAPRequest', () => {
 
   it('reports reauthorization when the refreshed token is rejected too', async () => {
     tokenEndpointReturns(200, { access_token: 'new-token', refresh_token: 'refresh-2', expires_in: 3600 });
-    const requestFn = vi.fn().mockRejectedValue(new Error('JMAP discovery failed: 401 Unauthorized'));
+    const requestFn = vi.fn().mockRejectedValue(Object.assign(new Error('JMAP discovery failed: 401 Unauthorized'), { status: 401 }));
 
     await expect(makeClient('account-still-rejected').handleJMAPRequest(requestFn)).rejects.toBeInstanceOf(
       OAuthReauthorizationRequiredError
@@ -117,7 +117,7 @@ describe('OAuthJMAPClient.handleJMAPRequest', () => {
 
   it('reports reauthorization when the account holds no refresh token', async () => {
     mocks.getToken.mockResolvedValue({ ...STALE_TOKEN, refreshToken: undefined });
-    const requestFn = vi.fn().mockRejectedValue(new Error('JMAP discovery failed: 401 Unauthorized'));
+    const requestFn = vi.fn().mockRejectedValue(Object.assign(new Error('JMAP discovery failed: 401 Unauthorized'), { status: 401 }));
 
     await expect(makeClient('account-no-refresh').handleJMAPRequest(requestFn)).rejects.toBeInstanceOf(
       OAuthReauthorizationRequiredError
@@ -128,7 +128,7 @@ describe('OAuthJMAPClient.handleJMAPRequest', () => {
     globalThis.fetch = vi.fn(async () => {
       throw new TypeError('fetch failed');
     }) as unknown as typeof fetch;
-    const requestFn = vi.fn().mockRejectedValue(new Error('JMAP discovery failed: 401 Unauthorized'));
+    const requestFn = vi.fn().mockRejectedValue(Object.assign(new Error('JMAP discovery failed: 401 Unauthorized'), { status: 401 }));
 
     const failure = await makeClient('account-network')
       .handleJMAPRequest(requestFn)
@@ -136,6 +136,15 @@ describe('OAuthJMAPClient.handleJMAPRequest', () => {
 
     expect(failure).toBeInstanceOf(TypeError);
     expect(failure).not.toBeInstanceOf(OAuthReauthorizationRequiredError);
+  });
+
+  it('does not refresh when malformed JSON mentions Unauthorized', async () => {
+    const failure = new SyntaxError('Unexpected token U in JSON at position 0: Unauthorized');
+    const requestFn = vi.fn().mockRejectedValue(failure);
+
+    await expect(makeClient('account-malformed').handleJMAPRequest(requestFn)).rejects.toBe(failure);
+    expect(requestFn).toHaveBeenCalledTimes(1);
+    expect(mocks.saveRefreshedToken).not.toHaveBeenCalled();
   });
 
   it('leaves a server error untouched and does not refresh', async () => {

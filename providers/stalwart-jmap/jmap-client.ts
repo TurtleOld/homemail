@@ -1,9 +1,11 @@
 import { logger } from '@/lib/logger';
 import { resolveActualAccountId } from '@/lib/jmap-account-id';
+import { isHttpCredentialRejection } from '@/lib/oauth-errors';
 import type { JMAPFilter } from '@/lib/filter-to-jmap';
 import type { VacationResponse, VacationResponseUpdate } from '@/lib/types';
 import {
   DelayedSendError,
+  ScheduledSendRecoveryError,
   SendRejectedError,
   SendUnknownError,
   SieveStateMismatchError,
@@ -22,8 +24,10 @@ import {
   type JmapSubmissionCapabilities,
   type NegotiatedJmapCapabilities,
 } from './jmap-capabilities';
+import { EVENT_SOURCE_PING_SECONDS, isEventStreamContentType } from './jmap-event-source';
 
 export { UnsupportedCapabilityError } from './jmap-capabilities';
+export { EVENT_SOURCE_PING_SECONDS as DEFAULT_EVENT_SOURCE_PING_SECONDS } from './jmap-event-source';
 
 const DEFAULT_EMAIL_PROPERTIES = [
   'id',
@@ -64,7 +68,7 @@ export class UnsupportedFilterError extends Error {
 const JMAP_REQUEST_TIMEOUT_MS = 30_000;
 const MAX_TRUSTED_REDIRECTS = 5;
 export const SSE_OPEN_TIMEOUT_MS = 10_000;
-const DEFAULT_EVENT_SOURCE_PING_SECONDS = 10;
+export const MAX_SCHEDULED_SUBMISSION_PAGES = 20;
 
 /** Raised when a session or redirect names an origin outside the trusted set. */
 export class UntrustedOriginError extends Error {
@@ -100,7 +104,7 @@ export function expandEventSourceUrl(
   const variables: Record<string, string> = {
     types: (options.types ?? ['Email', 'EmailDelivery', 'Mailbox']).join(','),
     closeafter: options.closeafter ?? 'no',
-    ping: String(options.ping ?? DEFAULT_EVENT_SOURCE_PING_SECONDS),
+    ping: String(options.ping ?? EVENT_SOURCE_PING_SECONDS),
   };
 
   return template.replace(/\{(\w+)\}|%7B(\w+)%7D/gi, (match, plain: string, encoded: string) => {
@@ -813,14 +817,13 @@ export class JMAPClient {
 
     let response: Response;
     try {
-      response = await fetch(url, {
+      response = await this.fetchWithTrustedRedirects(url, 'eventSourceUrl', {
         method: 'GET',
         headers: {
           Accept: 'text/event-stream',
           'Cache-Control': 'no-cache',
           Authorization: this.authHeader,
         },
-        redirect: 'manual',
         signal: controller.signal,
       });
     } catch (error) {
@@ -833,7 +836,17 @@ export class JMAPClient {
     }
 
     if (!response.ok) {
-      throw new Error(describeHttpFailure('Event source failed', response));
+      await response.body?.cancel().catch(() => {});
+      throw Object.assign(new Error(describeHttpFailure('Event source failed', response)), {
+        status: response.status,
+      });
+    }
+    const contentType = response.headers?.get?.('content-type') ?? '';
+    if (!isEventStreamContentType(contentType)) {
+      await response.body?.cancel().catch(() => {});
+      throw new Error(
+        `Event source returned unexpected Content-Type: ${contentType || 'missing'}`
+      );
     }
     return response;
   }
@@ -864,11 +877,18 @@ export class JMAPClient {
     }
 
     const directSessionUrl = `${this.baseUrl}/jmap/session`;
+    let credentialFailure: Error | null = null;
 
     try {
       const directRes = await this.fetchSessionDocument(directSessionUrl, 'direct session');
 
-      if (directRes.ok) {
+      if (directRes.status === 401 || directRes.status === 403) {
+        await directRes.body?.cancel().catch(() => {});
+        credentialFailure = Object.assign(
+          new Error(describeHttpFailure('JMAP session failed', directRes)),
+          { status: directRes.status }
+        );
+      } else if (directRes.ok) {
         const directSession = this.bindSessionUrls((await directRes.json()) as JMAPSession);
         if (directSession.accounts && Object.keys(directSession.accounts).length > 0) {
           sessionCache.set(cacheKey, {
@@ -878,12 +898,12 @@ export class JMAPClient {
           });
           return directSession;
         }
+      } else {
+        const directErrorText = await directRes.text().catch(() => '');
+        logger.warn(
+          `[JMAPClient] Direct session endpoint failed: ${directRes.status} ${directRes.statusText}, response: ${directErrorText.substring(0, 200)}`
+        );
       }
-
-      const directErrorText = await directRes.text().catch(() => '');
-      logger.warn(
-        `[JMAPClient] Direct session endpoint failed: ${directRes.status} ${directRes.statusText}, response: ${directErrorText.substring(0, 200)}`
-      );
     } catch (error) {
       if (error instanceof UntrustedOriginError) {
         throw error;
@@ -903,6 +923,10 @@ export class JMAPClient {
       }
     }
 
+    if (credentialFailure) {
+      throw credentialFailure;
+    }
+
     const discoveryUrl = `${this.baseUrl}/.well-known/jmap`;
     logger.debug(`[JMAPClient] Attempting discovery at: ${discoveryUrl}`);
 
@@ -914,7 +938,11 @@ export class JMAPClient {
         logger.error(
           `[JMAPClient] Discovery failed: ${discoveryRes.status} ${discoveryRes.statusText}, response: ${errorText.substring(0, 200)}`
         );
-        throw new Error(`JMAP discovery failed: ${discoveryRes.status} ${discoveryRes.statusText}`);
+        const error = new Error(
+          `JMAP discovery failed: ${discoveryRes.status} ${discoveryRes.statusText}`
+        );
+        Object.assign(error, { status: discoveryRes.status });
+        throw error;
       }
 
       // RFC 8620 (section 2.2): the well-known endpoint answers with the
@@ -1044,7 +1072,9 @@ export class JMAPClient {
         methodCalls: methodCalls.map((m) => m[0]),
         errorBody: errorText,
       });
-      throw new Error(describeHttpFailure('JMAP request failed', response));
+      const error = new Error(describeHttpFailure('JMAP request failed', response));
+      Object.assign(error, { status: response.status });
+      throw error;
     }
 
     const jsonResponse = await response.json();
@@ -1265,6 +1295,7 @@ export class JMAPClient {
     notDestroyed?: Record<string, any>;
   }> {
     const targetAccountId = accountId || this.accountId;
+    await this.requireCapability(JMAP_SUBMISSION_CAPABILITY, targetAccountId);
 
     const existingIdentities = await this.getIdentities(targetAccountId);
     const existingByEmail = new Map(
@@ -1280,8 +1311,11 @@ export class JMAPClient {
       if (existing) {
         // Identity email is immutable: RFC 8621 only allows updating name
         // (and signature/replyTo/bcc/textSignature), and Stalwart rejects an
-        // email in the update object.
-        update[existing.id] = { name: identity.name };
+        // email in the update object. Unchanged names are left out so the
+        // server is not asked to rewrite every identity on each sync.
+        if (existing.name !== identity.name) {
+          update[existing.id] = { name: identity.name };
+        }
       } else {
         const tempId = `temp-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
         create[tempId] = { email: identity.email, name: identity.name };
@@ -1713,15 +1747,27 @@ export class JMAPClient {
     throwIfEmailsRejected(setResponse[1], 'notUpdated');
   }
 
+  /**
+   * Applies Email/set patches in batches within the account's limit.
+   *
+   * Args:
+   *   updates: Email id to patch mappings.
+   *   accountId: Account that owns the emails.
+   *   options: Whether a deleted message may be skipped during cleanup.
+   *
+   * Raises:
+   *   Error: The server rejected one or more updates.
+   */
   async bulkSetEmails(
     updates: Record<string, Record<string, unknown>>,
-    accountId?: string
+    accountId?: string,
+    options: { ignoreNotFound?: boolean } = {}
   ): Promise<void> {
     const targetAccountId = accountId || this.accountId;
     const entries = Object.entries(updates);
     if (entries.length === 0) return;
     const batchSize = await this.maxObjectsInSet();
-    const rejectedUpdates: Record<string, unknown> = {};
+    const rejections: Record<string, unknown> = {};
 
     for (let i = 0; i < entries.length; i += batchSize) {
       const response = await this.request([
@@ -1740,14 +1786,22 @@ export class JMAPClient {
         throw new Error('Invalid email set response');
       }
 
-      const notUpdated = (setResponse[1] as { notUpdated?: Record<string, unknown> } | undefined)
-        ?.notUpdated;
+      const notUpdated = (setResponse[1] as {
+        notUpdated?: Record<string, { type?: string } | undefined>;
+      })?.notUpdated;
       if (notUpdated) {
-        Object.assign(rejectedUpdates, notUpdated);
+        for (const [id, failure] of Object.entries(notUpdated)) {
+          // A message deleted between the query and this batch has nothing left
+          // to update; keep processing the remaining batches for the rest.
+          if (options.ignoreNotFound && failure?.type === 'notFound') continue;
+          rejections[id] = failure;
+        }
       }
     }
 
-    throwIfEmailsRejected({ notUpdated: rejectedUpdates }, 'notUpdated');
+    if (Object.keys(rejections).length > 0) {
+      throwIfEmailsRejected({ notUpdated: rejections }, 'notUpdated');
+    }
   }
 
   async destroyEmails(emailIds: string[], accountId?: string): Promise<void> {
@@ -1894,7 +1948,10 @@ export class JMAPClient {
         url: resolvedUploadUrl,
         errorText,
       });
-      throw new Error(`${describeHttpFailure('Blob upload failed', response)} - ${errorText}`);
+      throw Object.assign(
+        new Error(`${describeHttpFailure('Blob upload failed', response)} - ${errorText}`),
+        { status: response.status }
+      );
     }
 
     const uploadData = await response.json();
@@ -2012,6 +2069,11 @@ export class JMAPClient {
         ['urn:ietf:params:jmap:core', 'urn:ietf:params:jmap:mail', 'urn:ietf:params:jmap:submission']
       );
     } catch (error) {
+      // A rejected credential proves the submission was never accepted, and the
+      // OAuth retry wrapper has to see it instead of an unknown outcome.
+      if (isHttpCredentialRejection(error)) {
+        throw error;
+      }
       // The request may have been accepted before the connection broke.
       throw new SendUnknownError('Email submission result is unknown', { cause: error });
     }
@@ -2139,6 +2201,9 @@ export class JMAPClient {
         ['urn:ietf:params:jmap:core', 'urn:ietf:params:jmap:mail', 'urn:ietf:params:jmap:submission']
       );
     } catch (error) {
+      if (isHttpCredentialRejection(error)) {
+        throw error;
+      }
       // A transport failure carries no structured rejection code; its text
       // must never turn it into a confirmed FUTURERELEASE rejection.
       throw new SendUnknownError('Email submission result is unknown', { cause: error });
@@ -2307,11 +2372,12 @@ export class JMAPClient {
     if (res[0] !== 'VacationResponse/get') {
       throw new Error('Invalid VacationResponse/get response');
     }
-    const data = res[1] as { list?: Array<Partial<VacationResponse>> };
+    const data = res[1] as { state?: string; list?: Array<Partial<VacationResponse>> };
     const list = data.list || [];
     const item = list.find((entry) => entry.id === 'singleton') ?? list[0];
     return {
       id: typeof item?.id === 'string' && item.id ? item.id : 'singleton',
+      ...(typeof data.state === 'string' ? { state: data.state } : {}),
       isEnabled: item?.isEnabled === true,
       fromDate: typeof item?.fromDate === 'string' ? item.fromDate : null,
       toDate: typeof item?.toDate === 'string' ? item.toDate : null,
@@ -2327,11 +2393,11 @@ export class JMAPClient {
    * Args:
    *   accountId: Account whose auto-reply state is written.
    *   updates: Properties to change; omitted properties stay untouched.
-   *   options: Optional conditional write guard for the Sieve script state.
+   *   options: Optional conditional write guard from VacationResponse/get.
    *
    * Raises:
    *   SieveStateMismatchError: The server rejected the update because the
-   *     Sieve script state changed.
+   *     VacationResponse state changed.
    *   Error: The server rejected the update.
    */
   async setVacationResponse(
@@ -2499,12 +2565,18 @@ export class JMAPClient {
 
     const queryIds: string[] = [];
     const pageSize = 100;
-    for (let position = 0; ; position += pageSize) {
+    for (let page = 0; page < MAX_SCHEDULED_SUBMISSION_PAGES; page += 1) {
+      const position = page * pageSize;
       const queryResponse = await this.requestWithUsing(
         [
           [
             'EmailSubmission/query',
-            { accountId: targetAccountId, position, limit: pageSize },
+            {
+              accountId: targetAccountId,
+              position,
+              limit: pageSize,
+              sort: [{ property: 'sentAt', isAscending: false }],
+            },
             '0',
           ],
         ],
@@ -2644,32 +2716,45 @@ export class JMAPClient {
   /**
    * Cancels a pending EmailSubmission, removing it from the server queue.
    *
+   * When `moveToMailboxId` is given, the message move rides on the same
+   * EmailSubmission/set call through `onSuccessUpdateEmail`. If that move
+   * fails after cancellation, retry only the mailbox update.
+   *
    * Args:
    *   submissionId: Id of the submission to cancel.
    *   accountId: Account owning the submission.
+   *   options: Optional message id and destination mailbox for the implicit
+   *     Email/set update tied to the cancellation.
    *
    * Raises:
-   *   Error: The server refused the cancellation, for example because the
-   *     message has already left the queue.
+   *   Error: The server refused cancellation, for example because the message
+   *     has already left the queue.
+   *   ScheduledSendRecoveryError: Cancellation succeeded but the implicit
+   *     mailbox update failed, with the result of the recovery attempt.
    */
-  async cancelEmailSubmission(submissionId: string, accountId?: string): Promise<void> {
+  async cancelEmailSubmission(
+    submissionId: string,
+    accountId?: string,
+    options?: { emailId: string; moveToMailboxId: string }
+  ): Promise<void> {
     const targetAccountId = accountId || this.accountId;
     await this.requireCapability(JMAP_SUBMISSION_CAPABILITY, targetAccountId);
+    const setArguments: Record<string, any> = {
+      accountId: targetAccountId,
+      update: { [submissionId]: { undoStatus: 'canceled' } },
+    };
+    const mailboxIds = options && { [options.moveToMailboxId]: true };
+    if (mailboxIds) {
+      setArguments.onSuccessUpdateEmail = { [submissionId]: { mailboxIds, keywords: { $draft: true } } };
+    }
     const response = await this.requestWithUsing(
-      [
-        [
-          'EmailSubmission/set',
-          {
-            accountId: targetAccountId,
-            update: { [submissionId]: { undoStatus: 'canceled' } },
-          },
-          '0',
-        ],
-      ],
+      [['EmailSubmission/set', setArguments, '0']],
       ['urn:ietf:params:jmap:core', 'urn:ietf:params:jmap:mail', 'urn:ietf:params:jmap:submission'],
     );
-    throwIfMethodError(response);
-    const result = response.methodResponses[0];
+    const [result, ...laterResponses] = response.methodResponses;
+    if (result?.[0] === 'error') {
+      throwIfMethodError({ ...response, methodResponses: [result] });
+    }
     if (!result || result[0] !== 'EmailSubmission/set') {
       throw new Error('Invalid EmailSubmission/set response');
     }
@@ -2684,6 +2769,31 @@ export class JMAPClient {
         error.name = 'CannotUnsendError';
       }
       throw error;
+    }
+    if (options && mailboxIds) {
+      if (!data.updated || !Object.hasOwn(data.updated, submissionId)) {
+        throw new Error('EmailSubmission/set did not confirm cancellation');
+      }
+      const emailSetResponse = laterResponses.find(([method]) => method === 'Email/set');
+      const updateFailure = findSubmissionEmailUpdateFailure(
+        laterResponses,
+        options.emailId
+      );
+      if (emailSetResponse && !updateFailure) return;
+
+      const moveError = new Error(updateFailure ?? 'Missing implicit Email/set response');
+      try {
+        await this.setEmailFlags(options.emailId, {
+          accountId: targetAccountId,
+          mailboxIds,
+          'keywords/$draft': true,
+        });
+      } catch (recoveryError) {
+        throw new ScheduledSendRecoveryError(false, {
+          cause: new AggregateError([moveError, recoveryError]),
+        });
+      }
+      throw new ScheduledSendRecoveryError(true, { cause: moveError });
     }
   }
 

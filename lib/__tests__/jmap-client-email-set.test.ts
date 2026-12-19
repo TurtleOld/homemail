@@ -156,6 +156,109 @@ describe('JMAPClient Email/set notDestroyed handling', () => {
 });
 
 describe('JMAPClient Email/set batching', () => {
+  it('reports notFound by default for bulk email updates', async () => {
+    const client = clientWithMockedRequest([
+      'Email/set',
+      { notUpdated: { 'message-1': { type: 'notFound' } } },
+      '0',
+    ]);
+
+    await expect(
+      client.bulkSetEmails({ 'message-1': { mailboxIds: { 'junk-1': true } } })
+    ).rejects.toMatchObject({ code: 'notFound' });
+  });
+
+  it('continues later bulkSetEmails batches after a notFound when explicitly ignored', async () => {
+    const client = clientWithMockedRequest(['Email/set', { updated: {} }, '0'], 2);
+    const request = (client as unknown as {
+      request: {
+        mockClear: () => void;
+        mockImplementation: (
+          fn: (methodCalls: Array<[string, Record<string, any>, string]>) => Promise<unknown>
+        ) => void;
+        mock: { calls: Array<[Array<[string, Record<string, any>, string]>]> };
+      };
+    }).request;
+    request.mockImplementation(async (methodCalls) => {
+      const ids = Object.keys(methodCalls[0]?.[1]?.update ?? {});
+      return {
+        methodResponses: [
+          [
+            'Email/set',
+            ids.includes('message-1')
+              ? {
+                  updated: { 'message-2': null },
+                  notUpdated: { 'message-1': { type: 'notFound' } },
+                }
+              : { updated: Object.fromEntries(ids.map((id) => [id, null])) },
+            '0',
+          ],
+        ],
+      };
+    });
+
+    await expect(
+      client.bulkSetEmails({
+        'message-1': { 'keywords/$label_work': null },
+        'message-2': { 'keywords/$label_work': null },
+        'message-3': { 'keywords/$label_work': null },
+      }, undefined, { ignoreNotFound: true })
+    ).resolves.toBeUndefined();
+
+    expect(request.mock.calls.map(([calls]) => Object.keys(calls[0][1].update))).toEqual([
+      ['message-1', 'message-2'],
+      ['message-3'],
+    ]);
+  });
+
+  it('runs every bulkSetEmails batch before reporting a non-notFound rejection', async () => {
+    const client = clientWithMockedRequest(['Email/set', { updated: {} }, '0'], 2);
+    const request = (client as unknown as {
+      request: {
+        mockClear: () => void;
+        mockImplementation: (
+          fn: (methodCalls: Array<[string, Record<string, any>, string]>) => Promise<unknown>
+        ) => void;
+        mock: { calls: Array<[Array<[string, Record<string, any>, string]>]> };
+      };
+    }).request;
+    request.mockImplementation(async (methodCalls) => {
+      const ids = Object.keys(methodCalls[0]?.[1]?.update ?? {});
+      return {
+        methodResponses: [
+          [
+            'Email/set',
+            {
+              updated: {},
+              notUpdated: ids.includes('message-1')
+                ? { 'message-1': { type: 'forbidden' } }
+                : { 'message-3': { type: 'forbidden' } },
+            },
+            '0',
+          ],
+        ],
+      };
+    });
+
+    const failure = await client
+      .bulkSetEmails({
+        'message-1': { 'keywords/$label_work': null },
+        'message-2': { 'keywords/$label_work': null },
+        'message-3': { 'keywords/$label_work': null },
+      })
+      .catch((caught: unknown) => caught);
+
+    expect(failure).toBeInstanceOf(Error);
+    expect((failure as { notUpdated?: Record<string, unknown> }).notUpdated).toEqual({
+      'message-1': { type: 'forbidden' },
+      'message-3': { type: 'forbidden' },
+    });
+    expect(request.mock.calls.map(([calls]) => Object.keys(calls[0][1].update))).toEqual([
+      ['message-1', 'message-2'],
+      ['message-3'],
+    ]);
+  });
+
   it('splits updates and destroys by the session maxObjectsInSet', async () => {
     const client = clientWithMockedRequest(['Email/set', { updated: {}, destroyed: [] }, '0'], 2);
     const request = (client as unknown as {
