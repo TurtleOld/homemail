@@ -6,6 +6,7 @@ import type { Contact, ContactGroup } from '@/lib/types';
 import { User, Mail, Users } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { Input } from '@/components/ui/input';
+import { useTranslations } from 'next-intl';
 
 interface ContactAutocompleteProps {
   value: string;
@@ -83,6 +84,7 @@ export function ContactAutocomplete({
   className,
   multiple = false,
 }: ContactAutocompleteProps) {
+  const t = useTranslations('contactAutocomplete');
   const [isOpen, setIsOpen] = useState(false);
   const [highlightedIndex, setHighlightedIndex] = useState(-1);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -180,45 +182,6 @@ export function ContactAutocomplete({
     !isLoading &&
     !(isGroupQuery && isContactsLoading);
 
-  const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (!isOpen || displayContacts.length === 0) {
-      if (e.key === 'ArrowDown' && token.length > 0) {
-        setIsOpen(true);
-      }
-      return;
-    }
-
-    switch (e.key) {
-      case 'ArrowDown':
-        e.preventDefault();
-        setHighlightedIndex((prev) => (prev < displayContacts.length - 1 ? prev + 1 : prev));
-        break;
-      case 'ArrowUp':
-        e.preventDefault();
-        setHighlightedIndex((prev) => (prev > 0 ? prev - 1 : -1));
-        break;
-      case 'Enter':
-        e.preventDefault();
-        if (highlightedIndex >= 0 && highlightedIndex < displayContacts.length) {
-          handleSelect(displayContacts[highlightedIndex]!);
-        }
-        break;
-      case 'Escape':
-        setIsOpen(false);
-        setHighlightedIndex(-1);
-        break;
-    }
-  };
-
-  useEffect(() => {
-    if (highlightedIndex >= 0 && listRef.current) {
-      const item = listRef.current.children[highlightedIndex] as HTMLElement | undefined;
-      if (item) {
-        item.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
-      }
-    }
-  }, [highlightedIndex]);
-
   const handleGroupSelect = useCallback((group: ContactGroup) => {
     const members = allContacts.filter((contact) => contact.groups?.includes(group.id));
     if (members.length === 0) {
@@ -248,6 +211,52 @@ export function ContactAutocomplete({
     inputRef.current?.focus();
   }, [value, onChange, multiple, allContacts]);
 
+  const groupOptionCount = showGroupSuggestions ? matchingGroups.length : 0;
+  const suggestionCount = groupOptionCount + displayContacts.length;
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (!isOpen || suggestionCount === 0) {
+      if (e.key === 'ArrowDown' && token.length > 0) {
+        setIsOpen(true);
+      }
+      return;
+    }
+
+    switch (e.key) {
+      case 'ArrowDown':
+        e.preventDefault();
+        setHighlightedIndex((prev) => (prev < suggestionCount - 1 ? prev + 1 : prev));
+        break;
+      case 'ArrowUp':
+        e.preventDefault();
+        setHighlightedIndex((prev) => (prev > 0 ? prev - 1 : -1));
+        break;
+      case 'Enter':
+        e.preventDefault();
+        if (highlightedIndex >= 0 && highlightedIndex < suggestionCount) {
+          if (highlightedIndex < groupOptionCount) {
+            handleGroupSelect(matchingGroups[highlightedIndex]!);
+          } else {
+            handleSelect(displayContacts[highlightedIndex - groupOptionCount]!);
+          }
+        }
+        break;
+      case 'Escape':
+        setIsOpen(false);
+        setHighlightedIndex(-1);
+        break;
+    }
+  };
+
+  useEffect(() => {
+    if (highlightedIndex >= 0 && listRef.current) {
+      const item = listRef.current.children[highlightedIndex] as HTMLElement | undefined;
+      if (item) {
+        item.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' });
+      }
+    }
+  }, [highlightedIndex]);
+
   return (
     <div ref={containerRef} className={cn('relative', className)}>
       <Input
@@ -267,7 +276,7 @@ export function ContactAutocomplete({
         >
           {isGroupQuery && showGroupSuggestions && (
             <>
-              {matchingGroups.map((group) => {
+              {matchingGroups.map((group, index) => {
                 const groupContactCount = allContacts.filter((contact) =>
                   contact.groups?.includes(group.id)
                 ).length;
@@ -276,12 +285,18 @@ export function ContactAutocomplete({
                     key={group.id}
                     type="button"
                     onClick={() => handleGroupSelect(group)}
-                    className="w-full text-left px-3 py-2 flex items-center gap-2 hover:bg-muted transition-colors"
+                    onMouseEnter={() => setHighlightedIndex(index)}
+                    className={cn(
+                      'w-full text-left px-3 py-2 flex items-center gap-2 hover:bg-muted transition-colors',
+                      highlightedIndex === index && 'bg-muted'
+                    )}
                   >
                     <Users className="h-4 w-4 text-muted-foreground" />
                     <div className="flex-1 min-w-0">
                       <div className="font-medium truncate">{group.name}</div>
-                      <div className="text-sm text-muted-foreground">{groupContactCount} контактов</div>
+                      <div className="text-sm text-muted-foreground">
+                        {t('contactsCount', { count: groupContactCount })}
+                      </div>
                     </div>
                   </button>
                 );
@@ -294,10 +309,10 @@ export function ContactAutocomplete({
               key={contact.id}
               type="button"
               onClick={() => handleSelect(contact)}
-              onMouseEnter={() => setHighlightedIndex(index)}
+              onMouseEnter={() => setHighlightedIndex(index + groupOptionCount)}
               className={cn(
                 'w-full text-left px-3 py-2 flex items-center gap-2 hover:bg-muted transition-colors',
-                highlightedIndex === index && 'bg-muted'
+                highlightedIndex === index + groupOptionCount && 'bg-muted'
               )}
             >
               <div className="flex-shrink-0">

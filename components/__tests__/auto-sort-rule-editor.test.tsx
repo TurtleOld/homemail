@@ -1,5 +1,5 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AutoSortRule } from '@/lib/types';
 import { AutoSortRuleEditor } from '../auto-sort-rule-editor';
 
@@ -19,6 +19,10 @@ const FOLDERS = [
 ];
 
 describe('AutoSortRuleEditor', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
   it('offers the delete action in the action selector', async () => {
     render(
       <AutoSortRuleEditor
@@ -30,6 +34,86 @@ describe('AutoSortRuleEditor', () => {
     );
 
     expect(await screen.findByRole('option', { name: 'delete' })).toBeInTheDocument();
+    expect(screen.queryByRole('option', { name: 'forward' })).not.toBeInTheDocument();
+  });
+
+  it('picks a label action from the server labels instead of free text', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => ({
+        ok: true,
+        json: async () => [
+          { id: 'label-1', name: 'Work', color: '#112233', createdAt: new Date(), updatedAt: new Date() },
+          { id: 'label-2', name: 'Urgent', color: '#445566', createdAt: new Date(), updatedAt: new Date() },
+        ],
+      }))
+    );
+    const onSave = vi.fn().mockResolvedValue(undefined);
+    render(
+      <AutoSortRuleEditor open onClose={vi.fn()} onSave={onSave} folders={FOLDERS} />
+    );
+
+    fireEvent.change(screen.getAllByRole('combobox')[2]!, { target: { value: 'label' } });
+    const select = screen.getAllByRole('combobox').at(-1)!;
+    await waitFor(() => expect(screen.getByRole('option', { name: 'Work' })).toBeInTheDocument());
+    fireEvent.change(select, { target: { value: 'label-2' } });
+    fireEvent.change(screen.getByPlaceholderText('namePlaceholder'), {
+      target: { value: 'Label rule' },
+    });
+    fireEvent.change(screen.getByPlaceholderText('valuePlaceholder'), {
+      target: { value: 'sender@example.test' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'save' }));
+
+    await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
+    expect(onSave.mock.calls[0]![0].actions).toEqual([
+      { type: 'label', payload: { labelIds: ['label-2'] } },
+    ]);
+  });
+
+  it('keeps unsaved edits when the folder list is refetched', () => {
+    const { rerender } = render(
+      <AutoSortRuleEditor open onClose={vi.fn()} onSave={vi.fn()} folders={FOLDERS} />
+    );
+    const nameInput = screen.getByPlaceholderText('namePlaceholder');
+    fireEvent.change(nameInput, { target: { value: 'Draft rule' } });
+
+    rerender(
+      <AutoSortRuleEditor
+        open
+        onClose={vi.fn()}
+        onSave={vi.fn()}
+        folders={[...FOLDERS]}
+      />
+    );
+
+    expect(screen.getByPlaceholderText('namePlaceholder')).toHaveValue('Draft rule');
+  });
+
+  it('keeps the dialog open when saving fails and does not reset the day input on Backspace', async () => {
+    const onClose = vi.fn();
+    const onSave = vi.fn().mockRejectedValue(new Error('save failed'));
+    render(
+      <AutoSortRuleEditor open onClose={onClose} onSave={onSave} folders={FOLDERS} />
+    );
+
+    fireEvent.change(screen.getAllByRole('combobox')[2]!, { target: { value: 'autoArchive' } });
+    const daysInput = screen.getByPlaceholderText('daysPlaceholder') as HTMLInputElement;
+    fireEvent.change(daysInput, { target: { value: '14' } });
+    expect(daysInput.value).toBe('14');
+    fireEvent.change(daysInput, { target: { value: '' } });
+    expect(daysInput.value).toBe('');
+
+    fireEvent.change(screen.getByPlaceholderText('namePlaceholder'), {
+      target: { value: 'Archive rule' },
+    });
+    fireEvent.change(screen.getByPlaceholderText('valuePlaceholder'), {
+      target: { value: 'sender@example.test' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'save' }));
+
+    await waitFor(() => expect(toastMocks.error).toHaveBeenCalledWith('save failed'));
+    expect(onClose).not.toHaveBeenCalled();
   });
 
   it('saves a tags condition with comma-separated label names as an array', async () => {

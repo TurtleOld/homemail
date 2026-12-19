@@ -8,6 +8,7 @@ import { Search, X, HelpCircle, Bookmark, BookmarkCheck, Trash2 } from 'lucide-r
 import { FilterQueryParser } from '@/lib/filter-parser';
 import type { QuickFilterType, FilterGroup, SavedFilter } from '@/lib/types';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
+import { toast } from 'sonner';
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -64,6 +65,7 @@ export function SearchBar({
   const [showSaveDialog, setShowSaveDialog] = useState(false);
   const [saveName, setSaveName] = useState('');
   const inputRef = useRef<HTMLInputElement>(null);
+  const rootRef = useRef<HTMLDivElement>(null);
   const onFilterChangeRef = useRef(onFilterChange);
   const mountedRef = useRef(false);
 
@@ -89,12 +91,18 @@ export function SearchBar({
       setShowSaveDialog(false);
       setSaveName('');
     },
+    onError: () => {
+      toast.error(t('saveError'));
+    },
   });
 
   const deleteMutation = useMutation({
     mutationFn: deleteSearchQuery,
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['saved-filters'] });
+    },
+    onError: () => {
+      toast.error(t('deleteSavedError'));
     },
   });
 
@@ -119,6 +127,28 @@ export function SearchBar({
     callback(parsed.quickFilter, parsed.filterGroup);
   }, [value]);
 
+  useEffect(() => {
+    if (!showHelp) return;
+    const handlePointerDown = (event: Event) => {
+      if (rootRef.current && !rootRef.current.contains(event.target as Node)) {
+        setShowHelp(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setShowHelp(false);
+      }
+    };
+    document.addEventListener('pointerdown', handlePointerDown);
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', handlePointerDown);
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [showHelp]);
+
   const handleChange = (newValue: string) => {
     onChange(newValue);
   };
@@ -131,7 +161,7 @@ export function SearchBar({
   };
 
   return (
-    <div className={`relative ${className || ''}`} role="search">
+    <div ref={rootRef} className={`relative ${className || ''}`} role="search">
       <div className="relative flex items-center">
         <Search className="absolute left-3 h-4 w-4 text-muted-foreground" />
         <Input
@@ -140,7 +170,9 @@ export function SearchBar({
           value={value}
           onChange={(e) => handleChange(e.target.value)}
           placeholder={placeholder ?? t('placeholder')}
-          className="h-10 rounded-lg border-border bg-background pl-10 pr-24 text-foreground shadow-none placeholder:text-muted-foreground focus-visible:ring-primary/30 focus-visible:ring-offset-0 max-md:text-sm"
+          className={`h-10 rounded-lg border-border bg-background pl-10 text-foreground shadow-none placeholder:text-muted-foreground focus-visible:ring-primary/30 focus-visible:ring-offset-0 max-md:text-sm ${
+            value ? 'pr-32' : 'pr-24'
+          }`}
           data-mail-search
           onKeyDown={(e) => {
             if (e.key === 'Escape') {
@@ -292,13 +324,6 @@ export function SearchBar({
                 <li>
                   <code>before:2026-12-31</code> - {t('help.beforeDate')}
                 </li>
-                <li>
-                  <code>filename:&quot;document.pdf&quot;</code> - {t('help.filenameField')}
-                </li>
-                <li>
-                  <code>attachment:&quot;{t('help.attachmentExampleValue')}&quot;</code> -{' '}
-                  {t('help.attachmentField')}
-                </li>
               </ul>
             </div>
             <div>
@@ -309,9 +334,6 @@ export function SearchBar({
                 </li>
                 <li>
                   <code>has:attachment after:2026-01-01</code>
-                </li>
-                <li>
-                  <code>filename:&quot;invoice&quot;</code> - {t('help.exampleInvoice')}
                 </li>
                 <li>
                   <code>body:&quot;invoice&quot;</code> - {t('help.exampleBody')}

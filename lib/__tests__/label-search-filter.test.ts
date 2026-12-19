@@ -80,4 +80,104 @@ describe('label search filters', () => {
       hasKeyword: '$label_work',
     });
   });
+
+  it('resolves each entry of a comma-separated tag list to keywords', () => {
+    const labels = [
+      {
+        id: 'label-1',
+        name: 'Проекты',
+        keyword: '$label_work',
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      },
+      {
+        id: 'label-2',
+        name: 'Срочно',
+        keyword: '$label_urgent',
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      },
+    ];
+
+    expect(
+      resolveLabelFilterGroup(
+        {
+          logic: 'AND',
+          conditions: [
+            { field: 'tags', operator: 'contains', value: 'Проекты, Срочно', caseSensitive: false },
+          ],
+        },
+        labels,
+      ),
+    ).toEqual({
+      logic: 'AND',
+      conditions: [
+        {
+          field: 'tags',
+          operator: 'contains',
+          value: ['$label_work', '$label_urgent'],
+          caseSensitive: false,
+        },
+      ],
+    });
+  });
+
+  it('keeps a quoted label whose name contains a comma as one keyword', () => {
+    const parsed = FilterQueryParser.parse('tag:"Acme, Inc."');
+    const labels = [
+      {
+        id: 'label-1',
+        name: 'Acme, Inc.',
+        keyword: '$label_acme_inc',
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      },
+    ];
+
+    const resolved = resolveLabelFilterGroup(parsed.filterGroup!, labels);
+
+    expect(resolved).toEqual({
+      logic: 'AND',
+      conditions: [
+        { field: 'tags', operator: 'equals', value: '$label_acme_inc', caseSensitive: false },
+      ],
+    });
+    expect(convertFilterToJMAP(resolved, parsed.quickFilter)).toEqual({
+      hasKeyword: '$label_acme_inc',
+    });
+  });
+
+  it('maps a comma-separated tag list even when another label has the combined keyword', () => {
+    const parsed = FilterQueryParser.parse('tag:"Работа, Срочно"');
+    const labels = [
+      {
+        id: 'label-1',
+        name: 'Работа',
+        keyword: '$label_work',
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      },
+      {
+        id: 'label-2',
+        name: 'Срочно',
+        keyword: '$label_urgent',
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      },
+      {
+        id: 'label-3',
+        name: 'Работа Срочно',
+        keyword: '$label_rabota_srochno',
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      },
+    ];
+
+    const resolved = resolveLabelFilterGroup(parsed.filterGroup!, labels);
+
+    expect(convertFilterToJMAP(resolved, parsed.quickFilter)).toEqual({
+      operator: 'OR',
+      conditions: [{ hasKeyword: '$label_work' }, { hasKeyword: '$label_urgent' }],
+    });
+  });
 });

@@ -905,18 +905,85 @@ export async function ensureLegacyMessageLabelsMigrated(
     if (after.completed) {
       return;
     }
-    const beforeProgress =
-      before.migratedIds.size +
-      before.migratedLabelsByMessageId.size +
-      before.pendingSuppressions.size;
-    const afterProgress =
-      after.migratedIds.size +
-      after.migratedLabelsByMessageId.size +
-      after.pendingSuppressions.size;
-    if (afterProgress <= beforeProgress) {
+    if (!hasMigrationProgress(before, after)) {
       throw new Error('Legacy label migration did not complete');
     }
   }
+}
+
+/**
+ * Counts label ids stored in a per-message map.
+ *
+ * Args:
+ *   entries: Message id to label id set map.
+ *
+ * Returns:
+ *   Total number of label assignments carried by the map.
+ */
+function countLabelAssignments(entries: Map<string, Set<string>>): number {
+  let total = 0;
+  for (const labelIds of entries.values()) {
+    total += labelIds.size;
+  }
+  return total;
+}
+
+interface MigrationProgress {
+  migratedMessages: number;
+  migratedLabels: number;
+  confirmedSuppressions: number;
+  pendingSuppressions: number;
+}
+
+/**
+ * Collects the counters that show how far label migration has moved.
+ *
+ * Pending suppressions are counted separately from confirmed ones: a
+ * rollback removes the entry from both maps, so the difference between them
+ * cannot tell that the pending removal was resolved.
+ *
+ * Args:
+ *   state: Parsed migration state.
+ *
+ * Returns:
+ *   Progress counters of the state.
+ */
+function migrationProgress(state: ParsedMigrationState): MigrationProgress {
+  const pendingLabelCount = [...state.pendingSuppressions.values()].reduce(
+    (total, entry) => total + entry.labelIds.size,
+    0,
+  );
+  return {
+    migratedMessages: state.migratedIds.size,
+    migratedLabels: countLabelAssignments(state.migratedLabelsByMessageId),
+    confirmedSuppressions:
+      countLabelAssignments(state.suppressedByMessageId) - pendingLabelCount,
+    pendingSuppressions: pendingLabelCount,
+  };
+}
+
+/**
+ * Tells whether one migration pass resolved any work.
+ *
+ * Args:
+ *   before: State before the pass.
+ *   after: State after the pass.
+ *
+ * Returns:
+ *   True when messages, labels or suppressions advanced.
+ */
+function hasMigrationProgress(
+  before: ParsedMigrationState,
+  after: ParsedMigrationState,
+): boolean {
+  const beforeProgress = migrationProgress(before);
+  const afterProgress = migrationProgress(after);
+  return (
+    afterProgress.migratedMessages > beforeProgress.migratedMessages ||
+    afterProgress.migratedLabels > beforeProgress.migratedLabels ||
+    afterProgress.confirmedSuppressions > beforeProgress.confirmedSuppressions ||
+    afterProgress.pendingSuppressions < beforeProgress.pendingSuppressions
+  );
 }
 
 /**

@@ -158,6 +158,7 @@ export function ContactsManager() {
   const [editingGroup, setEditingGroup] = useState<ContactGroup | null>(null);
   const [groupName, setGroupName] = useState('');
   const [groupColor, setGroupColor] = useState(DEFAULT_ACCENT_HEX);
+  const [groupColorInput, setGroupColorInput] = useState(DEFAULT_ACCENT_HEX);
   const [selectedGroupContactIds, setSelectedGroupContactIds] = useState<string[]>([]);
 
   const queryClient = useQueryClient();
@@ -282,17 +283,21 @@ export function ContactsManager() {
   });
 
   const resetGroupForm = () => {
+    const defaultColor = getActiveAccentHex();
     setGroupName('');
-    setGroupColor(getActiveAccentHex());
+    setGroupColor(defaultColor);
+    setGroupColorInput(defaultColor);
     setSelectedGroupContactIds([]);
     setEditingGroup(null);
   };
 
   const handleOpenGroupDialog = (group?: ContactGroup) => {
     if (group) {
+      const color = group.color || getActiveAccentHex();
       setEditingGroup(group);
       setGroupName(group.name);
-      setGroupColor(group.color || getActiveAccentHex());
+      setGroupColor(color);
+      setGroupColorInput(color);
       const groupContacts = contacts.filter((c) => c.groups?.includes(group.id));
       setSelectedGroupContactIds(groupContacts.map((c) => c.id));
     } else {
@@ -307,19 +312,22 @@ export function ContactsManager() {
       return;
     }
 
+    const validColor = /^#[0-9A-Fa-f]{6}$/.test(groupColorInput)
+      ? groupColorInput
+      : groupColor;
     if (editingGroup) {
       updateGroupMutation.mutate({
         id: editingGroup.id,
         group: {
           name: groupName.trim(),
-          color: groupColor,
+          color: validColor,
           contactIds: selectedGroupContactIds,
         },
       });
     } else {
       createGroupMutation.mutate({
         name: groupName.trim(),
-        color: groupColor,
+        color: validColor,
       });
     }
   };
@@ -717,14 +725,18 @@ export function ContactsManager() {
                 <input
                   type="color"
                   value={groupColor}
-                  onChange={(e) => setGroupColor(e.target.value)}
+                  onChange={(e) => {
+                    setGroupColor(e.target.value);
+                    setGroupColorInput(e.target.value);
+                  }}
                   className="h-10 w-20 rounded border cursor-pointer"
                 />
                 <Input
                   type="text"
-                  value={groupColor}
+                  value={groupColorInput}
                   onChange={(e) => {
                     const value = e.target.value;
+                    setGroupColorInput(value);
                     if (/^#[0-9A-Fa-f]{6}$/.test(value)) {
                       setGroupColor(value);
                     }

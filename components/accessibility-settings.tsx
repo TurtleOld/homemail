@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { useTranslations } from 'next-intl';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { Button } from '@/components/ui/button';
@@ -36,7 +36,6 @@ export function AccessibilitySettings() {
     fontSize?: number;
     highContrast?: boolean;
     reducedMotion?: boolean;
-    screenReaderMode?: boolean;
   }>({});
 
   const { data: settings } = useQuery({
@@ -47,8 +46,19 @@ export function AccessibilitySettings() {
   const fontSize = draft.fontSize ?? settings?.accessibility?.fontSize ?? 16;
   const highContrast = draft.highContrast ?? settings?.accessibility?.highContrast ?? false;
   const reducedMotion = draft.reducedMotion ?? settings?.accessibility?.reducedMotion ?? false;
-  const screenReaderMode =
-    draft.screenReaderMode ?? settings?.accessibility?.screenReaderMode ?? false;
+  const screenReaderMode = settings?.accessibility?.screenReaderMode ?? false;
+  const savedPreferencesRef = useRef<{
+    fontSize?: number;
+    highContrast?: boolean;
+    reducedMotion?: boolean;
+    screenReaderMode?: boolean;
+  }>({});
+
+  useEffect(() => {
+    if (settings?.accessibility) {
+      savedPreferencesRef.current = settings.accessibility;
+    }
+  }, [settings?.accessibility]);
 
   useEffect(() => {
     applyAccessibilityPreferences({
@@ -58,6 +68,12 @@ export function AccessibilitySettings() {
       screenReaderMode,
     });
   }, [fontSize, highContrast, reducedMotion, screenReaderMode]);
+
+  useEffect(() => {
+    return () => {
+      applyAccessibilityPreferences(savedPreferencesRef.current);
+    };
+  }, []);
 
   const saveMutation = useMutation({
     mutationFn: () =>
@@ -71,6 +87,12 @@ export function AccessibilitySettings() {
         },
       }),
     onSuccess: () => {
+      savedPreferencesRef.current = {
+        fontSize,
+        highContrast,
+        reducedMotion,
+        screenReaderMode,
+      };
       queryClient.invalidateQueries({ queryKey: ['settings'] });
       toast.success(t('saveSuccess'));
     },
@@ -176,23 +198,6 @@ export function AccessibilitySettings() {
               {t('reducedMotionHelp')}
             </p>
 
-            <div className="flex items-center gap-2">
-              <input
-                type="checkbox"
-                id="screenReaderMode"
-                checked={screenReaderMode}
-                onChange={(e) =>
-                  setDraft((current) => ({ ...current, screenReaderMode: e.target.checked }))
-                }
-                className="h-4 w-4 rounded border-gray-300"
-              />
-              <label htmlFor="screenReaderMode" className="text-sm font-medium">
-                {t('screenReader')}
-              </label>
-            </div>
-            <p className="text-xs text-muted-foreground pl-6">
-              {t('screenReaderHelp')}
-            </p>
           </div>
         </div>
       </div>

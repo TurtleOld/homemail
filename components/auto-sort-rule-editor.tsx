@@ -5,7 +5,7 @@ import { useTranslations } from 'next-intl';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog';
-import type { AutoSortRule, FilterCondition, FilterField, FilterGroup, FilterOperator, Folder } from '@/lib/types';
+import type { AutoSortRule, FilterCondition, FilterField, FilterGroup, FilterOperator, Folder, Label } from '@/lib/types';
 import type { FilterJob } from '@/lib/filter-job-queue';
 import { getCsrfHeader } from '@/lib/csrf-client';
 import { Plus, Trash2, Search } from 'lucide-react';
@@ -124,13 +124,37 @@ export function AutoSortRuleEditor({
   ]);
   const [applyToExisting, setApplyToExisting] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
+  const [labels, setLabels] = useState<Label[]>([]);
 
   const [previewJobId, setPreviewJobId] = useState<string | null>(null);
   const [previewJob, setPreviewJob] = useState<FilterJob | null>(null);
   const [isStartingPreview, setIsStartingPreview] = useState(false);
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const foldersRef = useRef(folders);
 
   useEffect(() => {
+    foldersRef.current = folders;
+  }, [folders]);
+
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+    fetch('/api/mail/labels')
+      .then((res) => (res.ok ? res.json() : []))
+      .then((data) => {
+        if (!cancelled && Array.isArray(data)) {
+          setLabels(data as Label[]);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [open]);
+
+  useEffect(() => {
+    const currentFolders = foldersRef.current;
+    const defaultFolderId = currentFolders.find((f) => f.role === 'inbox')?.id || '';
     if (open && existingRule) {
       setName(existingRule.name || '');
       setEnabled(existingRule.enabled ?? true);
@@ -140,7 +164,7 @@ export function AutoSortRuleEditor({
       setActions(
         existingRule.actions && existingRule.actions.length > 0
           ? existingRule.actions
-          : [{ type: 'moveToFolder', folderId: folders.find((f) => f.role === 'inbox')?.id || '' }]
+          : [{ type: 'moveToFolder', folderId: defaultFolderId }]
       );
       setApplyToExisting(existingRule.applyToExisting ?? false);
     } else if (open && !existingRule) {
@@ -148,14 +172,14 @@ export function AutoSortRuleEditor({
       setEnabled(true);
       setLogic('AND');
       setConditions([newCondition()]);
-      setActions([{ type: 'moveToFolder', folderId: folders.find((f) => f.role === 'inbox')?.id || '' }]);
+      setActions([{ type: 'moveToFolder', folderId: defaultFolderId }]);
       setApplyToExisting(false);
     }
     if (open) {
       setPreviewJobId(null);
       setPreviewJob(null);
     }
-  }, [open, existingRule, folders]);
+  }, [open, existingRule]);
 
   const stopPolling = useCallback(() => {
     if (pollRef.current) {
@@ -261,12 +285,21 @@ export function AutoSortRuleEditor({
     }
 
     setIsSaving(true);
+    const normalizedActions = actions.map((action) => {
+      if (
+        (action.type === 'autoArchive' || action.type === 'autoDelete') &&
+        !action.payload?.days
+      ) {
+        return { ...action, payload: { ...action.payload, days: 30 } };
+      }
+      return action;
+    });
     try {
       await onSave({
         name: name.trim(),
         enabled,
         conditions: filterGroup,
-        actions,
+        actions: normalizedActions,
         priority: 0,
         applyToExisting,
       });
@@ -399,8 +432,6 @@ export function AutoSortRuleEditor({
                         ? { type: 'autoArchive', payload: { days: 30 } }
                         : e.target.value === 'autoDelete'
                         ? { type: 'autoDelete', payload: { days: 30 } }
-                        : e.target.value === 'forward'
-                        ? { type: 'forward', payload: { email: '' } }
                         : { type: 'delete' };
                     handleActionChange(index, newAction);
                   }}
@@ -412,7 +443,6 @@ export function AutoSortRuleEditor({
                   <option value="markImportant">{t('markImportant')}</option>
                   <option value="autoArchive">{t('autoArchive')}</option>
                   <option value="autoDelete">{t('autoDelete')}</option>
-                  <option value="forward">{t('forward')}</option>
                   <option value="delete">{common('delete')}</option>
                 </select>
 
@@ -433,33 +463,39 @@ export function AutoSortRuleEditor({
                 )}
 
                 {action.type === 'label' && (
-                  <Input
+                  <select
                     value={action.payload?.labelIds?.[0] || ''}
-                    onChange={(e) => handleActionChange(index, { ...action, payload: { labelIds: e.target.value ? [e.target.value] : [] } })}
-                    placeholder={t('labelPlaceholder')}
-                    className="flex-1"
-                  />
+                    onChange={(e) =>
+                      handleActionChange(index, {
+                        ...action,
+                        payload: { labelIds: e.target.value ? [e.target.value] : [] },
+                      })
+                    }
+                    className="flex-1 rounded border border-input bg-background px-2 py-1 text-sm text-foreground dark:border-border dark:bg-background dark:text-foreground"
+                  >
+                    <option value="">{t('labelPlaceholder')}</option>
+                    {labels.map((label) => (
+                      <option key={label.id} value={label.id}>
+                        {label.name}
+                      </option>
+                    ))}
+                  </select>
                 )}
 
                 {(action.type === 'autoArchive' || action.type === 'autoDelete') && (
                   <Input
                     type="number"
-                    value={action.payload?.days || 30}
-                    onChange={(e) =>
-                      handleActionChange(index, { ...action, payload: { days: parseInt(e.target.value, 10) || 30 } })
-                    }
+                    min="1"
+                    value={action.payload?.days ? action.payload.days : ''}
+                    onChange={(e) => {
+                      const days = parseInt(e.target.value, 10);
+                      handleActionChange(index, {
+                        ...action,
+                        payload: { days: Number.isFinite(days) ? days : 0 },
+                      });
+                    }}
                     placeholder={t('daysPlaceholder')}
                     className="w-24"
-                  />
-                )}
-
-                {action.type === 'forward' && (
-                  <Input
-                    type="email"
-                    value={action.payload?.email || ''}
-                    onChange={(e) => handleActionChange(index, { ...action, payload: { email: e.target.value } })}
-                    placeholder="email@example.com"
-                    className="flex-1"
                   />
                 )}
 

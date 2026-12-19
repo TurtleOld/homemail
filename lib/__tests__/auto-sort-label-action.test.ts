@@ -148,6 +148,70 @@ describe('auto-sort label action and tag matching', () => {
     expect(matched).toBe(true);
   });
 
+  it('matches every renamed label in a comma-separated tags condition', async () => {
+    const { createLabel, updateLabel } = await import('@/lib/label-store');
+    const { checkMessageMatchesRule } = await import('@/lib/apply-auto-sort-rules');
+    const work = await createLabel('account-1', { name: 'Work' });
+    await updateLabel('account-1', work.id, { name: 'Projects' });
+    await createLabel('account-1', { name: 'Urgent' });
+
+    const matched = await checkMessageMatchesRule(
+      {
+        id: 'message-1',
+        from: { email: 'sender@example.test' },
+        to: [{ email: 'me@example.test' }],
+        subject: 'Subject',
+        snippet: '',
+        date: new Date('2026-12-17T00:00:00Z'),
+        flags: { unread: false, starred: false, important: false, hasAttachments: false },
+        size: 10,
+        keywords: { $label_work: true },
+      },
+      rule({
+        conditions: {
+          logic: 'AND',
+          conditions: [{ field: 'tags', operator: 'contains', value: 'Projects, Urgent' }],
+        },
+      }),
+      {} as never,
+      'account-1',
+      'inbox-1',
+    );
+
+    expect(matched).toBe(true);
+  });
+
+  it('matches an exact label name containing a comma without splitting it', async () => {
+    const { createLabel } = await import('@/lib/label-store');
+    const { checkMessageMatchesRule } = await import('@/lib/apply-auto-sort-rules');
+    await createLabel('account-1', { name: 'Acme, Inc.' });
+
+    const matched = await checkMessageMatchesRule(
+      {
+        id: 'message-1',
+        from: { email: 'sender@example.test' },
+        to: [{ email: 'me@example.test' }],
+        subject: 'Subject',
+        snippet: '',
+        date: new Date('2026-12-17T00:00:00Z'),
+        flags: { unread: false, starred: false, important: false, hasAttachments: false },
+        size: 10,
+        keywords: { $label_acme_inc: true },
+      },
+      rule({
+        conditions: {
+          logic: 'AND',
+          conditions: [{ field: 'tags', operator: 'contains', value: 'Acme, Inc.' }],
+        },
+      }),
+      {} as never,
+      'account-1',
+      'inbox-1',
+    );
+
+    expect(matched).toBe(true);
+  });
+
   it('never matches every message for an empty tags notIn condition', async () => {
     const { checkMessageMatchesRule } = await import('@/lib/apply-auto-sort-rules');
 

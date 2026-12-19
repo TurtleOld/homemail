@@ -7,6 +7,7 @@ import { MailboxQuota as MailboxQuotaIndicator } from '@/components/mailbox-quot
 import {
   Inbox,
   Send,
+  Archive,
   FileText,
   Trash2,
   AlertTriangle,
@@ -40,6 +41,7 @@ const folderIcons: Record<string, React.ReactNode> = {
   drafts: <FileText className="h-4 w-4" />,
   trash: <Trash2 className="h-4 w-4" />,
   spam: <AlertTriangle className="h-4 w-4" />,
+  archive: <Archive className="h-4 w-4" />,
   custom: <FileText className="h-4 w-4" />,
 };
 
@@ -62,7 +64,7 @@ export function Sidebar({
   );
   const [isCollapsed, setIsCollapsed] = useState(false);
   const [draggedOverFolderId, setDraggedOverFolderId] = useState<string | null>(null);
-  const [showCustomFolders, setShowCustomFolders] = useState(false);
+  const [customFoldersExpanded, setCustomFoldersExpanded] = useState<boolean | null>(null);
   const [collapsedFolderIds, setCollapsedFolderIds] = useState<Set<string>>(new Set());
 
   const organizedFolders = useMemo(() => buildFolderTree(folders), [folders]);
@@ -117,9 +119,7 @@ export function Sidebar({
           )}
           <button
             onClick={() => {
-              if (folder.role !== 'custom') {
-                setShowCustomFolders(false);
-              }
+              setCustomFoldersExpanded(null);
               onFolderSelect(folder.id);
             }}
             onDragOver={(e) => {
@@ -161,8 +161,7 @@ export function Sidebar({
               'group flex w-full items-center gap-3 rounded-control px-3 py-2.5 text-left text-sm text-foreground/80 transition-colors duration-150 hover:mail-hover-surface hover:text-foreground max-md:min-h-[44px] touch-manipulation',
               selectedFolderId === folder.id && 'mail-selected-surface font-medium text-foreground',
               draggedOverFolderId === folder.id &&
-                'bg-primary/12 ring-2 ring-primary/30 ring-offset-1',
-              level > 0 && 'ml-4'
+                'bg-primary/12 ring-2 ring-primary/30 ring-offset-1'
             )}
           >
             {folderIcons[folder.role] || folderIcons.custom}
@@ -197,7 +196,7 @@ export function Sidebar({
     return customFolders.some(containsSelected);
   }, [selectedFolderId, customFolders]);
 
-  const isCustomFoldersVisible = showCustomFolders || selectedFolderIsCustom;
+  const isCustomFoldersVisible = customFoldersExpanded ?? selectedFolderIsCustom;
 
   if (isCollapsed && !isMobile) {
     return (
@@ -219,9 +218,7 @@ export function Sidebar({
                 <div key={f.id}>
                   <button
                     onClick={() => {
-                      if (f.role !== 'custom') {
-                        setShowCustomFolders(false);
-                      }
+                      setCustomFoldersExpanded(null);
                       onFolderSelect(f.id);
                     }}
                     className={cn(
@@ -246,7 +243,7 @@ export function Sidebar({
             })}
             {customFolders.length > 0 && (
               <button
-                onClick={() => setShowCustomFolders((prev) => !prev)}
+                onClick={() => setCustomFoldersExpanded(!isCustomFoldersVisible)}
                 className="flex w-full items-center justify-center rounded-xl p-2 text-sm text-muted-foreground transition-colors hover:mail-hover-surface hover:text-foreground"
                 title={isCustomFoldersVisible ? t('showLessFolders') : t('showMoreFolders')}
               >
@@ -335,7 +332,7 @@ export function Sidebar({
             <>
               {isCustomFoldersVisible && customFolders.map((folder) => renderFolderItem(folder))}
               <button
-                onClick={() => setShowCustomFolders((prev) => !prev)}
+                onClick={() => setCustomFoldersExpanded(!isCustomFoldersVisible)}
                 className="flex w-full items-center gap-2 rounded-control px-3 py-2 text-left text-sm text-muted-foreground transition-colors duration-150 hover:mail-hover-surface hover:text-foreground"
               >
                 {isCustomFoldersVisible ? (

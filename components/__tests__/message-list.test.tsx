@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
-import { fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MessageList } from '../message-list';
 import type { MessageListItem } from '@/lib/types';
@@ -106,6 +106,39 @@ describe('MessageList', () => {
     fireEvent.click(activeMessage!);
     expect(onMessageClick).toHaveBeenCalledWith(mockMessages[0]);
     expect(onSelect).not.toHaveBeenCalled();
+  });
+
+  it('does not open the message when Space or Enter is pressed on its controls', () => {
+    const onMessageClick = vi.fn();
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <MessageList
+          messages={mockMessages}
+          selectedIds={new Set()}
+          onSelect={vi.fn()}
+          onSelectAll={vi.fn()}
+          onMessageClick={onMessageClick}
+        />
+      </QueryClientProvider>
+    );
+
+    const article = screen.getByText('Test Subject').closest('article')!;
+    const checkbox = screen.getByRole('checkbox', {
+      name: 'Select message from Test User',
+    });
+    const starButton = within(article).getByRole('button');
+
+    fireEvent.keyDown(checkbox, { key: ' ' });
+    fireEvent.keyDown(starButton, { key: 'Enter' });
+    fireEvent.keyDown(starButton, { key: ' ' });
+    expect(onMessageClick).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(article, { key: 'Enter' });
+    expect(onMessageClick).toHaveBeenCalledWith(mockMessages[0]);
   });
 
   it('should show selected count', () => {

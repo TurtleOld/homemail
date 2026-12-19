@@ -36,7 +36,8 @@ export function AutoArchiveSettings() {
   const t = useTranslations('settings.autoArchive');
   const tFolderRoles = useTranslations('folderRoles');
   const [chosenFolderId, setSelectedFolderId] = useState<string>('');
-  const [days, setDays] = useState<number>(30);
+  const [daysInput, setDaysInput] = useState('30');
+  const days = Number(daysInput);
   const queryClient = useQueryClient();
 
   const { data: folders = [] } = useQuery({
@@ -63,7 +64,7 @@ export function AutoArchiveSettings() {
   });
 
   const handleArchive = () => {
-    if (!selectedFolderId || !days || days < 1) {
+    if (!selectedFolderId || !Number.isFinite(days) || days < 1) {
       toast.error(t('required'));
       return;
     }
@@ -105,8 +106,8 @@ export function AutoArchiveSettings() {
           <Input
             type="number"
             min="1"
-            value={days}
-            onChange={(e) => setDays(parseInt(e.target.value, 10) || 30)}
+            value={daysInput}
+            onChange={(e) => setDaysInput(e.target.value)}
             className="w-full"
           />
           <p className="text-xs text-muted-foreground mt-1">

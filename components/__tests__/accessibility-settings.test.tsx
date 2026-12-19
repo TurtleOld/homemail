@@ -146,4 +146,36 @@ describe('accessibility preferences', () => {
       });
     });
   });
+
+  it('removes the dead screen reader checkbox and rolls back an unsaved preview on unmount', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        settingsResponse({
+          accessibility: {
+            fontSize: 18,
+            highContrast: false,
+            reducedMotion: false,
+            screenReaderMode: true,
+          },
+        })
+      )
+    );
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const { unmount } = render(
+      <QueryClientProvider client={queryClient}>
+        <AccessibilitySettings />
+      </QueryClientProvider>
+    );
+
+    const root = document.documentElement;
+    await waitFor(() => expect(root.style.getPropertyValue('--font-size-base')).toBe('18px'));
+    expect(screen.queryByLabelText('screenReader')).not.toBeInTheDocument();
+
+    fireEvent.change(screen.getByRole('slider'), { target: { value: '22' } });
+    expect(root.style.getPropertyValue('--font-size-base')).toBe('22px');
+
+    unmount();
+    expect(root.style.getPropertyValue('--font-size-base')).toBe('18px');
+  });
 });

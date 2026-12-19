@@ -118,6 +118,7 @@ describe('Sidebar nested folders', () => {
     const zeta = screen.getByText('Zeta');
     expect(alpha.compareDocumentPosition(zeta) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(screen.getByText('Nested')).toBeInTheDocument();
+    expect(alpha.closest('button')?.className).not.toMatch(/\bml-4\b/);
 
     const collapse = screen.getByRole('button', { name: 'Collapse Projects' });
     expect(collapse).toHaveAttribute('aria-expanded', 'true');
@@ -131,6 +132,40 @@ describe('Sidebar nested folders', () => {
     expect(expand).toHaveAttribute('aria-expanded', 'false');
     fireEvent.click(expand);
     expect(screen.getByText('Alpha')).toBeInTheDocument();
+  });
+
+  it('hides custom folders even while one of them is selected', () => {
+    render(
+      <Sidebar
+        folders={FOLDERS}
+        selectedFolderId="projects"
+        onFolderSelect={vi.fn()}
+        onCompose={vi.fn()}
+      />
+    );
+
+    expect(screen.getByText('Projects')).toBeInTheDocument();
+    expect(screen.getByText('Alpha')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /Less/ }));
+
+    expect(screen.queryByText('Projects')).not.toBeInTheDocument();
+    expect(screen.queryByText('Alpha')).not.toBeInTheDocument();
+  });
+
+  it('renders an archive folder with the archive icon', () => {
+    const { container } = render(
+      <Sidebar
+        folders={[
+          { id: 'archive-1', name: 'Archive', role: 'archive', unreadCount: 0, totalCount: 0 },
+        ]}
+        selectedFolderId="archive-1"
+        onFolderSelect={vi.fn()}
+        onCompose={vi.fn()}
+      />
+    );
+
+    expect(container.querySelector('.lucide-archive')).not.toBeNull();
   });
 });
 

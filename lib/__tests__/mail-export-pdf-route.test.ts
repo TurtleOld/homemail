@@ -6,6 +6,9 @@
  */
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import { NextRequest } from 'next/server';
 
 const mocks = vi.hoisted(() => ({
@@ -44,6 +47,21 @@ describe('GET /api/mail/messages/[id]/export?format=pdf', () => {
       attachments: [],
       flags: { unread: false, starred: false, important: false, hasAttachments: false },
     });
+  });
+
+  it('finds the bundled font when the process runs outside the repository root', async () => {
+    const originalCwd = process.cwd();
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'homemail-pdf-cwd-'));
+    try {
+      process.chdir(tempDir);
+      const response = await GET(pdfRequest(), {
+        params: Promise.resolve({ id: 'message-1' }),
+      });
+      expect(response.status).toBe(200);
+    } finally {
+      process.chdir(originalCwd);
+      await fs.rm(tempDir, { recursive: true, force: true });
+    }
   });
 
   it('embeds a Unicode font that can render Cyrillic', async () => {
