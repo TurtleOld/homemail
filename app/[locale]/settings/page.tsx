@@ -9,7 +9,7 @@ import { Input } from '@/components/ui/input';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger } from '@/components/ui/dialog';
 import { toast } from 'sonner';
-import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
+import { useQuery, useMutation, useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { ArrowLeft, Mail, FolderPlus, Trash2, Sun, Moon, Filter, Plus, Edit2, Users, Layout, Globe, Clock, Forward, AtSign, Star, Shield, AlertTriangle, CheckCircle2, XCircle, Tag, Upload, FileText, Bell, BarChart3, Database, Archive, Accessibility, Keyboard, ChevronRight, ChevronDown, Rss, HelpCircle, Code2, RotateCcw } from 'lucide-react';
 import type { Folder, SavedFilter, AutoSortRule, SieveScript, VacationResponse } from '@/lib/types';
 import type { ForwardingScriptRef, ForwardingState } from '@/lib/mail-forwarding';
@@ -111,7 +111,7 @@ async function getSettings(): Promise<UserSettings> {
   return res.json();
 }
 
-async function saveSettings(settings: UserSettings): Promise<UserSettings> {
+async function saveSettings(settings: Partial<UserSettings>): Promise<UserSettings> {
   const res = await fetch('/api/settings', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -402,9 +402,23 @@ type VacationFormValues = {
 };
 
 type VacationSaveResult =
-  | { status: 'updated' }
+  | { status: 'updated'; response: VacationResponse }
   | { status: 'conflict'; activeScript: ForwardingScriptRef | null }
   | { status: 'state_mismatch' };
+
+/**
+ * Refreshes every cache that depends on the shared Sieve script state.
+ *
+ * Args:
+ *   queryClient: Client holding the settings caches.
+ */
+async function invalidateSieveDependentQueries(queryClient: QueryClient): Promise<void> {
+  await Promise.all([
+    queryClient.invalidateQueries({ queryKey: ['vacation-response'] }),
+    queryClient.invalidateQueries({ queryKey: ['forwarding-state'] }),
+    queryClient.invalidateQueries({ queryKey: ['sieve-scripts'] }),
+  ]);
+}
 
 type ForwardingQueryResult = { unavailable: true } | ForwardingState;
 
@@ -442,6 +456,7 @@ function AutoReplyForm({
   const [conflictScript, setConflictScript] = useState<ForwardingScriptRef | null>(null);
   const values = { ...vacationFormValuesFromResponse(response), ...draft };
   const update = (patch: Partial<VacationFormValues>) => {
+    setConflictScript(null);
     setDraft((current) => ({ ...current, ...patch }));
   };
 
@@ -475,7 +490,17 @@ function AutoReplyForm({
         const errorBody = await res.json().catch(() => ({}));
         throw new Error(errorBody.error || 'vacation_save_failed');
       }
-      return { status: 'updated' };
+      return {
+        status: 'updated',
+        response: {
+          ...response,
+          isEnabled: payload.isEnabled,
+          subject: payload.subject,
+          textBody: payload.textBody,
+          fromDate: payload.fromDate,
+          toDate: payload.toDate,
+        },
+      };
     },
     onSuccess: async (result) => {
       if (result.status === 'conflict') {
@@ -485,12 +510,16 @@ function AutoReplyForm({
       if (result.status === 'state_mismatch') {
         setConflictScript(null);
         toast.error(t('stateMismatch'));
-        await queryClient.invalidateQueries({ queryKey: ['vacation-response'] });
+        void invalidateSieveDependentQueries(queryClient);
         return;
       }
       setConflictScript(null);
+      queryClient.setQueryData<VacationQueryResult>(['vacation-response'], {
+        available: true,
+        response: result.response,
+      });
+      await invalidateSieveDependentQueries(queryClient);
       setDraft({});
-      queryClient.invalidateQueries({ queryKey: ['vacation-response'] });
       toast.success(t('saveSuccess'));
     },
     onError: () => {
@@ -499,6 +528,20 @@ function AutoReplyForm({
   });
 
   const handleSave = () => {
+    if (values.scheduleEnabled) {
+      const timeWithoutDate =
+        (values.startTime && !values.startDate) || (values.endTime && !values.endDate);
+      if (timeWithoutDate) {
+        toast.error(t('scheduleDateRequired'));
+        return;
+      }
+      const fromDate = combineLocalDateTime(values.startDate, values.startTime, '00:00');
+      const toDate = combineLocalDateTime(values.endDate, values.endTime, '23:59');
+      if (fromDate && toDate && new Date(fromDate).getTime() > new Date(toDate).getTime()) {
+        toast.error(t('scheduleRangeInvalid'));
+        return;
+      }
+    }
     saveMutation.mutate(undefined);
   };
   const inputsDisabled = saveMutation.isPending || !canSave;
@@ -1809,6 +1852,7 @@ function AdvancedTab({ initialSettings, section = 'mail' }: { readonly initialSe
   const updateForwardingDraft = (
     patch: Partial<typeof serverForwardingValues>
   ) => {
+    setForwardingConflictScript(null);
     setForwardingDraft((current) => ({ ...current, ...patch }));
   };
 
@@ -1839,89 +1883,80 @@ function AdvancedTab({ initialSettings, section = 'mail' }: { readonly initialSe
       }
       return { status: 'updated', state: await res.json() };
     },
-    onSuccess: async (result) => {
+    onSuccess: (result) => {
       if (result.status === 'conflict') {
         setForwardingConflictScript(result.activeScript);
         return;
       }
       if (result.status === 'state_mismatch') {
         setForwardingConflictScript(null);
-        toast.error(t('forwardingStateMismatch'));
-        await queryClient.invalidateQueries({ queryKey: ['forwarding-state'] });
+        void invalidateSieveDependentQueries(queryClient);
         return;
       }
       setForwardingConflictScript(null);
       setForwardingDraft({});
       queryClient.setQueryData(['forwarding-state'], result.state);
+      void invalidateSieveDependentQueries(queryClient);
       queryClient.invalidateQueries({ queryKey: ['settings'] });
-      toast.success(t('saveSuccess'));
-    },
-    onError: () => {
-      toast.error(t('saveError'));
     },
   });
 
   const saveMutation = useMutation({
-    mutationFn: () => saveSettings({
-      ...initialSettings,
-      undoSendSeconds,
-      locale: {
-        language,
-        dateFormat,
-        timeFormat,
-        timezone,
-      },
-    }),
+    mutationFn: () =>
+      saveSettings(
+        section === 'mail'
+          ? { undoSendSeconds }
+          : { locale: { language, dateFormat, timeFormat, timezone } }
+      ),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['settings'] });
-      toast.success(t('saveSuccess'));
-      // Redirect to new locale if language changed
-      if (language !== prevLanguage) {
+      if (section === 'locale' && language !== prevLanguage) {
         router.push(`/${language}/settings`);
       }
     },
     onError: (error: Error) => {
       console.error('Settings save error:', error);
-      toast.error(t('saveError'));
     },
   });
 
-  const handleSave = () => {
-    if (section === 'mail') {
-      if (forwardingEnabled && !forwardingEmail.trim()) {
-        toast.error(t('forwardingEmailRequired'));
-        return;
-      }
-      forwardingMutation.mutate(undefined);
-      saveMutation.mutate();
+  const handleSaveForwarding = async (confirmScriptId?: string) => {
+    if (forwardingEnabled && !forwardingEmail.trim()) {
+      toast.error(t('forwardingEmailRequired'));
       return;
     }
-    saveMutation.mutate();
+    const changed =
+      forwardingEnabled !== serverForwardingValues.enabled ||
+      (forwardingEnabled &&
+        (forwardingEmail.trim() !== serverForwardingValues.email.trim() ||
+          keepCopy !== serverForwardingValues.keepCopy));
+    if (!changed) return;
+    try {
+      const result = await forwardingMutation.mutateAsync(confirmScriptId);
+      if (result.status === 'updated') {
+        toast.success(t('saveSuccess'));
+      } else if (result.status === 'state_mismatch') {
+        toast.error(t('forwardingStateMismatch'));
+      }
+    } catch (error) {
+      console.error('Forwarding save error:', error);
+      toast.error(t('saveError'));
+    }
   };
 
-  const forwardingUnavailable = Boolean(
-    section === 'mail' &&
-      forwardingQuery.data &&
-      'unavailable' in forwardingQuery.data
-  );
-  const isSaving =
-    section === 'mail'
-      ? forwardingMutation.isPending || saveMutation.isPending
-      : saveMutation.isPending;
-  const saveDisabled =
-    isSaving ||
-    (section === 'mail' &&
-      (forwardingQuery.isLoading ||
-        forwardingQuery.isFetching ||
-        !forwardingQuery.isFetchedAfterMount ||
-        Boolean(forwardingQuery.error) ||
-        forwardingUnavailable));
+  const handleSave = async () => {
+    try {
+      await saveMutation.mutateAsync();
+      toast.success(t('saveSuccess'));
+    } catch {
+      toast.error(t('saveError'));
+    }
+  };
+
   const forwardingInputsDisabled =
     forwardingMutation.isPending ||
     forwardingQuery.isFetching ||
     !forwardingQuery.isFetchedAfterMount ||
     Boolean(forwardingQuery.error);
-
 
   return (
     <div className="space-y-6">
@@ -2040,7 +2075,7 @@ function AdvancedTab({ initialSettings, section = 'mail' }: { readonly initialSe
                               type="button"
                               size="sm"
                               variant="outline"
-                              onClick={() => forwardingMutation.mutate(forwardingConflictScript.id)}
+                              onClick={() => void handleSaveForwarding(forwardingConflictScript.id)}
                               disabled={forwardingInputsDisabled}
                             >
                               {t('forwardingConflictConfirm')}
@@ -2049,6 +2084,12 @@ function AdvancedTab({ initialSettings, section = 'mail' }: { readonly initialSe
                         </div>
                       </div>
                     )}
+                    <Button
+                      onClick={() => void handleSaveForwarding()}
+                      disabled={forwardingInputsDisabled}
+                    >
+                      {forwardingMutation.isPending ? common('saving') : t('forwardingSave')}
+                    </Button>
                   </div>
                 )}
             </div>
@@ -2174,8 +2215,8 @@ function AdvancedTab({ initialSettings, section = 'mail' }: { readonly initialSe
         </div>
       </div>
       <div className="flex justify-end">
-        <Button onClick={handleSave} disabled={saveDisabled}>
-          {isSaving ? common('saving') : common('save')}
+        <Button onClick={() => void handleSave()} disabled={saveMutation.isPending}>
+          {saveMutation.isPending ? common('saving') : common('save')}
         </Button>
       </div>
     </div>
@@ -2234,7 +2275,7 @@ function SieveTab() {
       return res.json();
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['sieve-scripts'] });
+      void invalidateSieveDependentQueries(queryClient);
       toast.success(t('saveSuccess'));
     },
     onError: () => {
@@ -2248,7 +2289,7 @@ function SieveTab() {
       if (!res.ok) throw new Error(t('deleteError'));
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['sieve-scripts'] });
+      void invalidateSieveDependentQueries(queryClient);
       toast.success(t('deleteSuccess'));
     },
     onError: () => {

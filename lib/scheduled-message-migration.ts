@@ -742,16 +742,24 @@ export async function discardMigratedScheduledMessage(
  * Args:
  *   accountId: Account owning the record.
  *   recordId: Legacy scheduled-message id.
+ *
+ * Returns:
+ *   Whether the record was queued, missing, or no longer retryable.
  */
 export async function retryMigratedScheduledMessage(
   accountId: string,
   recordId: string,
-): Promise<void> {
-  await updateStore((store) => {
+): Promise<'queued' | 'not_found' | 'not_retryable'> {
+  let missing = false;
+  const queued = await updateStore((store) => {
     const record = store.records.find(
       (item) => item.accountId === accountId && item.id === recordId,
     );
-    if (!record || (record.status !== 'failed' && record.status !== 'retained')) {
+    if (!record) {
+      missing = true;
+      return false;
+    }
+    if (record.status !== 'failed' && record.status !== 'retained') {
       return false;
     }
     record.status = 'pending';
@@ -759,4 +767,6 @@ export async function retryMigratedScheduledMessage(
     delete record.attempt;
     return true;
   });
+  if (queued) return 'queued';
+  return missing ? 'not_found' : 'not_retryable';
 }

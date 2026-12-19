@@ -12,6 +12,7 @@ import { toast } from 'sonner';
 import type { Draft } from '@/lib/types';
 
 const editorState = vi.hoisted(() => ({ html: '<p>Hello</p>' }));
+const queryClientMock = vi.hoisted(() => ({ invalidateQueries: vi.fn() }));
 const queryState = vi.hoisted(() => ({
   capability: null as
     | { supported: boolean; maxDelayedSend: number; futureRelease: boolean; reason?: string }
@@ -60,6 +61,7 @@ vi.mock('@tanstack/react-query', () => ({
     }
     return { data: [] };
   },
+  useQueryClient: () => queryClientMock,
 }));
 
 vi.mock('@/components/contact-autocomplete', () => ({
@@ -181,6 +183,7 @@ describe('Compose Undo Send', () => {
     vi.mocked(toast.error).mockClear();
     vi.mocked(toast.success).mockClear();
     vi.mocked(toast.warning).mockClear();
+    queryClientMock.invalidateQueries.mockClear();
     vi.stubGlobal(
       'fetch',
       vi.fn(async (url: string, init?: RequestInit) => {
@@ -231,6 +234,12 @@ describe('Compose Undo Send', () => {
       );
     });
     expect(toast.success).toHaveBeenCalledWith('undoSendCanceled');
+    const invalidated = queryClientMock.invalidateQueries.mock.calls.map(
+      ([options]) => (options as { queryKey?: unknown[] } | undefined)?.queryKey?.[0]
+    );
+    expect(invalidated).toEqual(
+      expect.arrayContaining(['folders', 'messages', 'scheduled-messages'])
+    );
   });
 
   it('releases a held send immediately from the undo toast', async () => {
@@ -251,6 +260,201 @@ describe('Compose Undo Send', () => {
         ])
       );
     });
+    const invalidated = queryClientMock.invalidateQueries.mock.calls.map(
+      ([options]) => (options as { queryKey?: unknown[] } | undefined)?.queryKey?.[0]
+    );
+    expect(invalidated).toEqual(
+      expect.arrayContaining(['folders', 'messages', 'scheduled-messages'])
+    );
+  });
+
+  it('ignores a second toast action while the first undo request runs', async () => {
+    let cancelCalls = 0;
+    let sendNowCalls = 0;
+    let resolveCancel: (value: Response) => void = () => {};
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (url === '/api/mail/send') {
+          sendBodies.push(JSON.parse(String(init?.body ?? '{}')));
+          return jsonResponse(sendResponse);
+        }
+        if (url === '/api/mail/scheduled/sub-1/cancel') {
+          cancelCalls += 1;
+          return new Promise<Response>((resolve) => {
+            resolveCancel = resolve;
+          });
+        }
+        if (url === '/api/mail/scheduled/sub-1/send-now') {
+          sendNowCalls += 1;
+          return jsonResponse({ success: true });
+        }
+        return jsonResponse({});
+      })
+    );
+
+    renderCompose(5);
+    fireEvent.click(screen.getByRole('button', { name: 'send' }));
+    await waitFor(() => expect(sendBodies).toHaveLength(1));
+    const options = undoToastOptions();
+
+    await act(async () => {
+      options.cancel.onClick();
+      options.cancel.onClick();
+      options.action.onClick();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(cancelCalls).toBe(1);
+    expect(sendNowCalls).toBe(0);
+    await act(async () => {
+      resolveCancel(jsonResponse({ success: true }));
+      await Promise.resolve();
+    });
+  });
+
+  it('invalidates mail caches after scheduling a delayed message', async () => {
+    sendResponse = {
+      success: true,
+      messageId: 'scheduled-1',
+      scheduled: true,
+      sendAt: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+    };
+    const onClose = vi.fn();
+    render(
+      <Compose open initialDraft={draft} onClose={onClose} undoSendSeconds={5} />
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'advancedOptions' }));
+    fireEvent.click(screen.getByLabelText('scheduleSend'));
+    const { date, time } = futureScheduleSlot();
+    fireEvent.change(screen.getByLabelText('dateLabel'), { target: { value: date } });
+    fireEvent.change(screen.getByLabelText('timeLabel'), { target: { value: time } });
+    fireEvent.click(screen.getByRole('button', { name: 'scheduledSend' }));
+    await flush();
+
+    expect(sendBodies).toHaveLength(1);
+    expect(sendBodies[0]).toMatchObject({ scheduledSend: { enabled: true } });
+    expect(onClose).toHaveBeenCalled();
+    const invalidated = queryClientMock.invalidateQueries.mock.calls.map(
+      ([options]) => (options as { queryKey?: unknown[] } | undefined)?.queryKey?.[0]
+    );
+    expect(invalidated).toEqual(
+      expect.arrayContaining(['folders', 'messages', 'scheduled-messages'])
+    );
+  });
+
+  it('closes without waiting for contact autosave after a held send', async () => {
+    let resolveContacts: (value: Response) => void = () => {};
+    const contactsPosts: Array<Record<string, unknown>> = [];
+    const onClose = vi.fn();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (url === '/api/mail/send') {
+          sendBodies.push(JSON.parse(String(init?.body ?? '{}')));
+          return jsonResponse(sendResponse);
+        }
+        if (url === '/api/contacts') {
+          contactsPosts.push(JSON.parse(String(init?.body ?? '{}')));
+          return new Promise<Response>((resolve) => {
+            resolveContacts = resolve;
+          });
+        }
+        return jsonResponse({});
+      })
+    );
+
+    render(<Compose open initialDraft={draft} onClose={onClose} undoSendSeconds={5} />);
+    fireEvent.click(screen.getByRole('button', { name: 'send' }));
+
+    await waitFor(() => expect(onClose).toHaveBeenCalled());
+    await waitFor(() => expect(contactsPosts).toHaveLength(1));
+    expect(contactsPosts[0]).toMatchObject({ email: 'recipient@example.test' });
+    resolveContacts(jsonResponse({}));
+  });
+
+  it('saves contacts for a scheduled message without delaying the close', async () => {
+    sendResponse = {
+      success: true,
+      messageId: 'scheduled-1',
+      scheduled: true,
+      sendAt: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+    };
+    let resolveContacts: (value: Response) => void = () => {};
+    const contactsPosts: Array<Record<string, unknown>> = [];
+    const onClose = vi.fn();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (url === '/api/mail/send') {
+          sendBodies.push(JSON.parse(String(init?.body ?? '{}')));
+          return jsonResponse(sendResponse);
+        }
+        if (url === '/api/contacts') {
+          contactsPosts.push(JSON.parse(String(init?.body ?? '{}')));
+          return new Promise<Response>((resolve) => {
+            resolveContacts = resolve;
+          });
+        }
+        return jsonResponse({});
+      })
+    );
+
+    render(<Compose open initialDraft={draft} onClose={onClose} undoSendSeconds={5} />);
+    fireEvent.click(screen.getByRole('button', { name: 'advancedOptions' }));
+    fireEvent.click(screen.getByLabelText('scheduleSend'));
+    const { date, time } = futureScheduleSlot();
+    fireEvent.change(screen.getByLabelText('dateLabel'), { target: { value: date } });
+    fireEvent.change(screen.getByLabelText('timeLabel'), { target: { value: time } });
+    fireEvent.click(screen.getByRole('button', { name: 'scheduledSend' }));
+
+    await waitFor(() => expect(onClose).toHaveBeenCalled());
+    await waitFor(() => expect(contactsPosts).toHaveLength(1));
+    expect(contactsPosts[0]).toMatchObject({ email: 'recipient@example.test' });
+    resolveContacts(jsonResponse({}));
+  });
+
+  it('saves the draft when the inline composer unmounts during the client undo window', async () => {
+    Element.prototype.scrollIntoView = vi.fn();
+    queryState.capability = {
+      supported: false,
+      maxDelayedSend: 0,
+      futureRelease: false,
+      reason: 'future-release-unsupported',
+    };
+    sendResponse = { success: true, messageId: 'sent-1' };
+    const draftBodies: Array<Record<string, unknown>> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (url === '/api/mail/send') {
+          sendBodies.push(JSON.parse(String(init?.body ?? '{}')));
+          return jsonResponse(sendResponse);
+        }
+        if (url === '/api/mail/drafts') {
+          draftBodies.push(JSON.parse(String(init?.body ?? '{}')));
+          return jsonResponse({ success: true, id: 'draft-saved', attachments: [] });
+        }
+        return jsonResponse({});
+      })
+    );
+
+    const { unmount } = render(
+      <Compose open mode="inline" initialDraft={draft} onClose={() => {}} undoSendSeconds={5} />
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'send' }));
+    await waitFor(() => expect(undoToastOptions()).toBeTruthy());
+    expect(sendBodies).toHaveLength(0);
+
+    unmount();
+    await flush();
+
+    expect(draftBodies).toHaveLength(1);
+    expect(draftBodies[0]).toMatchObject({ subject: 'Hello', html: '<p>Hello</p>' });
+    expect(sendBodies).toHaveLength(0);
   });
 
   it('falls back to a client timer with beforeunload when the server lacks FUTURERELEASE', async () => {
@@ -583,6 +787,60 @@ describe('Compose Undo Send', () => {
     fireEvent.click(screen.getByRole('button', { name: 'sendOutcomeUnknownAck' }));
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'send' })).not.toBeDisabled();
+  });
+
+  it('resets advanced, scheduling and minimized state when closed and reopened', async () => {
+    const noop = () => {};
+    const view = (open: boolean) => (
+      <Compose open={open} initialDraft={draft} onClose={noop} undoSendSeconds={0} />
+    );
+    const { rerender } = render(view(true));
+
+    fireEvent.click(screen.getByRole('button', { name: 'advancedOptions' }));
+    fireEvent.click(screen.getByLabelText('scheduleSend'));
+    const { date, time } = futureScheduleSlot();
+    fireEvent.change(screen.getByLabelText('dateLabel'), { target: { value: date } });
+    fireEvent.change(screen.getByLabelText('timeLabel'), { target: { value: time } });
+    fireEvent.click(screen.getByLabelText('readReceipt'));
+    fireEvent.click(screen.getByLabelText('minimize'));
+    expect(screen.getByLabelText('restoreSize')).toBeInTheDocument();
+
+    rerender(view(false));
+    await flush();
+    rerender(view(true));
+    await flush();
+
+    const advanced = screen.getByRole('button', { name: 'advancedOptions' });
+    expect(advanced).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.queryByLabelText('scheduleSend')).not.toBeInTheDocument();
+    expect(screen.getByLabelText('minimize')).toBeInTheDocument();
+
+    fireEvent.click(advanced);
+    expect(screen.getByLabelText('scheduleSend')).not.toBeChecked();
+    expect(screen.getByLabelText('readReceipt')).not.toBeChecked();
+    fireEvent.click(screen.getByLabelText('scheduleSend'));
+    expect(screen.getByLabelText('dateLabel')).toHaveValue('');
+    expect(screen.getByLabelText('timeLabel')).toHaveValue('');
+  });
+
+  it('uses the local calendar date as the minimum for scheduled send', () => {
+    const originalTimezone = process.env.TZ;
+    process.env.TZ = 'America/Los_Angeles';
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-03-10T06:00:00Z'));
+    try {
+      renderCompose(0);
+      fireEvent.click(screen.getByRole('button', { name: 'advancedOptions' }));
+      fireEvent.click(screen.getByLabelText('scheduleSend'));
+      expect(screen.getByLabelText('dateLabel')).toHaveAttribute('min', '2026-03-09');
+    } finally {
+      vi.useRealTimers();
+      if (originalTimezone === undefined) {
+        delete process.env.TZ;
+      } else {
+        process.env.TZ = originalTimezone;
+      }
+    }
   });
 
   it('shows a hint and refuses scheduled send when FUTURERELEASE is disabled', async () => {

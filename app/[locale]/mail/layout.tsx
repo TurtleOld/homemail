@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState, useCallback, useMemo, useRef } from 'react';
+import { useEffect, useLayoutEffect, useState, useCallback, useMemo, useRef } from 'react';
 import { useParams, useRouter, useSearchParams } from 'next/navigation';
 import dynamic from 'next/dynamic';
 import { useQuery, useInfiniteQuery, useQueryClient } from '@tanstack/react-query';
@@ -76,6 +76,11 @@ import {
 import { getMailViewport } from '@/lib/mail-responsive';
 import { getLocalizedFolderName } from '@/lib/folder-name';
 import { MAX_BULK_EXPORT_IDS, MAX_BULK_MESSAGE_IDS } from '@/lib/mail-request-limits';
+import {
+  MAX_INLINE_IMAGE_BYTES,
+  isAllowedInlineImageMime,
+  normalizeInlineContentId,
+} from '@/lib/inline-images';
 import { saveResponseBody } from '@/lib/save-response';
 import { cn, parseEmailList } from '@/lib/utils';
 import type { MinimizedDraft, SavedDraftTab } from '@/components/compose';
@@ -94,6 +99,119 @@ import {
 } from '@/lib/mail-scroll-state';
 
 const SYSTEM_FOLDER_ROLES = new Set(['inbox', 'sent', 'drafts', 'trash', 'spam', 'junk', 'archive']);
+
+/**
+ * Collects the image references a message HTML makes visible.
+ *
+ * Args:
+ *   html: Protected message body HTML.
+ *
+ * Returns:
+ *   Content ids and attachment ids referenced by the body images.
+ */
+function imageReferencesFromHtml(html: string): {
+  contentIds: Set<string>;
+  attachmentIds: Set<string>;
+} {
+  const contentIds = new Set<string>();
+  const attachmentIds = new Set<string>();
+  for (const match of html.matchAll(/\bcid:([^\s"'<>)]+)/gi)) {
+    const raw = match[1]!;
+    try {
+      contentIds.add(normalizeInlineContentId(decodeURIComponent(raw)));
+    } catch {
+      contentIds.add(normalizeInlineContentId(raw));
+    }
+  }
+  for (const match of html.matchAll(
+    /\/api\/mail\/resources\/image\/([A-Za-z0-9_-]+)\.[A-Za-z0-9_-]+/g
+  )) {
+    try {
+      const encoded = match[1]!;
+      const padded = encoded
+        .replace(/-/g, '+')
+        .replace(/_/g, '/')
+        .padEnd(Math.ceil(encoded.length / 4) * 4, '=');
+      const payload = JSON.parse(atob(padded)) as {
+        kind?: string;
+        contentId?: string;
+        attachmentId?: string;
+      };
+      if (payload?.kind === 'cid') {
+        if (typeof payload.contentId === 'string') {
+          contentIds.add(normalizeInlineContentId(payload.contentId));
+        }
+        if (typeof payload.attachmentId === 'string') {
+          attachmentIds.add(payload.attachmentId);
+        }
+      }
+    } catch {
+      // Malformed preview tokens are simply skipped.
+    }
+  }
+  return { contentIds, attachmentIds };
+}
+
+/**
+ * Loads a message's visible images as composer attachments with their content.
+ *
+ * Args:
+ *   message: Source message being replied to or forwarded.
+ *
+ * Returns:
+ *   Loaded attachments and how many images could not be downloaded.
+ */
+async function loadInlineAttachmentsForComposer(
+  message: MessageDetail
+): Promise<{ attachments: DraftAttachment[]; failedCount: number }> {
+  const html = message.body.html ?? '';
+  const { contentIds, attachmentIds } = imageReferencesFromHtml(html);
+  const candidates = (message.attachments ?? []).filter((attachment) => {
+    if (!attachment.contentId) return false;
+    if (!isAllowedInlineImageMime(attachment.mime)) return false;
+    if (attachment.size > MAX_INLINE_IMAGE_BYTES) return false;
+    if (attachment.disposition === 'inline') return true;
+    return (
+      contentIds.has(normalizeInlineContentId(attachment.contentId)) ||
+      attachmentIds.has(attachment.id)
+    );
+  });
+  let failedCount = 0;
+  const loaded = await Promise.all(
+    candidates.map(async (attachment): Promise<DraftAttachment | null> => {
+      try {
+        const res = await fetch(
+          `/api/mail/attachments/${encodeURIComponent(attachment.id)}/download?messageId=${encodeURIComponent(message.id)}`
+        );
+        if (!res.ok) {
+          failedCount += 1;
+          return null;
+        }
+        const bytes = new Uint8Array(await res.arrayBuffer());
+        let binary = '';
+        for (const byte of bytes) binary += String.fromCharCode(byte);
+        return {
+          filename: attachment.filename,
+          mime: attachment.mime,
+          size: attachment.size,
+          data: btoa(binary),
+          disposition: 'inline' as const,
+          contentId: attachment.contentId!,
+        };
+      } catch (error) {
+        failedCount += 1;
+        console.error('Failed to load inline attachment for composer:', error);
+        return null;
+      }
+    })
+  );
+  return {
+    attachments: loaded.filter(
+      (attachment): attachment is DraftAttachment => attachment !== null
+    ),
+    failedCount,
+  };
+}
 
 interface Signature {
   id: string;
@@ -166,8 +284,13 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
     recipients?: string[];
     inReplyTo?: string;
     references?: string[];
+    attachments?: DraftAttachment[];
   } | null>(null);
-  const [forwardFrom, setForwardFrom] = useState<{ subject: string; body: string } | null>(null);
+  const [forwardFrom, setForwardFrom] = useState<{
+    subject: string;
+    body: string;
+    attachments?: DraftAttachment[];
+  } | null>(null);
   const [composerMode, setComposerMode] = useState<'floating' | 'inline'>('floating');
   const [quickFilter, setQuickFilter] = useState<QuickFilterType | undefined>(
     () => initialUrlState.quickFilter
@@ -177,6 +300,7 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
   const [minimizedDrafts, setMinimizedDrafts] = useState<MinimizedDraft[]>([]);
   const [activeDraftTabId, setActiveDraftTabId] = useState<string | null>(null);
   const [loadedDraft, setLoadedDraft] = useState<Draft | null>(null);
+  const composeRequestIdRef = useRef(0);
   const openingDraftIdRef = useRef<string | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [scheduledOpen, setScheduledOpen] = useState(false);
@@ -202,7 +326,8 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
   });
   const queryClient = useQueryClient();
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    composeRequestIdRef.current += 1;
     setSelectedMessageId(routeMessageId);
   }, [routeMessageId]);
 
@@ -497,12 +622,14 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
   }), [selectedFolderId, searchQuery, quickFilter, conversationView]);
 
   const navigateToList = useCallback((state: MailListUrlState = currentMailUrlState) => {
+    composeRequestIdRef.current += 1;
     setSelectedMessageId(null);
     setSelectedIds(new Set());
     router.push(buildMailListHref(locale, state));
   }, [currentMailUrlState, locale, router]);
 
   const navigateToMessage = useCallback((messageId: string) => {
+    composeRequestIdRef.current += 1;
     setSelectedMessageId(messageId);
     router.push(buildMailMessageHref(locale, messageId, currentMailUrlState));
   }, [currentMailUrlState, locale, router]);
@@ -980,14 +1107,28 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
       : message.references,
   });
 
-  const handleReply = () => {
+  const loadInlineAttachments = (message: MessageDetail) =>
+    message.attachments?.length
+      ? loadInlineAttachmentsForComposer(message)
+      : Promise.resolve<{ attachments: DraftAttachment[]; failedCount: number }>({
+          attachments: [],
+          failedCount: 0,
+        });
+
+  const handleReply = async () => {
     if (!selectedMessage) return;
-    const replyRecipient = selectedMessage.replyTo?.[0] || selectedMessage.from;
+    const message = selectedMessage;
+    const requestId = ++composeRequestIdRef.current;
+    const { attachments, failedCount } = await loadInlineAttachments(message);
+    if (requestId !== composeRequestIdRef.current) return;
+    if (failedCount > 0) toast.warning(t('inlineAttachmentsLoadError'));
+    const replyRecipient = message.replyTo?.[0] || message.from;
     setReplyTo({
-      subject: selectedMessage.subject,
+      subject: message.subject,
       from: replyRecipient,
-      body: selectedMessage.body.html || selectedMessage.body.text || '',
-      ...replyThreading(selectedMessage),
+      body: message.body.html || message.body.text || '',
+      attachments,
+      ...replyThreading(message),
     });
     setForwardFrom(null);
     setLoadedDraft(null);
@@ -996,13 +1137,18 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
     setComposeOpen(true);
   };
 
-  const handleReplyAll = () => {
+  const handleReplyAll = async () => {
     if (!selectedMessage) return;
+    const message = selectedMessage;
+    const requestId = ++composeRequestIdRef.current;
+    const { attachments, failedCount } = await loadInlineAttachments(message);
+    if (requestId !== composeRequestIdRef.current) return;
+    if (failedCount > 0) toast.warning(t('inlineAttachmentsLoadError'));
     const ownEmail = account?.email?.toLowerCase();
-    const replyRecipients = selectedMessage.replyTo?.length
-      ? selectedMessage.replyTo
-      : [selectedMessage.from];
-    const recipients = [...replyRecipients, ...selectedMessage.to, ...(selectedMessage.cc || [])]
+    const replyRecipients = message.replyTo?.length
+      ? message.replyTo
+      : [message.from];
+    const recipients = [...replyRecipients, ...message.to, ...(message.cc || [])]
       .filter((recipient) => recipient.email.toLowerCase() !== ownEmail)
       .filter(
         (recipient, index, values) =>
@@ -1013,11 +1159,12 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
         recipient.name ? `${recipient.name} <${recipient.email}>` : recipient.email
       );
     setReplyTo({
-      subject: selectedMessage.subject,
-      from: replyRecipients[0] || selectedMessage.from,
-      body: selectedMessage.body.html || selectedMessage.body.text || '',
+      subject: message.subject,
+      from: replyRecipients[0] || message.from,
+      body: message.body.html || message.body.text || '',
       recipients,
-      ...replyThreading(selectedMessage),
+      attachments,
+      ...replyThreading(message),
     });
     setForwardFrom(null);
     setLoadedDraft(null);
@@ -1026,11 +1173,17 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
     setComposeOpen(true);
   };
 
-  const handleForward = () => {
+  const handleForward = async () => {
     if (!selectedMessage) return;
+    const message = selectedMessage;
+    const requestId = ++composeRequestIdRef.current;
+    const { attachments, failedCount } = await loadInlineAttachments(message);
+    if (requestId !== composeRequestIdRef.current) return;
+    if (failedCount > 0) toast.warning(t('inlineAttachmentsLoadError'));
     setForwardFrom({
-      subject: selectedMessage.subject,
-      body: selectedMessage.body.html || selectedMessage.body.text || '',
+      subject: message.subject,
+      body: message.body.html || message.body.text || '',
+      attachments,
     });
     setReplyTo(null);
     setLoadedDraft(null);
@@ -1085,6 +1238,7 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
     (tabId: string) => {
       const draft = minimizedDrafts.find((d) => d.tabId === tabId);
       if (draft) {
+        composeRequestIdRef.current += 1;
         setLoadedDraft(null);
         setActiveDraftTabId(tabId);
         setReplyTo(null);
@@ -1118,6 +1272,7 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
   }, []);
 
   const handleComposeClose = useCallback(() => {
+    composeRequestIdRef.current += 1;
     setComposeOpen(false);
     setReplyTo(null);
     setForwardFrom(null);
@@ -1128,6 +1283,7 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
   const openDraftForEditing = useCallback(
     async (messageId: string) => {
       if (openingDraftIdRef.current === messageId) return;
+      composeRequestIdRef.current += 1;
       openingDraftIdRef.current = messageId;
       try {
         const res = await fetch(`/api/mail/messages/${messageId}`);
@@ -1272,6 +1428,7 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
     (e) => {
       e.preventDefault();
       if (!composeOpen) {
+        composeRequestIdRef.current += 1;
         setReplyTo(null);
         setForwardFrom(null);
         setLoadedDraft(null);
@@ -1645,6 +1802,7 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
             variant="ghost"
             size="icon"
             onClick={() => {
+              composeRequestIdRef.current += 1;
               setReplyTo(null);
               setForwardFrom(null);
               setLoadedDraft(null);
@@ -1680,6 +1838,7 @@ export default function MailLayout({ children }: { children: React.ReactNode }) 
                 quota={mailboxQuota}
                 onFolderSelect={handleFolderSelect}
                 onCompose={() => {
+                  composeRequestIdRef.current += 1;
                   setReplyTo(null);
                   setForwardFrom(null);
                   setLoadedDraft(null);

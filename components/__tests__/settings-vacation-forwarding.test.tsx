@@ -3,7 +3,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 
 const push = vi.fn();
@@ -496,6 +496,265 @@ describe('Settings auto-reply tab', () => {
     });
   });
 
+  it('rejects an auto-reply schedule whose start is after its end', async () => {
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (String(url) === '/api/mail/vacation') {
+        if (init?.method === 'POST') return response({ success: true });
+        return response({
+          id: 'singleton',
+          isEnabled: true,
+          subject: 'Subject',
+          textBody: 'Body',
+          fromDate: null,
+          toDate: null,
+        });
+      }
+      return response(baseSettings());
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    renderSettings();
+
+    await screen.findByLabelText('settings.autoReply.subjectLabel');
+    fireEvent.click(screen.getByLabelText('settings.autoReply.schedule'));
+    fireEvent.change(screen.getByLabelText('settings.autoReply.startDate'), {
+      target: { value: '2026-12-25' },
+    });
+    fireEvent.change(screen.getByLabelText('settings.autoReply.endDate'), {
+      target: { value: '2026-12-20' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'common.save' }));
+
+    await waitFor(() => {
+      expect(toast.error).toHaveBeenCalledWith('settings.autoReply.scheduleRangeInvalid');
+    });
+    expect(
+      fetchMock.mock.calls.some(
+        ([url, init]) => String(url) === '/api/mail/vacation' && init?.method === 'POST'
+      )
+    ).toBe(false);
+  });
+
+  it('rejects an auto-reply schedule time without a date', async () => {
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (String(url) === '/api/mail/vacation') {
+        if (init?.method === 'POST') return response({ success: true });
+        return response({
+          id: 'singleton',
+          isEnabled: true,
+          subject: 'Subject',
+          textBody: 'Body',
+          fromDate: null,
+          toDate: null,
+        });
+      }
+      return response(baseSettings());
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    renderSettings();
+
+    await screen.findByLabelText('settings.autoReply.subjectLabel');
+    fireEvent.click(screen.getByLabelText('settings.autoReply.schedule'));
+    fireEvent.change(screen.getByLabelText('settings.autoReply.startTime'), {
+      target: { value: '09:00' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'common.save' }));
+
+    await waitFor(() => {
+      expect(toast.error).toHaveBeenCalledWith('settings.autoReply.scheduleDateRequired');
+    });
+    expect(
+      fetchMock.mock.calls.some(
+        ([url, init]) => String(url) === '/api/mail/vacation' && init?.method === 'POST'
+      )
+    ).toBe(false);
+  });
+
+  it('keeps submitted auto-reply values visible until the refetch completes', async () => {
+    let vacationReads = 0;
+    let resolveFresh: (value: Response) => void = () => {};
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (String(url) === '/api/mail/vacation') {
+        if (init?.method === 'POST') return response({ success: true });
+        vacationReads += 1;
+        if (vacationReads === 1) {
+          return response({
+            id: 'singleton',
+            isEnabled: true,
+            subject: 'Old subject',
+            textBody: 'Old body',
+            fromDate: null,
+            toDate: null,
+          });
+        }
+        if (vacationReads === 2) {
+          return new Promise<Response>((resolve) => {
+            resolveFresh = resolve;
+          });
+        }
+        return response({
+          id: 'singleton',
+          isEnabled: true,
+          subject: 'Saved subject',
+          textBody: 'Old body',
+          fromDate: null,
+          toDate: null,
+        });
+      }
+      return response(baseSettings());
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    renderSettings();
+
+    const subject = await screen.findByLabelText('settings.autoReply.subjectLabel');
+    fireEvent.change(subject, { target: { value: 'Saved subject' } });
+    const saveButton = screen.getByRole('button', { name: 'common.save' });
+    await waitFor(() => expect(saveButton).toBeEnabled());
+    fireEvent.click(saveButton);
+
+    await waitFor(() => expect(vacationReads).toBe(2));
+    expect(subject).toHaveValue('Saved subject');
+
+    resolveFresh(
+      response({
+        id: 'singleton',
+        isEnabled: true,
+        subject: 'Saved subject',
+        textBody: 'Old body',
+        fromDate: null,
+        toDate: null,
+      })
+    );
+    await waitFor(() => expect(saveButton).toBeEnabled());
+    expect(subject).toHaveValue('Saved subject');
+  });
+
+  it('keeps saved auto-reply values when the post-save refetch fails', async () => {
+    let vacationReads = 0;
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (String(url) === '/api/mail/vacation') {
+        if (init?.method === 'POST') return response({ success: true });
+        vacationReads += 1;
+        if (vacationReads === 1) {
+          return response({
+            id: 'singleton',
+            isEnabled: true,
+            subject: 'Old subject',
+            textBody: 'Old body',
+            fromDate: null,
+            toDate: null,
+          });
+        }
+        return response({ error: 'Failed to load auto-reply settings' }, 500);
+      }
+      return response(baseSettings());
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    renderSettings();
+
+    const subject = await screen.findByLabelText('settings.autoReply.subjectLabel');
+    fireEvent.change(subject, { target: { value: 'Saved subject' } });
+    fireEvent.change(screen.getByLabelText('settings.autoReply.bodyLabel'), {
+      target: { value: 'Saved body' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'common.save' }));
+
+    await waitFor(() => expect(vacationReads).toBeGreaterThanOrEqual(2));
+    await waitFor(() => {
+      expect(screen.getByLabelText('settings.autoReply.subjectLabel')).toHaveValue(
+        'Saved subject'
+      );
+    });
+    expect(screen.getByLabelText('settings.autoReply.bodyLabel')).toHaveValue('Saved body');
+  });
+
+  it('clears the auto-reply conflict banner when settings are edited', async () => {
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (String(url) === '/api/mail/vacation') {
+        if (init?.method === 'POST') {
+          return response(
+            {
+              error: 'Another Sieve script is active',
+              code: 'active_script_conflict',
+              activeScript: { id: 'script-user', name: 'personal' },
+            },
+            409
+          );
+        }
+        return response({
+          id: 'singleton',
+          isEnabled: false,
+          subject: '',
+          textBody: '',
+          fromDate: null,
+          toDate: null,
+        });
+      }
+      return response(baseSettings());
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    renderSettings();
+
+    fireEvent.click(await screen.findByLabelText('settings.autoReply.enable'));
+    fireEvent.click(screen.getByRole('button', { name: 'common.save' }));
+    await screen.findByText('settings.autoReply.conflictTitle');
+
+    fireEvent.change(screen.getByLabelText('settings.autoReply.subjectLabel'), {
+      target: { value: 'Changed' },
+    });
+    expect(
+      screen.queryByText('settings.autoReply.conflictTitle')
+    ).not.toBeInTheDocument();
+  });
+
+  it('invalidates forwarding and Sieve caches after saving auto-reply', async () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    queryClient.setQueryData(['forwarding-state'], {
+      enabled: false,
+      email: '',
+      keepCopy: true,
+      activeScript: null,
+      conflict: false,
+    });
+    queryClient.setQueryData(['sieve-scripts'], []);
+    const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries');
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (String(url) === '/api/mail/vacation') {
+        if (init?.method === 'POST') return response({ success: true });
+        return response({
+          id: 'singleton',
+          isEnabled: true,
+          subject: 'Subject',
+          textBody: 'Body',
+          fromDate: null,
+          toDate: null,
+        });
+      }
+      return response(baseSettings());
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    renderSettings(queryClient);
+
+    await screen.findByLabelText('settings.autoReply.subjectLabel');
+    fireEvent.click(screen.getByRole('button', { name: 'common.save' }));
+
+    await waitFor(() => {
+      const keys = invalidateSpy.mock.calls.map(
+        ([options]) => (options as { queryKey?: unknown[] } | undefined)?.queryKey?.[0]
+      );
+      expect(keys).toEqual(
+        expect.arrayContaining(['vacation-response', 'forwarding-state', 'sieve-scripts'])
+      );
+    });
+  });
+
   it('shows an unavailable status when the server lacks the vacationresponse capability', async () => {
     vi.stubGlobal(
       'fetch',
@@ -525,6 +784,155 @@ describe('Settings forwarding tab', () => {
   afterEach(() => {
     vi.unstubAllGlobals();
     vi.clearAllMocks();
+  });
+
+  it('saves the undo send window when forwarding is unavailable', async () => {
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (String(url) === '/api/mail/forwarding') {
+        return response({ error: 'Forwarding is not supported by this server' }, 501);
+      }
+      if (String(url) === '/api/settings' && init?.method === 'POST') {
+        return response({ ...baseSettings(), undoSendSeconds: 10 });
+      }
+      return response({ ...baseSettings(), undoSendSeconds: 5 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    renderSettings();
+
+    await screen.findByText('settings.advanced.forwardingUnavailable');
+    const select = screen.getByLabelText('settings.advanced.undoSendLabel');
+    const saveButton = screen.getByRole('button', { name: 'common.save' });
+    expect(saveButton).toBeEnabled();
+
+    fireEvent.change(select, { target: { value: '10' } });
+    fireEvent.click(saveButton);
+
+    await waitFor(() => {
+      const postCall = fetchMock.mock.calls.find(
+        ([url, init]) => String(url) === '/api/settings' && init?.method === 'POST'
+      );
+      expect(postCall).toBeTruthy();
+      expect(JSON.parse(String(postCall![1]?.body))).toMatchObject({ undoSendSeconds: 10 });
+    });
+    expect(
+      fetchMock.mock.calls.some(
+        ([url, init]) => String(url) === '/api/mail/forwarding' && init?.method === 'POST'
+      )
+    ).toBe(false);
+    expect(toast.success).toHaveBeenCalledTimes(1);
+    expect(toast.error).not.toHaveBeenCalled();
+  });
+
+  it('saves the undo send window when Sieve state failed to load', async () => {
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (String(url) === '/api/mail/forwarding') {
+        return response({ error: 'Failed to load forwarding settings' }, 500);
+      }
+      if (String(url) === '/api/settings' && init?.method === 'POST') {
+        return response({ ...baseSettings(), undoSendSeconds: 15 });
+      }
+      return response({ ...baseSettings(), undoSendSeconds: 5 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    renderSettings();
+
+    await screen.findByText('settings.advanced.forwardingLoadError');
+    const select = screen.getByLabelText('settings.advanced.undoSendLabel');
+    const saveButton = screen.getByRole('button', { name: 'common.save' });
+    expect(saveButton).toBeEnabled();
+
+    fireEvent.change(select, { target: { value: '15' } });
+    fireEvent.click(saveButton);
+
+    await waitFor(() => {
+      const postCall = fetchMock.mock.calls.find(
+        ([url, init]) => String(url) === '/api/settings' && init?.method === 'POST'
+      );
+      expect(postCall).toBeTruthy();
+      expect(JSON.parse(String(postCall![1]?.body))).toMatchObject({ undoSendSeconds: 15 });
+    });
+    expect(toast.success).toHaveBeenCalledTimes(1);
+    expect(toast.error).not.toHaveBeenCalled();
+  });
+
+  it('does not rewrite forwarding when only the undo send window changed', async () => {
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (String(url) === '/api/mail/forwarding') {
+        return response({
+          enabled: false,
+          email: '',
+          keepCopy: true,
+          activeScript: null,
+          conflict: false,
+        });
+      }
+      if (String(url) === '/api/settings' && init?.method === 'POST') {
+        return response({ ...baseSettings(), undoSendSeconds: 10 });
+      }
+      return response({ ...baseSettings(), undoSendSeconds: 5 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    renderSettings();
+
+    const select = await screen.findByLabelText('settings.advanced.undoSendLabel');
+    const saveButton = screen.getByRole('button', { name: 'common.save' });
+    await waitFor(() => expect(saveButton).toBeEnabled());
+    fireEvent.change(select, { target: { value: '10' } });
+    fireEvent.click(saveButton);
+
+    await waitFor(() => {
+      expect(
+        fetchMock.mock.calls.some(
+          ([url, init]) => String(url) === '/api/settings' && init?.method === 'POST'
+        )
+      ).toBe(true);
+    });
+    expect(
+      fetchMock.mock.calls.some(
+        ([url, init]) => String(url) === '/api/mail/forwarding' && init?.method === 'POST'
+      )
+    ).toBe(false);
+    expect(toast.success).toHaveBeenCalledTimes(1);
+    expect(toast.error).not.toHaveBeenCalled();
+  });
+
+  it('reports a forwarding save error without a success toast', async () => {
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (String(url) === '/api/mail/forwarding') {
+        if (init?.method === 'POST') {
+          return response({ error: 'Failed to save forwarding settings' }, 500);
+        }
+        return response({
+          enabled: false,
+          email: '',
+          keepCopy: true,
+          activeScript: null,
+          conflict: false,
+        });
+      }
+      return response(baseSettings());
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    renderSettings();
+
+    const enabledToggle = await screen.findByLabelText('settings.advanced.forwardingEnable');
+    const saveButton = screen.getByRole('button', { name: 'settings.advanced.forwardingSave' });
+    await waitFor(() => expect(saveButton).toBeEnabled());
+    fireEvent.click(enabledToggle);
+    fireEvent.change(screen.getByLabelText('settings.advanced.forwardingEmail'), {
+      target: { value: 'destination@example.test' },
+    });
+    fireEvent.click(saveButton);
+
+    await waitFor(() => {
+      expect(toast.error).toHaveBeenCalledWith('settings.advanced.saveError');
+    });
+    expect(toast.success).not.toHaveBeenCalled();
+    expect(toast.error).toHaveBeenCalledTimes(1);
   });
 
   it('requires explicit confirmation before switching from another active Sieve script', async () => {
@@ -569,7 +977,7 @@ describe('Settings forwarding tab', () => {
     fireEvent.change(screen.getByLabelText('settings.advanced.forwardingEmail'), {
       target: { value: 'destination@example.test' },
     });
-    fireEvent.click(screen.getByRole('button', { name: 'common.save' }));
+    fireEvent.click(screen.getByRole('button', { name: 'settings.advanced.forwardingSave' }));
 
     const confirm = await screen.findByRole('button', {
       name: 'settings.advanced.forwardingConflictConfirm',
@@ -586,6 +994,7 @@ describe('Settings forwarding tab', () => {
       email: 'destination@example.test',
       keepCopy: true,
     });
+    expect(toast.success).not.toHaveBeenCalled();
 
     fireEvent.click(confirm);
 
@@ -600,6 +1009,102 @@ describe('Settings forwarding tab', () => {
         keepCopy: true,
         confirmSwitchActiveScriptId: 'script-user',
       });
+    });
+  });
+
+  it('clears the forwarding conflict banner when settings are edited', async () => {
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (String(url) === '/api/mail/forwarding') {
+        if (init?.method === 'POST') {
+          return response(
+            {
+              error: 'Another Sieve script is active',
+              code: 'active_script_conflict',
+              activeScript: { id: 'script-user', name: 'personal' },
+            },
+            409
+          );
+        }
+        return response({
+          enabled: false,
+          email: '',
+          keepCopy: true,
+          activeScript: null,
+          conflict: false,
+        });
+      }
+      return response(baseSettings());
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    renderSettings();
+
+    const enabledToggle = await screen.findByLabelText('settings.advanced.forwardingEnable');
+    const saveButton = screen.getByRole('button', { name: 'settings.advanced.forwardingSave' });
+    await waitFor(() => expect(saveButton).toBeEnabled());
+    fireEvent.click(enabledToggle);
+    fireEvent.change(screen.getByLabelText('settings.advanced.forwardingEmail'), {
+      target: { value: 'destination@example.test' },
+    });
+    fireEvent.click(saveButton);
+
+    await screen.findByText('settings.advanced.forwardingConflictTitle');
+    fireEvent.change(screen.getByLabelText('settings.advanced.forwardingEmail'), {
+      target: { value: 'other@example.test' },
+    });
+    expect(
+      screen.queryByText('settings.advanced.forwardingConflictTitle')
+    ).not.toBeInTheDocument();
+  });
+
+  it('invalidates auto-reply and Sieve caches after saving forwarding', async () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    queryClient.setQueryData(['vacation-response'], { available: false });
+    queryClient.setQueryData(['sieve-scripts'], []);
+    const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries');
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (String(url) === '/api/mail/forwarding') {
+        if (init?.method === 'POST') {
+          return response({
+            enabled: true,
+            email: 'destination@example.test',
+            keepCopy: true,
+            activeScript: { id: 'script-managed', name: 'homemail-forwarding' },
+            conflict: false,
+          });
+        }
+        return response({
+          enabled: false,
+          email: '',
+          keepCopy: true,
+          activeScript: null,
+          conflict: false,
+        });
+      }
+      return response(baseSettings());
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    renderSettings(queryClient);
+
+    const enabledToggle = await screen.findByLabelText('settings.advanced.forwardingEnable');
+    const saveButton = screen.getByRole('button', { name: 'settings.advanced.forwardingSave' });
+    await waitFor(() => expect(saveButton).toBeEnabled());
+    fireEvent.click(enabledToggle);
+    fireEvent.change(screen.getByLabelText('settings.advanced.forwardingEmail'), {
+      target: { value: 'destination@example.test' },
+    });
+    fireEvent.click(saveButton);
+
+    await waitFor(() => {
+      const keys = invalidateSpy.mock.calls.map(
+        ([options]) => (options as { queryKey?: unknown[] } | undefined)?.queryKey?.[0]
+      );
+      expect(keys).toEqual(
+        expect.arrayContaining(['vacation-response', 'forwarding-state', 'sieve-scripts'])
+      );
     });
   });
 
@@ -638,7 +1143,7 @@ describe('Settings forwarding tab', () => {
     });
 
     fireEvent.click(enabledToggle);
-    fireEvent.click(screen.getByRole('button', { name: 'common.save' }));
+    fireEvent.click(screen.getByRole('button', { name: 'settings.advanced.forwardingSave' }));
 
     await waitFor(() => {
       const postCall = fetchMock.mock.calls.find(
@@ -683,7 +1188,7 @@ describe('Settings forwarding tab', () => {
     const emailInput = await screen.findByLabelText('settings.advanced.forwardingEmail');
     expect(emailInput).toHaveValue('cached@example.test');
     const enabledToggle = screen.getByLabelText('settings.advanced.forwardingEnable');
-    const saveButton = screen.getByRole('button', { name: 'common.save' });
+    const saveButton = screen.getByRole('button', { name: 'settings.advanced.forwardingSave' });
     expect(emailInput).toBeDisabled();
     expect(enabledToggle).toBeDisabled();
     expect(saveButton).toBeDisabled();
@@ -766,7 +1271,7 @@ describe('Settings forwarding tab', () => {
 
     const emailInput = await screen.findByLabelText('settings.advanced.forwardingEmail');
     fireEvent.change(emailInput, { target: { value: 'my-draft@example.test' } });
-    const saveButton = screen.getByRole('button', { name: 'common.save' });
+    const saveButton = screen.getByRole('button', { name: 'settings.advanced.forwardingSave' });
     await waitFor(() => {
       expect(saveButton).toBeEnabled();
     });
@@ -845,7 +1350,7 @@ describe('Settings forwarding tab', () => {
 
     const emailInput = await screen.findByLabelText('settings.advanced.forwardingEmail');
     fireEvent.change(emailInput, { target: { value: 'updated@example.test' } });
-    const saveButton = screen.getByRole('button', { name: 'common.save' });
+    const saveButton = screen.getByRole('button', { name: 'settings.advanced.forwardingSave' });
     await waitFor(() => {
       expect(saveButton).toBeEnabled();
     });
@@ -866,6 +1371,102 @@ describe('Settings forwarding tab', () => {
     });
   });
 
+  it('saves the undo send window before a forwarding write finishes', async () => {
+    let resolveForwarding: (value: Response) => void = () => {};
+    const forwardingWrite = new Promise<Response>((resolve) => {
+      resolveForwarding = resolve;
+    });
+    const initialForwarding = {
+      enabled: false,
+      email: '',
+      keepCopy: true,
+      activeScript: null,
+      conflict: false,
+    };
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url === '/api/mail/forwarding') {
+        return init?.method === 'POST' ? forwardingWrite : response(initialForwarding);
+      }
+      if (url === '/api/settings' && init?.method === 'POST') {
+        return response({ ...baseSettings(), undoSendSeconds: 10 });
+      }
+      return response({ ...baseSettings(), undoSendSeconds: 5 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    renderSettings();
+    const forwardingToggle = await screen.findByLabelText('settings.advanced.forwardingEnable');
+    fireEvent.click(forwardingToggle);
+    fireEvent.change(screen.getByLabelText('settings.advanced.forwardingEmail'), {
+      target: { value: 'destination@example.test' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'settings.advanced.forwardingSave' }));
+    await waitFor(() => expect(forwardingToggle).toBeDisabled());
+
+    fireEvent.change(screen.getByLabelText('settings.advanced.undoSendLabel'), {
+      target: { value: '10' },
+    });
+    const saveUndo = screen.getByRole('button', { name: 'common.save' });
+    expect(saveUndo).toBeEnabled();
+    fireEvent.click(saveUndo);
+    await waitFor(() => expect(toast.success).toHaveBeenCalledTimes(1));
+    const settingsPost = fetchMock.mock.calls.find(
+      ([url, init]) => url === '/api/settings' && init?.method === 'POST'
+    );
+    expect(JSON.parse(String(settingsPost?.[1]?.body))).toMatchObject({ undoSendSeconds: 10 });
+    resolveForwarding(response(initialForwarding));
+    await waitFor(() => expect(toast.success).toHaveBeenCalledTimes(2));
+  });
+
+  it('saves the undo send window while forwarding is still loading', async () => {
+    let resolveForwarding: (value: Response) => void = () => {};
+    const forwardingPromise = new Promise<Response>((resolve) => {
+      resolveForwarding = resolve;
+    });
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (String(url) === '/api/mail/forwarding') {
+        return forwardingPromise;
+      }
+      if (String(url) === '/api/settings' && init?.method === 'POST') {
+        return response({ ...baseSettings(), undoSendSeconds: 10 });
+      }
+      return response({ ...baseSettings(), undoSendSeconds: 5 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    renderSettings();
+
+    const select = await screen.findByLabelText('settings.advanced.undoSendLabel');
+    const saveButton = screen.getByRole('button', { name: 'common.save' });
+    fireEvent.change(select, { target: { value: '10' } });
+    expect(saveButton).toBeEnabled();
+    fireEvent.click(saveButton);
+
+    await waitFor(() => {
+      const postCall = fetchMock.mock.calls.find(
+        ([url, init]) => String(url) === '/api/settings' && init?.method === 'POST'
+      );
+      expect(postCall).toBeTruthy();
+      expect(JSON.parse(String(postCall![1]?.body))).toMatchObject({ undoSendSeconds: 10 });
+    });
+    expect(
+      fetchMock.mock.calls.some(
+        ([url, init]) => String(url) === '/api/mail/forwarding' && init?.method === 'POST'
+      )
+    ).toBe(false);
+    expect(toast.success).toHaveBeenCalledTimes(1);
+    expect(toast.error).not.toHaveBeenCalled();
+    resolveForwarding(
+      response({
+        enabled: false,
+        email: '',
+        keepCopy: true,
+        activeScript: null,
+        conflict: false,
+      })
+    );
+  });
+
   it('shows an unavailable status when the server lacks Sieve support', async () => {
     vi.stubGlobal(
       'fetch',
@@ -882,5 +1483,61 @@ describe('Settings forwarding tab', () => {
     expect(
       await screen.findByText('settings.advanced.forwardingUnavailable')
     ).toBeInTheDocument();
+  });
+});
+
+describe('Settings Sieve tab', () => {
+  beforeEach(() => {
+    push.mockClear();
+    pathname = '/en/settings/sieve';
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.clearAllMocks();
+  });
+
+  it('invalidates auto-reply and forwarding caches after deleting a script', async () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    queryClient.setQueryData(['vacation-response'], { available: false });
+    queryClient.setQueryData(['forwarding-state'], {
+      enabled: false,
+      email: '',
+      keepCopy: true,
+      activeScript: null,
+      conflict: false,
+    });
+    const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries');
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (String(url) === '/api/mail/sieve' && init?.method === 'DELETE') {
+        return response({ success: true });
+      }
+      if (String(url) === '/api/mail/sieve') {
+        return response([
+          { id: 'script-1', name: 'personal', isActive: true, content: 'keep;' },
+        ]);
+      }
+      return response(baseSettings());
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    renderSettings(queryClient);
+
+    const scriptName = await screen.findByText('personal');
+    const row = scriptName.closest('div.justify-between') as HTMLElement | null;
+    expect(row).toBeTruthy();
+    const buttons = within(row!).getAllByRole('button');
+    fireEvent.click(buttons[buttons.length - 1]!);
+
+    await waitFor(() => {
+      const keys = invalidateSpy.mock.calls.map(
+        ([options]) => (options as { queryKey?: unknown[] } | undefined)?.queryKey?.[0]
+      );
+      expect(keys).toEqual(
+        expect.arrayContaining(['vacation-response', 'forwarding-state', 'sieve-scripts'])
+      );
+    });
   });
 });

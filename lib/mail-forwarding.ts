@@ -209,36 +209,59 @@ export async function applyForwardingSettings(
   }
 
   const { scripts, state } = await listScripts(accountId, provider);
-  const managed = scripts.find((script) => script.name === FORWARDING_SCRIPT_NAME);
-  const active = scripts.find((script) => script.isActive) ?? null;
-  if (
-    active &&
-    active.id !== managed?.id &&
-    input.confirmSwitchActiveScriptId !== active.id
-  ) {
-    throw new ForwardingScriptConflictError(toScriptRef(active));
-  }
 
   const content = buildForwardingSieveScript(rawEmail, keepCopy);
-  let result: { id: string; blobId: string };
-  try {
-    result = await provider.createOrUpdateSieveScript({
-      accountId,
-      existingId: managed?.id,
-      name: FORWARDING_SCRIPT_NAME,
-      content,
-      activate: true,
-      ...(state ? { ifInState: state } : {}),
-    });
-  } catch (error) {
-    if (error instanceof SieveStateMismatchError) {
+  let result: { id: string; blobId: string } | undefined;
+  let listed: { scripts: SieveScript[]; state?: string } = { scripts, state };
+  for (let attempt = 0; attempt < 2 && !result; attempt += 1) {
+    if (attempt > 0) {
+      listed = await listScripts(accountId, provider);
+    }
+    const managedScript = listed.scripts.find(
+      (script) => script.name === FORWARDING_SCRIPT_NAME
+    );
+    const activeScript = listed.scripts.find((script) => script.isActive) ?? null;
+    if (
+      activeScript &&
+      activeScript.id !== managedScript?.id &&
+      input.confirmSwitchActiveScriptId !== activeScript.id
+    ) {
+      throw new ForwardingScriptConflictError(toScriptRef(activeScript));
+    }
+    try {
+      result = await provider.createOrUpdateSieveScript({
+        accountId,
+        existingId: managedScript?.id,
+        name: FORWARDING_SCRIPT_NAME,
+        content,
+        activate: true,
+        ...(listed.state ? { ifInState: listed.state } : {}),
+      });
+    } catch (error) {
+      if (!(error instanceof SieveStateMismatchError)) {
+        throw error;
+      }
       const latest = await listScripts(accountId, provider);
+      const latestManaged = latest.scripts.find(
+        (script) => script.name === FORWARDING_SCRIPT_NAME
+      );
       const latestActive = latest.scripts.find((script) => script.isActive) ?? null;
-      if (latestActive && latestActive.id !== managed?.id) {
+      if (latestActive && latestActive.id !== latestManaged?.id) {
         throw new ForwardingScriptConflictError(toScriptRef(latestActive));
       }
+      // A parallel request may have created the managed script first; retry
+      // against that script instead of reporting it as a foreign conflict.
+      const createdByParallelRequest = Boolean(
+        latestManaged && latestManaged.id !== managedScript?.id
+      );
+      if (!createdByParallelRequest || attempt === 1) {
+        throw error;
+      }
+      listed = latest;
     }
-    throw error;
+  }
+  if (!result) {
+    throw new Error('Forwarding Sieve script update did not complete');
   }
 
   return {

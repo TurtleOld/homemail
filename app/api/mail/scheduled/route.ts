@@ -71,9 +71,22 @@ export async function POST(request: NextRequest) {
     }
 
     const provider = getMailProviderForAccount(session.accountId);
-    await retryMigratedScheduledMessage(session.accountId, data.id);
+    const retry = await retryMigratedScheduledMessage(session.accountId, data.id);
+    if (retry === 'not_found') {
+      return NextResponse.json({ error: 'Scheduled message not found', code: retry }, { status: 404 });
+    }
+    if (retry === 'not_retryable') {
+      return NextResponse.json({ error: 'Scheduled message cannot be retried', code: retry }, { status: 409 });
+    }
     await migrateLegacyScheduledMessages(session.accountId, provider);
-    return NextResponse.json({ success: true });
+    const migrated = await listMigratedScheduledMessages(session.accountId);
+    const record = migrated.find((item) => item.id === data.id) ?? null;
+    const outcome = !record
+      ? 'migrated'
+      : record.status === 'retained'
+        ? 'retained'
+        : 'failed';
+    return NextResponse.json({ success: true, outcome, ...(record ? { record } : {}) });
   } catch (error) {
     const reauthorization = oauthReauthorizationResponse(error);
     if (reauthorization) {

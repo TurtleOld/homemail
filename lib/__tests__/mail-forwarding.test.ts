@@ -282,6 +282,46 @@ describe('applyForwardingSettings', () => {
     ]);
   });
 
+  it('updates the managed script when a parallel request creates it first', async () => {
+    const sieve = createSieveProvider([]);
+    const original = sieve.createOrUpdateSieveScript.getMockImplementation();
+    if (!original) {
+      throw new Error('fixture is missing the createOrUpdate implementation');
+    }
+    sieve.createOrUpdateSieveScript.mockImplementationOnce(async (params) => {
+      await original({
+        ...params,
+        existingId: undefined,
+        name: FORWARDING_SCRIPT_NAME,
+        content: 'redirect "other@example.test";\nkeep;\n',
+        activate: true,
+        ifInState: undefined,
+      });
+      return original(params);
+    });
+
+    const state = await applyForwardingSettings('account-1', sieve.provider, {
+      enabled: true,
+      email: 'destination@example.test',
+      keepCopy: false,
+    });
+
+    expect(state).toMatchObject({
+      enabled: true,
+      email: 'destination@example.test',
+      keepCopy: false,
+      conflict: false,
+    });
+    expect(sieve.contentById()).toEqual([
+      {
+        id: expect.any(String),
+        name: FORWARDING_SCRIPT_NAME,
+        isActive: true,
+        content: 'redirect "destination@example.test";\n',
+      },
+    ]);
+  });
+
   it('rethrows state mismatch when no other script becomes active before the write', async () => {
     const sieve = createSieveProvider([
       { id: 'script-user', name: 'personal', content: 'keep;', isActive: false },

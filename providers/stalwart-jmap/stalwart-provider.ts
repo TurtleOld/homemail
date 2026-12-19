@@ -3421,6 +3421,8 @@ export class StalwartJMAPProvider implements MailProvider {
           'subject',
           'bodyValues',
           'htmlBody',
+          'attachments',
+          'bodyStructure',
           'inReplyTo',
           'references',
         ],
@@ -3441,6 +3443,7 @@ export class StalwartJMAPProvider implements MailProvider {
           async () => undefined
         )) || '';
 
+      const attachments = draftAttachmentsFromMessage(extractAttachmentsFromEmail(email));
       return {
         id: email.id,
         to: email.to?.map((t) => t.email) || [],
@@ -3448,6 +3451,7 @@ export class StalwartJMAPProvider implements MailProvider {
         bcc: email.bcc?.map((b) => b.email),
         subject: email.subject || '',
         html,
+        ...(attachments.length > 0 ? { attachments } : {}),
         ...(email.inReplyTo?.[0] ? { inReplyTo: email.inReplyTo[0] } : {}),
         ...(email.references?.length ? { references: email.references } : {}),
       };
