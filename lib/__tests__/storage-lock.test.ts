@@ -101,4 +101,115 @@ describe('storage read-modify-write transactions', () => {
     const entries = await fs.readdir(dataDir);
     expect(entries.filter((entry) => entry.endsWith('.lock'))).toEqual([]);
   });
+
+  it('aborts a transaction when the database file is replaced without a background read', async () => {
+    const Database = (await import('better-sqlite3')).default;
+    const {
+      createStorageSchema,
+      getStorageDatabase,
+      runStorageRead,
+      runStorageWrite,
+      withStorageTransaction,
+    } = await import('@/lib/database');
+    await getStorageDatabase();
+
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let markStarted!: () => void;
+    const started = new Promise<void>((resolve) => {
+      markStarted = resolve;
+    });
+
+    const transaction = withStorageTransaction(async () => {
+      await runStorageWrite((db) => {
+        db.prepare('INSERT INTO meta (key, value) VALUES (?, ?)').run('transaction', 'uncommitted');
+      });
+      markStarted();
+      await gate;
+      return 'done';
+    });
+    await started;
+
+    const dbPath = path.join(dataDir, 'homemail.db');
+    const replacementPath = path.join(dataDir, 'replacement.db');
+    const replacement = new Database(replacementPath);
+    createStorageSchema(replacement);
+    replacement.close();
+    await fs.rename(replacementPath, dbPath);
+
+    release();
+    await expect(transaction).rejects.toMatchObject({ code: 'STORAGE_DATABASE_REPLACED' });
+
+    const replaced = new Database(dbPath, { readonly: true });
+    try {
+      expect(
+        replaced.prepare('SELECT 1 FROM meta WHERE key = ?').get('transaction'),
+      ).toBeUndefined();
+    } finally {
+      replaced.close();
+    }
+    await runStorageWrite((db) => {
+      db.prepare('INSERT INTO meta (key, value) VALUES (?, ?)').run('after', 'ok');
+    });
+    await expect(
+      runStorageRead((db) => db.prepare('SELECT value FROM meta WHERE key = ?').get('after')),
+    ).resolves.toEqual({ value: 'ok' });
+  });
+
+  it('keeps an active write transaction open when a background read sees a replaced file', async () => {
+    const Database = (await import('better-sqlite3')).default;
+    const { createStorageSchema, getStorageDatabase, runStorageRead, runStorageWrite, withStorageTransaction } =
+      await import('@/lib/database');
+    await getStorageDatabase();
+
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let markStarted!: () => void;
+    const started = new Promise<void>((resolve) => {
+      markStarted = resolve;
+    });
+
+    const transaction = withStorageTransaction(async () => {
+      markStarted();
+      await gate;
+      await runStorageWrite((db) => {
+        db.prepare('INSERT INTO meta (key, value) VALUES (?, ?)').run('transaction', 'committed');
+      });
+      return 'done';
+    });
+    await started;
+
+    const dbPath = path.join(dataDir, 'homemail.db');
+    const replacementPath = path.join(dataDir, 'replacement.db');
+    const replacement = new Database(replacementPath);
+    createStorageSchema(replacement);
+    replacement.close();
+    await fs.rename(replacementPath, dbPath);
+
+    await expect(runStorageRead((db) => db.prepare('SELECT 1 AS value').get())).resolves.toEqual({
+      value: 1,
+    });
+
+    release();
+    await expect(transaction).rejects.toMatchObject({ code: 'STORAGE_DATABASE_REPLACED' });
+
+    const replaced = new Database(dbPath, { readonly: true });
+    try {
+      expect(
+        replaced.prepare('SELECT 1 FROM meta WHERE key = ?').get('transaction'),
+      ).toBeUndefined();
+    } finally {
+      replaced.close();
+    }
+    await runStorageWrite((db) => {
+      db.prepare('INSERT INTO meta (key, value) VALUES (?, ?)').run('after', 'ok');
+    });
+    await expect(
+      runStorageRead((db) => db.prepare('SELECT value FROM meta WHERE key = ?').get('after')),
+    ).resolves.toEqual({ value: 'ok' });
+  });
 });

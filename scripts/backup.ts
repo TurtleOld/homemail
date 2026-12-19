@@ -5,6 +5,7 @@ import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import Database from 'better-sqlite3';
+import { isLegacyOAuthFile } from '@/lib/legacy-json-migration';
 
 const execFileAsync = promisify(execFile);
 
@@ -18,6 +19,8 @@ const TAG_LENGTH = 16;
 const SALT_LENGTH = 16;
 const MIN_ENCRYPTION_KEY_LENGTH = 32;
 const DATABASE_FILENAME = 'homemail.db';
+const DATA_DIR_MODE = 0o700;
+const DATA_FILE_MODE = 0o600;
 
 /** Prefix of the archive format that carries a per-archive key salt. */
 const BACKUP_MAGIC = Buffer.from('HOMEMAIL-BACKUP-V2\n', 'utf8');
@@ -37,6 +40,7 @@ const TRANSIENT_FILE_PATTERN = /(\.tmp\.|\.tmp$|\.lock$|-wal$|-shm$|-journal$|^\
  * left, so a backup would only keep an obsolete secret in rotation.
  */
 const OBSOLETE_DATA_FILES = new Set(['credentials.enc']);
+const LEGACY_MIGRATION_MARKER_KEY = 'legacy-json-migrated';
 
 function getEncryptionSecret(): string {
   const secret = process.env.BACKUP_ENCRYPTION_KEY || process.env.SESSION_SECRET;
@@ -62,12 +66,147 @@ async function encryptBackup(data: Buffer, secret: string): Promise<Buffer> {
   return Buffer.concat([BACKUP_MAGIC, salt, iv, tag, encrypted]);
 }
 
+/**
+ * Reject a symbolic link before opening a database file or changing permissions.
+ *
+ * Args:
+ *   filePath: Path to inspect.
+ *   options: Set `missingOk` when the path may not exist yet.
+ *
+ * Raises:
+ *   Error: The path is a symbolic link or cannot be inspected.
+ */
+async function assertNoSymlinkTarget(
+  filePath: string,
+  options: { missingOk?: boolean } = {},
+): Promise<void> {
+  try {
+    const stats = await fs.lstat(filePath);
+    if (stats.isSymbolicLink()) {
+      throw new Error(`Refusing to use a symlink: ${filePath}`);
+    }
+  } catch (error) {
+    if (options.missingOk && (error as NodeJS.ErrnoException).code === 'ENOENT') {
+      return;
+    }
+    throw error;
+  }
+}
+
+/**
+ * Restrict a path to the expected owner-only mode and verify the result.
+ *
+ * Args:
+ *   filePath: Path to tighten.
+ *   mode: Expected permission bits.
+ *   options: Set `missingOk` when the path may not exist yet.
+ */
+async function ensureOwnerOnly(
+  filePath: string,
+  mode: number,
+  options: { missingOk?: boolean } = {},
+): Promise<void> {
+  let before;
+  try {
+    before = await fs.lstat(filePath);
+  } catch (error) {
+    if (options.missingOk && (error as NodeJS.ErrnoException).code === 'ENOENT') {
+      return;
+    }
+    throw error;
+  }
+  if (before.isSymbolicLink()) {
+    throw new Error(`Refusing to use a symlink: ${filePath}`);
+  }
+  try {
+    await fs.chmod(filePath, mode);
+  } catch {
+    // The check below decides whether the path is still too wide.
+  }
+  const stats = await fs.lstat(filePath);
+  if (stats.isSymbolicLink()) {
+    throw new Error(`Refusing to use a symlink: ${filePath}`);
+  }
+  const actual = stats.mode & 0o777;
+  if (actual !== mode) {
+    throw Object.assign(
+      new Error(
+        `Insecure permissions on ${filePath}: expected 0${mode.toString(8)}, got 0${actual.toString(8)}`,
+      ),
+      { code: 'STORAGE_INSECURE_PERMISSIONS' },
+    );
+  }
+}
+
+/**
+ * Reject symbolic links at the database and sidecar paths before SQLite opens them.
+ *
+ * Args:
+ *   dbPath: Live HomeMail database path.
+ */
+async function assertSafeDatabaseTargets(dbPath: string): Promise<void> {
+  await Promise.all([
+    assertNoSymlinkTarget(dbPath),
+    assertNoSymlinkTarget(`${dbPath}-wal`, { missingOk: true }),
+    assertNoSymlinkTarget(`${dbPath}-shm`, { missingOk: true }),
+  ]);
+}
+
+/**
+ * Ensure a directory exists as a real owner-only directory, rejecting a
+ * symlink at the destination path.
+ *
+ * Args:
+ *   dirPath: Directory to create or verify.
+ */
+async function ensureSafeDirectory(dirPath: string): Promise<void> {
+  try {
+    const stats = await fs.lstat(dirPath);
+    if (stats.isSymbolicLink() || !stats.isDirectory()) {
+      throw new Error(`Backup directory is not a regular directory: ${dirPath}`);
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+      throw error;
+    }
+    await fs.mkdir(dirPath, { recursive: true, mode: DATA_DIR_MODE });
+  }
+  await ensureOwnerOnly(dirPath, DATA_DIR_MODE);
+}
+
 async function ensureBackupDir(): Promise<void> {
   try {
-    await fs.mkdir(BACKUP_DIR, { recursive: true });
+    await ensureSafeDirectory(BACKUP_DIR);
   } catch (error) {
     console.error('Failed to create backup directory:', error);
     throw error;
+  }
+}
+
+/**
+ * Tell whether the live database records a completed legacy JSON migration.
+ *
+ * Args:
+ *   dbPath: Live HomeMail database file.
+ *
+ * Returns:
+ *   True when the `legacy-json-migrated` marker exists.
+ */
+async function hasLegacyMigrationMarker(dbPath: string): Promise<boolean> {
+  await assertSafeDatabaseTargets(dbPath);
+  const db = new Database(dbPath, { readonly: true, fileMustExist: true });
+  try {
+    const metaTable = db
+      .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta'")
+      .get();
+    if (!metaTable) {
+      return false;
+    }
+    return Boolean(
+      db.prepare('SELECT 1 FROM meta WHERE key = ?').get(LEGACY_MIGRATION_MARKER_KEY),
+    );
+  } finally {
+    db.close();
   }
 }
 
@@ -118,15 +257,23 @@ export async function listBackupEntries(dataDir: string, backupDir: string): Pro
  *
  * `VACUUM INTO` reads committed data including frames that still live in the
  * WAL file, so the snapshot does not need to copy or checkpoint the sidecars.
+ * The live database is opened read-only and its file and WAL sidecars are
+ * verified to be owner-only so reading a backup source never widens modes.
  *
  * Args:
  *   sourcePath: Live HomeMail database.
  *   destinationPath: File to create inside the backup staging directory.
  */
-function snapshotDatabase(sourcePath: string, destinationPath: string): void {
-  const db = new Database(sourcePath);
+async function snapshotDatabase(sourcePath: string, destinationPath: string): Promise<void> {
+  await assertSafeDatabaseTargets(sourcePath);
+  const db = new Database(sourcePath, { readonly: true });
   try {
     db.pragma('busy_timeout = 5000');
+    await Promise.all([
+      ensureOwnerOnly(sourcePath, DATA_FILE_MODE),
+      ensureOwnerOnly(`${sourcePath}-wal`, DATA_FILE_MODE, { missingOk: true }),
+      ensureOwnerOnly(`${sourcePath}-shm`, DATA_FILE_MODE, { missingOk: true }),
+    ]);
     const escaped = destinationPath.replace(/'/g, "''");
     db.exec(`VACUUM INTO '${escaped}'`);
   } finally {
@@ -146,6 +293,7 @@ function snapshotDatabase(sourcePath: string, destinationPath: string): void {
  */
 async function createBackup(): Promise<string> {
   const secret = getEncryptionSecret();
+  await ensureSafeDirectory(DATA_DIR);
   await ensureBackupDir();
 
   const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
@@ -162,6 +310,17 @@ async function createBackup(): Promise<string> {
       console.log('No files to backup');
       return '';
     }
+    if (entries.includes(DATABASE_FILENAME)) {
+      const legacyOAuthEntries = entries.filter((entry) => isLegacyOAuthFile(entry));
+      if (
+        legacyOAuthEntries.length > 0 &&
+        !(await hasLegacyMigrationMarker(path.join(DATA_DIR, DATABASE_FILENAME)))
+      ) {
+        throw new Error(
+          `DATA_DIR contains an unmigrated legacy OAuth file (${legacyOAuthEntries.join(', ')}) alongside ${DATABASE_FILENAME}; complete the migration before backing up`,
+        );
+      }
+    }
 
     await fs.mkdir(stagingDir, { mode: 0o700 });
     const stagedEntries: string[] = [];
@@ -170,8 +329,8 @@ async function createBackup(): Promise<string> {
       const source = path.join(DATA_DIR, entry);
       const destination = path.join(stagingDir, entry);
       if (entry === DATABASE_FILENAME) {
-        snapshotDatabase(source, destination);
-        await fs.chmod(destination, 0o600);
+        await snapshotDatabase(source, destination);
+        await ensureOwnerOnly(destination, DATA_FILE_MODE);
       } else {
         await fs.cp(source, destination, { recursive: true });
       }
@@ -191,8 +350,9 @@ async function createBackup(): Promise<string> {
     const tempBackupPath = `${backupPath}.tmp.${process.pid}.${crypto.randomUUID()}`;
     try {
       await fs.writeFile(tempBackupPath, encryptedData, { mode: 0o600 });
-      await fs.chmod(tempBackupPath, 0o600);
+      await ensureOwnerOnly(tempBackupPath, DATA_FILE_MODE);
       await fs.rename(tempBackupPath, backupPath);
+      await ensureOwnerOnly(backupPath, DATA_FILE_MODE);
     } catch (error) {
       await fs.rm(tempBackupPath, { force: true });
       throw error;

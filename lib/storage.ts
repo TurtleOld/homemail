@@ -19,6 +19,7 @@ export interface StoredSession {
 }
 
 const STORAGE_KEY_RE = /^[a-zA-Z0-9_\-:@.+]{1,256}$/;
+const SESSION_CLEANUP_INTERVAL_MS = 60 * 60 * 1000;
 
 /**
  * Validate a storage slot key before it reaches SQL.
@@ -150,6 +151,16 @@ export async function loadSessions(): Promise<Map<string, StoredSession>> {
   }
 
   return sessions;
+}
+
+/**
+ * Delete session rows whose expiry has passed.
+ */
+export async function cleanupExpiredSessions(): Promise<void> {
+  const now = Date.now();
+  await runStorageWrite((db) => {
+    db.prepare('DELETE FROM sessions WHERE expires_at <= ?').run(now);
+  });
 }
 
 /**
@@ -450,4 +461,16 @@ export async function withStorageLock<T>(
     assertValidStorageKey(key);
   }
   return withStorageTransaction(fn, orderedKeys.join(','));
+}
+
+if (typeof setInterval !== 'undefined') {
+  const sessionCleanupTimer = setInterval(() => {
+    cleanupExpiredSessions().catch((error) => {
+      logger.error(
+        '[storage] Failed to cleanup expired sessions',
+        error instanceof Error ? error.name : 'unknown',
+      );
+    });
+  }, SESSION_CLEANUP_INTERVAL_MS);
+  (sessionCleanupTimer as { unref?: () => void }).unref?.();
 }

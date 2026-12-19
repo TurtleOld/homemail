@@ -181,11 +181,11 @@ export async function cleanupExpiredStates(): Promise<void> {
   });
 }
 
-// Cleanup expired states every 5 minutes
 if (typeof setInterval !== 'undefined') {
-  setInterval(() => {
+  const cleanupTimer = setInterval(() => {
     cleanupExpiredStates().catch((err) => {
       console.error('Failed to cleanup expired OAuth states:', err);
     });
   }, 5 * 60 * 1000);
+  (cleanupTimer as { unref?: () => void }).unref?.();
 }

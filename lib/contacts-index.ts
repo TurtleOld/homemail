@@ -17,26 +17,26 @@ type Db = Database.Database;
  */
 export function replaceContactsIndex(db: Db, accountId: string, contacts: unknown): void {
   db.prepare('DELETE FROM contacts WHERE account_id = ?').run(accountId);
+  db.prepare('DELETE FROM contacts_fts WHERE account_id = ?').run(accountId);
 
   if (!Array.isArray(contacts)) {
     return;
   }
 
-  db.prepare('DELETE FROM contacts_fts WHERE account_id = ?').run(accountId);
-
   const insert = db.prepare(
     `INSERT INTO contacts (account_id, id, email_lower, name_lower, data, position)
-     VALUES (?, ?, ?, ?, ?, ?)
-     ON CONFLICT(account_id, id) DO UPDATE SET
-       email_lower = excluded.email_lower,
-       name_lower = excluded.name_lower,
-       data = excluded.data,
-       position = excluded.position`,
+     VALUES (?, ?, ?, ?, ?, ?)`,
   );
   const insertFts = db.prepare(
     'INSERT INTO contacts_fts (account_id, id, email, name) VALUES (?, ?, ?, ?)',
   );
 
+  // Keep the last document for a repeated id so the base table and its FTS
+  // mirror hold exactly one row per contact.
+  const entries = new Map<
+    string,
+    { id: string; email: string; name: string | null; data: string; position: number }
+  >();
   contacts.forEach((entry, position) => {
     if (!entry || typeof entry !== 'object') {
       return;
@@ -49,17 +49,19 @@ export function replaceContactsIndex(db: Db, accountId: string, contacts: unknow
 
     const email = typeof contact.email === 'string' ? contact.email.toLowerCase() : '';
     const name = typeof contact.name === 'string' ? contact.name.toLowerCase() : null;
-
-    insert.run(
-      accountId,
-      contact.id,
+    entries.set(contact.id, {
+      id: contact.id,
       email,
       name,
-      JSON.stringify(entry),
+      data: JSON.stringify(entry),
       position,
-    );
-    insertFts.run(accountId, contact.id, email, name ?? '');
+    });
   });
+
+  for (const entry of entries.values()) {
+    insert.run(accountId, entry.id, entry.email, entry.name, entry.data, entry.position);
+    insertFts.run(accountId, entry.id, entry.email, entry.name ?? '');
+  }
 }
 
 /**

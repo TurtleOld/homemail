@@ -127,6 +127,28 @@ describe('sessions storage', () => {
     await expect(countAccountSessions('account-3')).resolves.toBe(0);
   });
 
+  it('removes expired sessions during periodic cleanup and keeps live ones', async () => {
+    const { runStorageRead, runStorageWrite } = await import('@/lib/database');
+    const { saveSession, cleanupExpiredSessions } = await import('@/lib/storage');
+    await saveSession(liveSession('live'));
+    await runStorageWrite((db) => {
+      const insert = db.prepare(
+        'INSERT INTO sessions (session_id, account_id, email, expires_at, cookie_value) VALUES (?, ?, ?, ?, ?)',
+      );
+      insert.run('dead-1', 'account-1', 'user@example.test', Date.now() - 1_000, 'cookie-dead-1');
+      insert.run('dead-2', 'account-1', 'user@example.test', Date.now() - 2_000, 'cookie-dead-2');
+    });
+
+    await cleanupExpiredSessions();
+
+    const ids = await runStorageRead((db) =>
+      (db.prepare('SELECT session_id FROM sessions ORDER BY session_id').all() as Array<{
+        session_id: string;
+      }>).map((row) => row.session_id),
+    );
+    expect(ids).toEqual(['live']);
+  });
+
   it('persists sessions in homemail.db instead of sessions.json', async () => {
     const { saveSession } = await import('@/lib/storage');
     await saveSession(liveSession('session-1'));

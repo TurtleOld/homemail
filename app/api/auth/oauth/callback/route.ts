@@ -360,7 +360,8 @@ export async function GET(request: NextRequest) {
     // Sign-in is serialized with refresh and logout for the account: a logout
     // that runs while the token is being stored must not delete it afterwards,
     // and vice versa.
-    const sessionId = await withAccountTokenLock(accountId, async () => {
+    const sessionId = await withAccountTokenLock(accountId, async (lease) => {
+      await lease?.assertHeld();
       await tokenStore.saveToken(accountId, {
         accessToken: tokenData.access_token,
         tokenType: tokenData.token_type || 'Bearer',
@@ -369,6 +370,7 @@ export async function GET(request: NextRequest) {
         scopes: tokenData.scope?.split(' ') ?? [...STALWART_OAUTH_SCOPES],
       });
 
+      await lease?.assertHeld();
       // The grant the previous token belonged to is gone; a failure recorded
       // against it would keep refusing this new token for the rest of its
       // cooldown.
@@ -388,6 +390,7 @@ export async function GET(request: NextRequest) {
       }
 
       // 8. Create app session (httpOnly cookie)
+      await lease?.assertHeld();
       return createSession(accountId, email, request);
     });
 

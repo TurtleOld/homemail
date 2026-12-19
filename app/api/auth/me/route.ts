@@ -49,18 +49,28 @@ export async function GET() {
         // Keeping the session would bounce the user between the mail page and
         // sign-in, since the middleware bounces the other way. The revoked
         // token goes too: it cannot be revived and would only be retried.
-        await deleteSession();
-        // The deletion is serialized with sign-in and refresh for the account
+        // The cleanup is serialized with sign-in and refresh for the account
         // and pinned to the record this request acted on, so a token stored by
         // a re-authorization is left alone.
-        await withAccountTokenLock(session.accountId, async () => {
-          await tokenStore.deleteTokenIfMatches(session.accountId, observedToken);
-        }).catch((error: unknown) => {
+        try {
+          await withAccountTokenLock(session.accountId, async (lease) => {
+            await lease?.assertHeld();
+            await tokenStore.deleteTokenIfMatches(session.accountId, observedToken);
+            await lease?.assertHeld();
+            await deleteSession();
+          });
+        } catch (error: unknown) {
           logger.warn(
             '[api/auth/me] Failed to drop the rejected OAuth token:',
             error instanceof Error ? error.message : error
           );
-        });
+          // A 401 still carrying the session cookie traps the browser in a
+          // /login <-> /mail redirect loop; report a retryable outage instead.
+          return NextResponse.json(
+            { error: 'Session cleanup temporarily unavailable', retryable: true },
+            { status: 503 }
+          );
+        }
         logger.info(`[api/auth/me] Cleared an unusable session for ${session.accountId}`);
         return NextResponse.json(
           { error: 'OAuth authorization required', requiresOAuth: true },
