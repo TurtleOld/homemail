@@ -1,13 +1,13 @@
 /**
  * Forwarding through the managed homemail-forwarding Sieve script.
  *
- * The managed script is the only script HomeMail creates, updates or deletes.
+ * homemail-forwarding is the only script HomeMail creates, updates or deletes.
  * Enabling forwarding while another script is active requires explicit
- * confirmation, and disabling forwarding leaves every other script untouched.
+ * confirmation. Disabling forwarding can reactivate Stalwart's system script.
  */
 
 import { beforeEach, describe, expect, it } from 'vitest';
-import type { MailProvider } from '@/providers/mail-provider';
+import { SieveStateMismatchError, type MailProvider } from '@/providers/mail-provider';
 import { UnsupportedCapabilityError } from '@/providers/stalwart-jmap/jmap-capabilities';
 import {
   FORWARDING_SCRIPT_NAME,
@@ -218,9 +218,71 @@ describe('applyForwardingSettings', () => {
     expect(contentById().map((script) => script.id)).toEqual(['script-user']);
   });
 
+  it('reactivates the system managed script when forwarding is turned off', async () => {
+    const systemContent = 'if false { vacation "Away"; }\n';
+    const {
+      provider,
+      contentById,
+      activateSieveScript,
+      createOrUpdateSieveScript,
+    } = createSieveProvider([
+      {
+        id: 'script-managed',
+        name: FORWARDING_SCRIPT_NAME,
+        content:
+          'require ["include"];\ninclude :personal :optional "managed";\nredirect "old@example.test";\nkeep;\n',
+        isActive: true,
+      },
+      {
+        id: 'managed',
+        name: 'managed',
+        content: systemContent,
+        isActive: false,
+      },
+    ]);
+
+    const state = await applyForwardingSettings('account-1', provider, { enabled: false });
+
+    expect(state).toEqual({
+      enabled: false,
+      email: '',
+      keepCopy: true,
+      activeScript: { id: 'managed', name: 'managed' },
+      conflict: false,
+    });
+    expect(activateSieveScript).toHaveBeenCalledWith('managed', 'account-1', {
+      ifInState: 'state-2',
+    });
+    expect(createOrUpdateSieveScript).not.toHaveBeenCalled();
+    expect(contentById()).toEqual([
+      { id: 'managed', name: 'managed', isActive: true, content: systemContent },
+    ]);
+  });
+
+  it('reactivates the system script on retry after forwarding was already deleted', async () => {
+    const { provider, contentById, activateSieveScript } = createSieveProvider([
+      { id: 'forwarding', name: FORWARDING_SCRIPT_NAME, content: 'keep;', isActive: true },
+      { id: 'managed', name: 'managed', content: 'keep;', isActive: false },
+    ]);
+    activateSieveScript.mockRejectedValueOnce(new SieveStateMismatchError('Sieve state changed'));
+
+    await expect(applyForwardingSettings('account-1', provider, { enabled: false }))
+      .rejects.toBeInstanceOf(SieveStateMismatchError);
+    expect(contentById()).toEqual([
+      { id: 'managed', name: 'managed', isActive: false, content: 'keep;' },
+    ]);
+
+    await expect(applyForwardingSettings('account-1', provider, { enabled: false }))
+      .resolves.toMatchObject({ enabled: false, activeScript: { id: 'managed', name: 'managed' } });
+    expect(contentById()).toEqual([
+      { id: 'managed', name: 'managed', isActive: true, content: 'keep;' },
+    ]);
+  });
+
   it('deletes an inactive managed script without deactivating the active user script', async () => {
     const { provider, contentById, deleteSieveScript } = createSieveProvider([
       { id: 'script-user', name: 'personal', content: 'keep;', isActive: true },
+      { id: 'managed', name: 'managed', content: 'keep;', isActive: false },
       {
         id: 'script-managed',
         name: FORWARDING_SCRIPT_NAME,
@@ -237,6 +299,7 @@ describe('applyForwardingSettings', () => {
     });
     expect(contentById()).toEqual([
       { id: 'script-user', name: 'personal', isActive: true, content: 'keep;' },
+      { id: 'managed', name: 'managed', content: 'keep;', isActive: false },
     ]);
     expect(state).toMatchObject({
       enabled: false,

@@ -84,6 +84,9 @@ export function createSieveProvider(
       if (id) {
         const existing = scripts.find((script) => script.id === id);
         if (!existing) throw new Error(`missing script ${id}`);
+        if (existing.id === 'managed' || existing.name === 'managed') {
+          throw new Error(`SieveScript/set update failed: read-only script ${existing.id}`);
+        }
         existing.name = params.name;
         existing.blobId = blobId;
       } else {
@@ -101,6 +104,33 @@ export function createSieveProvider(
       }
       state++;
       return { id, blobId };
+    }
+  );
+  /**
+   * Activates an existing script without touching its content.
+   *
+   * Args:
+   *   id: Identifier of the script to activate.
+   *   _accountId: Account owning the script.
+   *   options: Optional Sieve state guard.
+   */
+  const activateSieveScript = vi.fn(
+    async (
+      id: string,
+      _accountId: string,
+      options: { ifInState?: string } = {}
+    ) => {
+      if (options.ifInState !== undefined && options.ifInState !== `state-${state}`) {
+        throw new SieveStateMismatchError(
+          'SieveScript/set error (stateMismatch): state changed'
+        );
+      }
+      const script = scripts.find((candidate) => candidate.id === id);
+      if (!script) throw new Error(`missing script ${id}`);
+      for (const candidate of scripts) {
+        candidate.isActive = candidate.id === id;
+      }
+      state++;
     }
   );
   const deleteSieveScript = vi.fn(
@@ -133,6 +163,7 @@ export function createSieveProvider(
     getSieveScripts,
     getSieveScriptContent,
     createOrUpdateSieveScript,
+    activateSieveScript,
     deleteSieveScript,
   } as unknown as MailProvider;
 
@@ -147,6 +178,7 @@ export function createSieveProvider(
         content: contentByBlob.get(script.blobId) ?? '',
       })),
     createOrUpdateSieveScript,
+    activateSieveScript,
     deleteSieveScript,
     activateExternally,
   };

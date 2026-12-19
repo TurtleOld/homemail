@@ -143,7 +143,7 @@ function decodeHtmlEntities(text: string): string {
 function htmlToPlainText(html: string): string {
   const withoutHiddenBlocks = html
     .replace(/<(script|style|head)\b[^>]*>[\s\S]*?<\/\1>/gi, ' ')
-    .replace(/<(script|style|head)\b[^>]*>[\s\S]*$/gi, ' ');
+    .replace(/<(script|style)\b[^>]*>[\s\S]*$/gi, ' ');
   const withBreaks = withoutHiddenBlocks
     .replace(/<br\s*\/?>/gi, '\n')
     .replace(/<\/(?:p|div|li|tr|h[1-6])>/gi, '\n');

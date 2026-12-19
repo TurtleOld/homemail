@@ -148,6 +148,27 @@ describe('PDF export of a message mapped from a JMAP response', () => {
     expect(secondText).not.toContain('alert');
   });
 
+  it('keeps the body text when the head element is not closed', async () => {
+    mocks.getMessage.mockResolvedValue({
+      from: { email: 'sender@example.test' },
+      to: [{ email: 'recipient@example.test' }],
+      subject: 'Unclosed head',
+      date: new Date('2026-06-01T10:00:00Z'),
+      body: {
+        html: '<head><title>x</title><body>Текст письма</body>',
+      },
+    });
+
+    const response = await GET(
+      new NextRequest('https://app.example.test/api/mail/messages/message-1/export?format=pdf'),
+      { params: Promise.resolve({ id: 'message-1' }) },
+    );
+
+    expect(response.status).toBe(200);
+    const bodyText = mocks.drawnTexts.find((text) => text.includes('Текст письма'));
+    expect(bodyText).toBeDefined();
+  });
+
   it('does not fail on out-of-range numeric HTML entities', async () => {
     mocks.getMessage.mockResolvedValue({
       from: { email: 'sender@example.test' },

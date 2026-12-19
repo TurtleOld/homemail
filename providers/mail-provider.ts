@@ -303,6 +303,12 @@ export interface MailProvider {
     activate?: boolean;
     ifInState?: string;
   }): Promise<{ id: string; blobId: string }>;
+  /** Activates an existing Sieve script without changing its content. */
+  activateSieveScript?(
+    id: string,
+    accountId: string,
+    options?: { ifInState?: string }
+  ): Promise<void>;
   deleteSieveScript?(
     id: string,
     accountId: string,

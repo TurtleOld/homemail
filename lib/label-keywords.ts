@@ -152,13 +152,14 @@ function keywordWithSuffix(keyword: string, suffix: string): string {
  *   Error: A unique keyword could not be allocated.
  */
 export function uniqueLabelKeyword(keyword: string, taken: Set<string>): string {
-  if (!taken.has(keyword.toLowerCase())) {
-    taken.add(keyword.toLowerCase());
-    return keyword;
+  const fitted = fitLabelKeyword(keyword);
+  if (!taken.has(fitted.toLowerCase())) {
+    taken.add(fitted.toLowerCase());
+    return fitted;
   }
 
   for (let suffix = 2; suffix < MAX_LABEL_KEYWORD_SUFFIX_ATTEMPTS; suffix += 1) {
-    const candidate = keywordWithSuffix(keyword, `_${suffix}`);
+    const candidate = keywordWithSuffix(fitted, `_${suffix}`);
     const normalized = candidate.toLowerCase();
     if (!taken.has(normalized)) {
       taken.add(normalized);
@@ -168,7 +169,7 @@ export function uniqueLabelKeyword(keyword: string, taken: Set<string>): string 
 
   for (let attempt = 0; attempt < 100; attempt += 1) {
     const suffix = `_${Math.random().toString(36).slice(2, 8)}`;
-    const candidate = keywordWithSuffix(keyword, suffix);
+    const candidate = keywordWithSuffix(fitted, suffix);
     const normalized = candidate.toLowerCase();
     if (!taken.has(normalized)) {
       taken.add(normalized);

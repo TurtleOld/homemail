@@ -3,14 +3,14 @@ import { getSession } from '@/lib/session';
 import { readStorage, writeStorage } from '@/lib/storage';
 import { getAccountSettings, setAccountSettings } from '@/lib/settings-store';
 import { getMailProviderForAccount } from '@/lib/get-provider';
-import { labelKeyword, loadLabels } from '@/lib/label-store';
+import { labelKeyword, loadLabels, loadLabelsReadOnly } from '@/lib/label-store';
 import {
   ensureLegacyMessageLabelsMigrated,
   isNotFoundError,
 } from '@/lib/label-migration';
 import { loadRules, saveRules } from '@/lib/filter-rules-store';
 import { loadFilters, saveFilters } from '@/lib/filters-store';
-import type { AutoSortRule, EmailSubscription, SavedFilter } from '@/lib/types';
+import type { AutoSortRule, EmailSubscription, Label, SavedFilter } from '@/lib/types';
 import { storedAutoSortRuleSchema } from '@/lib/auto-sort-rule-schema';
 import { strToU8, zipSync } from 'fflate';
 import { z } from 'zod';
@@ -18,7 +18,7 @@ import { logger } from '@/lib/logger';
 import { checkRateLimit } from '@/lib/rate-limit';
 import { getClientIp } from '@/lib/client-ip';
 import { readBodyBytesWithLimit } from '@/lib/request-body';
-import { isLabelKeyword } from '@/lib/label-keywords';
+import { isLabelKeyword, labelKeywordFor, uniqueLabelKeyword } from '@/lib/label-keywords';
 import { oauthReauthorizationResponse } from '@/lib/mail-route-errors';
 import type { MessageKeywordChanges } from '@/providers/mail-provider';
 import {
@@ -38,6 +38,29 @@ const MAX_BACKUP_MESSAGE_LABELS = 100_000;
 const MAX_BACKUP_LABEL_IDS_PER_MESSAGE = 500;
 const MAX_BACKUP_SETTINGS_KEYS = 1_000;
 const MAX_RESTORE_LABEL_KEYWORDS = 1_000;
+
+/**
+ * Indexes restore keywords by their case-insensitive identity.
+ *
+ * The first spelling wins so a restore can keep using the keyword already
+ * present in the mailbox, even on servers that match case exactly.
+ *
+ * Args:
+ *   keywordGroups: Keyword lists from previous metadata and restored labels.
+ *
+ * Returns:
+ *   The original keyword for each lowercase keyword.
+ */
+function collectManagedLabelKeywords(...keywordGroups: (readonly string[])[]): Map<string, string> {
+  const managed = new Map<string, string>();
+  for (const keywords of keywordGroups) {
+    for (const keyword of keywords) {
+      const normalized = keyword.toLowerCase();
+      if (!managed.has(normalized)) managed.set(normalized, keyword);
+    }
+  }
+  return managed;
+}
 
 // ─── Zod schemas for each backup slot ────────────────────────────────────────
 
@@ -131,7 +154,17 @@ interface RestoreSlot<T> {
 
 const RESTORE_SLOTS: RestoreSlot<any>[] = [
   { filename: 'contacts.json',       schema: z.array(ContactSchema).max(MAX_BACKUP_COLLECTION_ITEMS),       restore: (id, value) => writeStorage(`contacts:${id}`, value) },
-  { filename: 'labels.json',         schema: z.array(LabelSchema).max(MAX_BACKUP_LABELS),         restore: (id, value) => writeStorage(`labels:${id}`, value) },
+  {
+    filename: 'labels.json',
+    schema: z.array(LabelSchema).max(MAX_BACKUP_LABELS),
+    restore: async (id, labels: Label[], previousLabelKeywords) => {
+      const previous = collectManagedLabelKeywords(previousLabelKeywords);
+      await writeStorage(`labels:${id}`, labels.map((label) => {
+        const keyword = previous.get(labelKeyword(label).toLowerCase());
+        return keyword === undefined ? label : { ...label, keyword };
+      }));
+    },
+  },
   {
     filename: 'messageLabels.json',
     schema: MessageLabelsSchema,
@@ -145,7 +178,7 @@ const RESTORE_SLOTS: RestoreSlot<any>[] = [
         for (const labelId of labelIds) {
           const label = labelsById.get(labelId);
           if (!label) continue;
-          const keyword = labelKeyword(label);
+          const keyword = labelKeyword(label).toLowerCase();
           const desiredIds = desiredByKeyword.get(keyword) ?? new Set<string>();
           desiredIds.add(messageId);
           desiredByKeyword.set(keyword, desiredIds);
@@ -162,13 +195,13 @@ const RESTORE_SLOTS: RestoreSlot<any>[] = [
         return delta;
       };
 
-      const managedKeywords = new Set([...previousLabelKeywords, ...labels.map(labelKeyword)]);
+      const managedKeywords = collectManagedLabelKeywords(previousLabelKeywords, labels.map(labelKeyword));
       if (managedKeywords.size > MAX_RESTORE_LABEL_KEYWORDS) {
         throw new Error('Too many label keywords to reconcile during restore');
       }
-      for (const keyword of managedKeywords) {
+      for (const [normalized, keyword] of managedKeywords) {
         const currentIds = new Set(await provider.getMessageIdsByKeyword(id, keyword));
-        const desiredIds = desiredByKeyword.get(keyword);
+        const desiredIds = desiredByKeyword.get(normalized);
 
         for (const messageId of currentIds) {
           if (!desiredIds?.has(messageId)) {
@@ -453,13 +486,27 @@ export async function POST(request: NextRequest) {
     }> = [];
     const errors: string[] = [];
     let labelsRejected = false;
+    let restoredLabelKeywords: string[] = [];
 
     for (const slot of RESTORE_SLOTS) {
       const content = entries.get(slot.filename);
       if (!content) continue;
 
       try {
-        const validated = slot.schema.parse(JSON.parse(content.toString('utf8')));
+        let validated = slot.schema.parse(JSON.parse(content.toString('utf8')));
+        if (slot.filename === 'labels.json') {
+          const taken = new Set<string>();
+          validated = (validated as Label[]).map((label) => {
+            const existingKeyword = typeof label.keyword === 'string' ? label.keyword : '';
+            const keyword =
+              isLabelKeyword(existingKeyword) && !taken.has(existingKeyword.toLowerCase())
+                ? existingKeyword
+                : uniqueLabelKeyword(labelKeywordFor(label.name, label.id), taken);
+            taken.add(keyword.toLowerCase());
+            return { ...label, keyword };
+          });
+          restoredLabelKeywords = [...taken];
+        }
         pendingWrites.push({
           filename: slot.filename,
           restore: (previousLabelKeywords) =>
@@ -491,9 +538,24 @@ export async function POST(request: NextRequest) {
     let previousLabelKeywords: string[] = [];
     if (pendingWrites.some((write) => write.filename === 'messageLabels.json')) {
       try {
+        previousLabelKeywords = (await loadLabelsReadOnly(session.accountId)).map(labelKeyword);
+        if (
+          collectManagedLabelKeywords(previousLabelKeywords, restoredLabelKeywords).size >
+          MAX_RESTORE_LABEL_KEYWORDS
+        ) {
+          logger.error('[Restore] Too many label keywords to reconcile during restore', {
+            accountId: session.accountId,
+          });
+          return NextResponse.json(
+            {
+              error: 'Failed to apply message labels to JMAP',
+              errors: ['Failed to restore messageLabels.json'],
+            },
+            { status: 502 },
+          );
+        }
         const provider = getMailProviderForAccount(session.accountId);
         await ensureLegacyMessageLabelsMigrated(session.accountId, provider);
-        previousLabelKeywords = (await loadLabels(session.accountId)).map(labelKeyword);
       } catch (error) {
         const reauthorization = oauthReauthorizationResponse(error);
         if (reauthorization) {

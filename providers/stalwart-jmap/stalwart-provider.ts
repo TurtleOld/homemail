@@ -133,18 +133,18 @@ interface StalwartConfig {
   smtpHost: string;
   smtpPort: number;
   smtpSecure: boolean;
-  oauthDiscoveryUrl?: string;
+  oauthDiscoveryUrls: string[];
   oauthClientId?: string;
 }
 
 const baseUrl = process.env.STALWART_BASE_URL || 'http://stalwart:8080';
-const oauthDiscoveryUrl = resolveOAuthDiscoveryUrls({
+const oauthDiscoveryUrls = resolveOAuthDiscoveryUrls({
   STALWART_BASE_URL: baseUrl,
   STALWART_PUBLIC_URL: process.env.STALWART_PUBLIC_URL,
   OAUTH_DISCOVERY_URL: process.env.OAUTH_DISCOVERY_URL,
-})[0];
-if (oauthDiscoveryUrl) {
-  logger.debug(`[StalwartProvider] Using OAuth discovery URL: ${oauthDiscoveryUrl}`);
+});
+if (oauthDiscoveryUrls.length > 0) {
+  logger.debug(`[StalwartProvider] Using OAuth discovery URL: ${oauthDiscoveryUrls[0]}`);
 } else {
   logger.error(
     `[StalwartProvider] OAuth discovery URL not configured. OAUTH_DISCOVERY_URL: ${process.env.OAUTH_DISCOVERY_URL || 'not set'}, STALWART_PUBLIC_URL: ${process.env.STALWART_PUBLIC_URL || 'not set'}, STALWART_BASE_URL: ${baseUrl}`
@@ -156,7 +156,7 @@ const config: StalwartConfig = {
   smtpHost: process.env.STALWART_SMTP_HOST || 'stalwart',
   smtpPort: parseInt(process.env.STALWART_SMTP_PORT || '587', 10),
   smtpSecure: process.env.STALWART_SMTP_SECURE === 'true',
-  oauthDiscoveryUrl,
+  oauthDiscoveryUrls,
   oauthClientId: process.env.OAUTH_CLIENT_ID || '',
 };
 
@@ -1385,14 +1385,16 @@ export class StalwartJMAPProvider implements MailProvider {
    *   Error: The OAuth configuration is missing.
    */
   private async getOAuthClient(accountId: string): Promise<OAuthJMAPClient> {
-    if (!config.oauthDiscoveryUrl || !config.oauthClientId) {
+    const discoveryUrl = config.oauthDiscoveryUrls[0];
+    if (!discoveryUrl || !config.oauthClientId) {
       throw new Error(
         'OAuth configuration missing: OAUTH_DISCOVERY_URL and OAUTH_CLIENT_ID are required'
       );
     }
 
     return new OAuthJMAPClient({
-      discoveryUrl: config.oauthDiscoveryUrl,
+      discoveryUrl,
+      discoveryUrls: config.oauthDiscoveryUrls,
       clientId: config.oauthClientId,
       baseUrl: config.baseUrl,
       accountId: accountId,
@@ -4557,6 +4559,26 @@ export class StalwartJMAPProvider implements MailProvider {
       ...params,
       accountId: sieveAccountId,
     });
+  }
+
+  /**
+   * Activates an existing Sieve script without changing its content.
+   *
+   * Args:
+   *   id: Identifier of the script to activate.
+   *   accountId: HomeMail account that owns the script.
+   *   options: Optional state guard for the activation request.
+   */
+  async activateSieveScript(
+    id: string,
+    accountId: string,
+    options: { ifInState?: string } = {}
+  ): Promise<void> {
+    const client = await this.getClient(accountId);
+    const session = await client.getSession();
+    const sieveAccountId = resolveActualAccountId(session, accountId);
+    this.assertSieveSupported(session, sieveAccountId);
+    return client.activateSieveScript(id, sieveAccountId, options);
   }
 
   async deleteSieveScript(
