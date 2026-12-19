@@ -1,4 +1,6 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
+import { constants as fsConstants } from 'node:fs';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type Database from 'better-sqlite3';
@@ -37,10 +39,12 @@ const ACCOUNT_SLOT_PREFIXES = [
   'hotkeys',
 ];
 
-const LEGACY_ENCRYPTED_FILES: Record<string, string> = {
-  'oauth_tokens.enc': 'oauth-tokens',
-  'oauth_states.enc': 'oauth-states',
-};
+const LEGACY_ENCRYPTED_FILES = new Map<string, string>([
+  ['oauth_tokens.enc', 'oauth-tokens'],
+  ['oauth_states.enc', 'oauth-states'],
+  ['oauth-states.json', 'oauth-states'],
+]);
+const RESERVED_ENCRYPTED_SLOT_KEYS = new Set(LEGACY_ENCRYPTED_FILES.values());
 
 interface SlotItem {
   kind: 'slot';
@@ -92,10 +96,6 @@ function isValidSlotKey(key: string): boolean {
  *   is not a structured slot the new store owns.
  */
 function classifyJsonFilename(filename: string): { key: string; encrypted: boolean } | null {
-  if (filename === 'oauth-states.json') {
-    return { key: 'oauth-states', encrypted: true };
-  }
-
   if (!filename.endsWith('.json')) {
     return null;
   }
@@ -113,30 +113,64 @@ function classifyJsonFilename(filename: string): { key: string; encrypted: boole
     const marker = `${prefix}_`;
     if (base.startsWith(marker)) {
       const key = `${prefix}:${base.slice(marker.length)}`;
-      return isValidSlotKey(key) ? { key, encrypted: false } : null;
+      return isValidSlotKey(key) && !RESERVED_ENCRYPTED_SLOT_KEYS.has(key)
+        ? { key, encrypted: false }
+        : null;
     }
   }
 
-  return isValidSlotKey(base) ? { key: base, encrypted: false } : null;
+  return isValidSlotKey(base) && !RESERVED_ENCRYPTED_SLOT_KEYS.has(base)
+    ? { key: base, encrypted: false }
+    : null;
 }
 
 function classifyFilename(
   filename: string,
 ): { kind: 'skip' } | { kind: 'lock' } | { kind: 'settings' } | { kind: 'sessions' } | { kind: 'slot'; key: string; encrypted: boolean } {
+  if (filename.endsWith('.lock')) {
+    return { kind: 'lock' };
+  }
   if (filename === '.settings.json') {
     return { kind: 'settings' };
   }
   if (filename === 'sessions.json') {
     return { kind: 'sessions' };
   }
-  if (filename.endsWith('.lock')) {
-    return { kind: 'lock' };
-  }
-  if (filename in LEGACY_ENCRYPTED_FILES) {
-    return { kind: 'slot', key: LEGACY_ENCRYPTED_FILES[filename]!, encrypted: true };
+  const encryptedKey = LEGACY_ENCRYPTED_FILES.get(filename);
+  if (encryptedKey) {
+    return { kind: 'slot', key: encryptedKey, encrypted: true };
   }
   const slot = classifyJsonFilename(filename);
   return slot ? { kind: 'slot', ...slot } : { kind: 'skip' };
+}
+
+/**
+ * Tell whether a file name belongs to the legacy data formats the migration
+ * owns, so restore uses the same classification as the migration itself.
+ *
+ * Args:
+ *   filename: File name at the root of DATA_DIR or an archive.
+ *
+ * Returns:
+ *   True for settings, sessions, and slot files, including encrypted OAuth.
+ */
+export function isLegacyMigrationFile(filename: string): boolean {
+  const classification = classifyFilename(filename);
+  return classification.kind === 'settings' || classification.kind === 'sessions' || classification.kind === 'slot';
+}
+
+/**
+ * Tell whether a file name is a mandatory encrypted OAuth legacy file.
+ *
+ * Args:
+ *   filename: File name at the root of DATA_DIR.
+ *
+ * Returns:
+ *   True for `oauth_tokens.enc`, `oauth_states.enc`, and `oauth-states.json`.
+ */
+export function isLegacyOAuthFile(filename: string): boolean {
+  const classification = classifyFilename(filename);
+  return classification.kind === 'slot' && classification.encrypted;
 }
 
 async function listDataDirFiles(dataDir: string): Promise<string[]> {
@@ -174,6 +208,27 @@ async function readTextFile(filePath: string): Promise<string | null> {
   }
 }
 
+/**
+ * Read a mandatory legacy OAuth file, failing when the file cannot be read.
+ *
+ * Args:
+ *   filePath: Path of the encrypted legacy file.
+ *
+ * Returns:
+ *   File text.
+ *
+ * Raises:
+ *   Error: The file cannot be read, including permission errors.
+ */
+async function readRequiredTextFile(filePath: string): Promise<string> {
+  try {
+    return await fs.readFile(filePath, 'utf-8');
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code ?? 'UNKNOWN';
+    throw new Error(`Cannot read legacy OAuth file ${path.basename(filePath)}: ${code}`);
+  }
+}
+
 function parseJson(text: string): unknown | undefined {
   try {
     return JSON.parse(text);
@@ -197,24 +252,29 @@ async function parseSlotFile(
   key: string,
   encrypted: boolean,
 ): Promise<SlotItem | null> {
-  const text = await readTextFile(file.sourcePath);
-  if (text === null) return null;
-
   if (encrypted) {
+    const text = await readRequiredTextFile(file.sourcePath);
     const trimmed = text.trim();
-    const decrypted = decryptData(trimmed);
-    if (!decrypted) {
-      logger.warn(`[storage] Skipping legacy file ${path.basename(file.sourcePath)}: cannot decrypt`);
-      return null;
+    const filename = path.basename(file.sourcePath);
+    let decrypted: string | null;
+    try {
+      decrypted = decryptData(trimmed);
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : 'unknown error';
+      throw new Error(`Cannot decrypt legacy OAuth file ${filename}: ${reason}`);
+    }
+    if (decrypted === null) {
+      throw new Error(`Cannot decrypt legacy OAuth file ${filename}: invalid encrypted payload`);
     }
     const parsed = parseJson(decrypted);
     if (parsed === undefined || !hasExpectedSlotShape(key, parsed)) {
-      logger.warn(`[storage] Skipping legacy file ${path.basename(file.sourcePath)}: invalid JSON`);
-      return null;
+      throw new Error(`Cannot import legacy OAuth file ${filename}: invalid JSON`);
     }
     return { kind: 'slot', key, encrypted: true, sourcePath: file.sourcePath, valueText: trimmed, parsed };
   }
 
+  const text = await readTextFile(file.sourcePath);
+  if (text === null) return null;
   const parsed = parseJson(text);
   if (parsed === undefined || !hasExpectedSlotShape(key, parsed)) {
     logger.warn(`[storage] Skipping legacy file ${path.basename(file.sourcePath)}: invalid JSON`);
@@ -298,6 +358,27 @@ async function parseFile(
   }
 }
 
+/**
+ * Validate that every root legacy OAuth file can be decrypted and parsed with
+ * the current SESSION_SECRET.
+ *
+ * Args:
+ *   dataDir: Directory holding extracted or live legacy files.
+ *
+ * Raises:
+ *   Error: A required OAuth file is unreadable, undecryptable, or invalid.
+ */
+export async function validateLegacyOAuthFiles(dataDir: string): Promise<void> {
+  const files = await listDataDirFiles(dataDir);
+  for (const filename of files) {
+    const classification = classifyFilename(filename);
+    if (classification.kind !== 'slot' || !classification.encrypted) {
+      continue;
+    }
+    await parseSlotFile({ sourcePath: path.join(dataDir, filename) }, classification.key, true);
+  }
+}
+
 function legacyCwdFiles(dataDir: string): Array<{ sourcePath: string; kind: 'settings' | 'slot'; key?: string }> {
   const cwd = process.cwd();
   const candidates: Array<{ sourcePath: string; kind: 'settings' | 'slot'; key?: string }> = [];
@@ -329,6 +410,41 @@ function slotExists(db: Db, key: string): boolean {
 
 function settingsExist(db: Db): boolean {
   return Boolean(db.prepare('SELECT 1 FROM account_settings LIMIT 1').get());
+}
+
+/**
+ * Remove records already present in the target database from a legacy item so
+ * only missing accounts or sessions are imported.
+ *
+ * Args:
+ *   db: Target database connection.
+ *   item: Parsed legacy migration item.
+ *
+ * Returns:
+ *   The item narrowed to missing records, or null when every record exists.
+ */
+function filterExistingRecords(db: Db, item: MigrationItem): MigrationItem | null {
+  if (item.kind === 'slot') {
+    return slotExists(db, item.key) ? null : item;
+  }
+  if (item.kind === 'settings') {
+    const select = db.prepare('SELECT 1 FROM account_settings WHERE account_id = ?');
+    const missing: Record<string, unknown> = {};
+    for (const [accountId, settings] of Object.entries(item.settings)) {
+      if (!select.get(accountId)) {
+        missing[accountId] = settings;
+      }
+    }
+    return Object.keys(missing).length > 0 ? { ...item, settings: missing } : null;
+  }
+  const select = db.prepare('SELECT 1 FROM sessions WHERE session_id = ?');
+  const missing: SessionsItem['sessions'] = {};
+  for (const [sessionId, session] of Object.entries(item.sessions)) {
+    if (!select.get(sessionId)) {
+      missing[sessionId] = session;
+    }
+  }
+  return Object.keys(missing).length > 0 ? { ...item, sessions: missing } : null;
 }
 
 function importRecordKey(sourcePath: string): string {
@@ -463,27 +579,127 @@ function verifyMigration(db: Db, items: MigrationItem[]): void {
   }
 }
 
-function uniqueDestination(legacyDir: string, filename: string, used: Set<string>): string {
-  let candidate = path.join(legacyDir, filename);
-  if (!used.has(candidate)) {
-    used.add(candidate);
-    return candidate;
+/**
+ * Ensure the legacy backup directory is a real owner-only directory.
+ *
+ * Args:
+ *   legacyDir: Directory that receives moved legacy files.
+ *
+ * Raises:
+ *   Error: The path is a symlink, is not a directory, or keeps wide mode.
+ */
+async function prepareLegacyBackupDir(legacyDir: string): Promise<void> {
+  try {
+    const stats = await fs.lstat(legacyDir);
+    if (stats.isSymbolicLink() || !stats.isDirectory()) {
+      throw new Error(`Legacy backup directory is not a regular directory: ${legacyDir}`);
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+      throw error;
+    }
+    await fs.mkdir(legacyDir, { recursive: true, mode: 0o700 });
   }
+  await fs.chmod(legacyDir, 0o700);
+  const actual = (await fs.stat(legacyDir)).mode & 0o777;
+  if (actual !== 0o700) {
+    throw new Error(
+      `Insecure permissions on legacy backup directory ${legacyDir}: expected 0700, got 0${actual.toString(8)}`,
+    );
+  }
+}
+
+/**
+ * Move one file into the legacy backup directory without ever replacing an
+ * existing copy, retrying the next numbered name on an atomic name collision.
+ *
+ * Args:
+ *   source: File to move.
+ *   legacyDir: Destination directory.
+ *   filename: Preferred file name.
+ *   used: Names already claimed during this migration.
+ *
+ * Returns:
+ *   Destination path that received the file.
+ */
+async function moveFileExclusively(
+  source: string,
+  legacyDir: string,
+  filename: string,
+  used: Set<string>,
+): Promise<string> {
   const parsed = path.parse(filename);
-  let counter = 1;
-  do {
-    candidate = path.join(legacyDir, `${parsed.name}-${counter}${parsed.ext}`);
-    counter += 1;
-  } while (used.has(candidate));
-  used.add(candidate);
-  return candidate;
+  let counter = 0;
+  let copyPath: string | null = null;
+
+  try {
+    for (;;) {
+      const name = counter === 0 ? filename : `${parsed.name}-${counter}${parsed.ext}`;
+      counter += 1;
+      const candidate = path.join(legacyDir, name);
+      if (used.has(candidate)) {
+        continue;
+      }
+      const linkSource = copyPath ?? source;
+      try {
+        await fs.link(linkSource, candidate);
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === 'EEXIST') {
+          continue;
+        }
+        if (code === 'EXDEV' && !copyPath) {
+          copyPath = path.join(
+            legacyDir,
+            `.legacy-move-${process.pid}-${crypto.randomUUID()}.tmp`,
+          );
+          await fs.copyFile(source, copyPath, fsConstants.COPYFILE_EXCL);
+          await fs.chmod(copyPath, 0o600);
+          counter -= 1;
+          continue;
+        }
+        if (code === 'EPERM' || code === 'ENOTSUP') {
+          try {
+            await fs.copyFile(linkSource, candidate, fsConstants.COPYFILE_EXCL);
+            await fs.chmod(candidate, 0o600);
+          } catch (copyError) {
+            if ((copyError as NodeJS.ErrnoException).code === 'EEXIST') {
+              continue;
+            }
+            throw copyError;
+          }
+        } else {
+          throw error;
+        }
+      }
+
+      try {
+        await fs.chmod(candidate, 0o600);
+      } catch (chmodError) {
+        await fs.rm(candidate, { force: true });
+        throw chmodError;
+      }
+      try {
+        await fs.unlink(source);
+      } catch (unlinkError) {
+        await fs.rm(candidate, { force: true });
+        throw unlinkError;
+      }
+      used.add(candidate);
+      return candidate;
+    }
+  } finally {
+    if (copyPath) {
+      await fs.rm(copyPath, { force: true }).catch(() => {});
+    }
+  }
 }
 
 async function moveFilesToLegacyBackup(dataDir: string, files: string[]): Promise<boolean> {
   if (files.length === 0) return true;
   const legacyDir = path.join(dataDir, LEGACY_BACKUP_DIR_NAME);
   try {
-    await fs.mkdir(legacyDir, { recursive: true, mode: 0o700 });
+    await prepareLegacyBackupDir(legacyDir);
   } catch (error) {
     logger.error('[storage] Failed to create legacy JSON backup directory', error);
     return false;
@@ -492,29 +708,14 @@ async function moveFilesToLegacyBackup(dataDir: string, files: string[]): Promis
   const used = new Set<string>();
   let allMoved = true;
   for (const source of files) {
-    const destination = uniqueDestination(legacyDir, path.basename(source), used);
     try {
-      await fs.rename(source, destination);
+      await moveFileExclusively(source, legacyDir, path.basename(source), used);
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EXDEV') {
-        logger.error(
-          `[storage] Failed to move legacy file ${path.basename(source)} into ${LEGACY_BACKUP_DIR_NAME}`,
-          error,
-        );
-        allMoved = false;
-        continue;
-      }
-      try {
-        await fs.copyFile(source, destination);
-        await fs.chmod(destination, 0o600);
-        await fs.unlink(source);
-      } catch (copyError) {
-        logger.error(
-          `[storage] Failed to copy legacy file ${path.basename(source)} into ${LEGACY_BACKUP_DIR_NAME}`,
-          copyError,
-        );
-        allMoved = false;
-      }
+      logger.error(
+        `[storage] Failed to move legacy file ${path.basename(source)} into ${LEGACY_BACKUP_DIR_NAME}`,
+        error,
+      );
+      allMoved = false;
     }
   }
   return allMoved;
@@ -533,7 +734,8 @@ async function moveFilesToLegacyBackup(dataDir: string, files: string[]): Promis
  *   db: Open database connection with the schema already created.
  *   dataDir: Directory holding the legacy JSON files.
  *   options: Set `includeLegacyCwd` to false when importing an extracted archive
- *     and the process working directory must not contribute files.
+ *     and the process working directory must not contribute files; set
+ *     `preserveExisting` to keep rows already present in the target database.
  *
  * Returns:
  *   True when at least one file was imported.
@@ -541,7 +743,7 @@ async function moveFilesToLegacyBackup(dataDir: string, files: string[]): Promis
 export async function migrateLegacyJsonData(
   db: Db,
   dataDir: string,
-  options: { includeLegacyCwd?: boolean } = {},
+  options: { includeLegacyCwd?: boolean; preserveExisting?: boolean } = {},
 ): Promise<boolean> {
   const marker = db
     .prepare('SELECT 1 FROM meta WHERE key = ?')
@@ -557,6 +759,7 @@ export async function migrateLegacyJsonData(
   const moveFiles: string[] = [];
   const importedKeys = new Set<string>();
   let previouslyImported = 0;
+  let conflictsPreserved = 0;
 
   const trackSource = (sourcePath: string): void => {
     const resolved = path.resolve(sourcePath);
@@ -584,15 +787,30 @@ export async function migrateLegacyJsonData(
       continue;
     }
 
-    const item = await parseFile({ sourcePath }, classification);
+    let item = await parseFile({ sourcePath }, classification);
     if (!item) {
       continue;
     }
 
     if (item.kind === 'slot' && importedKeys.has(item.key)) {
+      if (item.encrypted) {
+        throw new Error(`Conflicting legacy OAuth files for slot ${item.key}`);
+      }
       trackSource(sourcePath);
       moveFiles.push(sourcePath);
       continue;
+    }
+    if (options.preserveExisting) {
+      const filtered = filterExistingRecords(db, item);
+      if (!filtered) {
+        // The target already holds data, such as OAuth tokens refreshed after an
+        // interrupted migration; keep it instead of upserting stale legacy files.
+        trackSource(sourcePath);
+        moveFiles.push(sourcePath);
+        conflictsPreserved += 1;
+        continue;
+      }
+      item = filtered;
     }
     if (item.kind === 'slot') {
       importedKeys.add(item.key);
@@ -644,13 +862,17 @@ export async function migrateLegacyJsonData(
   }
 
   const moved = await moveFilesToLegacyBackup(dataDir, moveFiles);
-  const importedSomething = items.length > 0 || previouslyImported > 0 || handledSourcePaths.length > 0;
-  if (importedSomething && moved) {
+  const handledSomething =
+    items.length > 0 ||
+    conflictsPreserved > 0 ||
+    previouslyImported > 0 ||
+    handledSourcePaths.length > 0;
+  if (handledSomething && moved) {
     db.prepare(
       `INSERT INTO meta (key, value) VALUES (?, ?)
        ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
     ).run(MIGRATION_MARKER_KEY, new Date().toISOString());
   }
 
-  return items.length > 0;
+  return items.length > 0 || conflictsPreserved > 0;
 }

@@ -25,7 +25,8 @@ export async function POST(request: NextRequest) {
   try {
     // Serialized with sign-in and token refresh for the same account: a refresh
     // that started before this logout must not store the token again afterwards.
-    await withAccountTokenLock(session.accountId, async () => {
+    await withAccountTokenLock(session.accountId, async (lease) => {
+      await lease?.assertHeld();
       const sessions = await loadSessions();
 
       if (sessions.has(session.sessionId)) {
@@ -54,6 +55,7 @@ export async function POST(request: NextRequest) {
           const revokedToken = await tokenStore.getToken(session.accountId);
 
           // Best-effort token revocation at the authorization server
+          await lease?.assertHeld();
           if (revokedToken && discoveryUrl) {
             try {
               const oauthClient = new OAuthJMAPClient({
@@ -70,6 +72,7 @@ export async function POST(request: NextRequest) {
             logger.warn('[logout] No OAuth discovery URL configured, skipping token revocation');
           }
 
+          await lease?.assertHeld();
           await tokenStore.deleteTokenIfMatches(session.accountId, revokedToken);
         }
       }
@@ -78,6 +81,7 @@ export async function POST(request: NextRequest) {
 
       // The session goes last: a failure above leaves it in place, so the user
       // can retry the sign-out instead of being left half signed out.
+      await lease?.assertHeld();
       await deleteSession();
     });
   } catch (error) {

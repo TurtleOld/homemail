@@ -540,4 +540,37 @@ describe('legacy scheduled-message migration', () => {
     const store = await readMigrationStore();
     expect(store.records).toEqual([]);
   });
+
+  it('stops before the next send after losing the migration lease', async () => {
+    const { migrateLegacyScheduledMessages } = await import('@/lib/scheduled-message-migration');
+    const { runStorageWrite } = await import('@/lib/database');
+    const sendMessage = vi.fn(async () => {
+      await runStorageWrite((db) => {
+        db.prepare("UPDATE storage_locks SET owner = 'other-owner' WHERE key LIKE 'scheduled-migration:%'").run();
+      });
+      return { messageId: 'email-1', submissionId: 'sub-1' };
+    });
+    const { provider } = fakeProvider({ sendMessage });
+    await seedLegacy([
+      {
+        id: 'lease-loss-1',
+        to: ['recipient@example.test'],
+        subject: 'First',
+        html: '<p>Body</p>',
+        sendAt: new Date(Date.now() - 60_000).toISOString(),
+      },
+      {
+        id: 'lease-loss-2',
+        to: ['recipient@example.test'],
+        subject: 'Second',
+        html: '<p>Body</p>',
+        sendAt: new Date(Date.now() - 60_000).toISOString(),
+      },
+    ]);
+
+    await expect(
+      migrateLegacyScheduledMessages('acc-1', provider),
+    ).rejects.toMatchObject({ code: 'STORAGE_LEASE_LOST' });
+    expect(sendMessage).toHaveBeenCalledTimes(1);
+  });
 });

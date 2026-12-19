@@ -1,3 +1,4 @@
+import { constants as fsConstants } from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -6,7 +7,11 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import Database from 'better-sqlite3';
 import { createStorageSchema } from '@/lib/database';
-import { migrateLegacyJsonData } from '@/lib/legacy-json-migration';
+import {
+  isLegacyMigrationFile,
+  migrateLegacyJsonData,
+  validateLegacyOAuthFiles,
+} from '@/lib/legacy-json-migration';
 
 const execFileAsync = promisify(execFile);
 
@@ -27,6 +32,205 @@ const BACKUP_MAGIC = Buffer.from('HOMEMAIL-BACKUP-V2\n', 'utf8');
 /** Modes applied to what a restore writes, matching the runtime's owner-only data files. */
 const RESTORED_FILE_MODE = 0o600;
 const RESTORED_DIR_MODE = 0o700;
+
+/**
+ * Restrict a restored path to its owner and verify the result, so a rejected
+ * chmod cannot leave restored data readable by other local users.
+ *
+ * Args:
+ *   filePath: Path inside DATA_DIR or the staging directory.
+ *   mode: Permission bits to apply.
+ *   options: Set `missingOk` when the path may not exist yet.
+ *
+ * Raises:
+ *   Error: The path keeps wider permissions than expected.
+ */
+async function tightenRestoredPath(
+  filePath: string,
+  mode: number,
+  options: { missingOk?: boolean } = {},
+): Promise<void> {
+  let stats;
+  try {
+    stats = await fs.lstat(filePath);
+  } catch (error) {
+    if (options.missingOk && (error as NodeJS.ErrnoException).code === 'ENOENT') {
+      return;
+    }
+    throw error;
+  }
+  if (stats.isSymbolicLink()) {
+    throw new Error(`Refusing to use a symlink: ${filePath}`);
+  }
+  try {
+    await fs.chmod(filePath, mode);
+  } catch {
+    // The check below decides whether the path is still too wide.
+  }
+  stats = await fs.lstat(filePath);
+  if (stats.isSymbolicLink()) {
+    throw new Error(`Refusing to use a symlink: ${filePath}`);
+  }
+  const actual = stats.mode & 0o777;
+  if (actual !== mode) {
+    throw Object.assign(
+      new Error(
+        `Insecure permissions on ${filePath}: expected 0${mode.toString(8)}, got 0${actual.toString(8)}`,
+      ),
+      { code: 'STORAGE_INSECURE_PERMISSIONS' },
+    );
+  }
+}
+
+/**
+ * Refuse symlink targets for the database and its SQLite sidecars before
+ * SQLite opens them or chmod could follow a link outside DATA_DIR.
+ *
+ * Args:
+ *   dbPath: Path of the target HomeMail database.
+ */
+async function assertSafeDatabaseTargets(dbPath: string): Promise<void> {
+  for (const filePath of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) {
+    try {
+      const stats = await fs.lstat(filePath);
+      if (stats.isSymbolicLink()) {
+        throw new Error(`Refusing to use a symlink database target: ${filePath}`);
+      }
+      if (!stats.isFile()) {
+        throw new Error(`Database target is not a regular file: ${filePath}`);
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        throw error;
+      }
+    }
+  }
+}
+
+/**
+ * Restrict the SQLite WAL and shared-memory sidecars to their owner.
+ *
+ * Args:
+ *   dbPath: Path of the restored database file.
+ */
+async function tightenDatabaseSidecars(dbPath: string): Promise<void> {
+  await Promise.all([
+    tightenRestoredPath(`${dbPath}-wal`, RESTORED_FILE_MODE, { missingOk: true }),
+    tightenRestoredPath(`${dbPath}-shm`, RESTORED_FILE_MODE, { missingOk: true }),
+  ]);
+}
+
+/**
+ * Ensure a destination directory is a real owner-only directory and never a
+ * symlink that could redirect chmod or moves outside DATA_DIR.
+ *
+ * Args:
+ *   dirPath: Directory to create or verify.
+ *   mode: Expected permission bits.
+ */
+async function ensureSafeDirectory(dirPath: string, mode: number): Promise<void> {
+  try {
+    const stats = await fs.lstat(dirPath);
+    if (stats.isSymbolicLink()) {
+      throw new Error(`Refusing to use a symlink directory: ${dirPath}`);
+    }
+    if (!stats.isDirectory()) {
+      throw new Error(`Destination is not a directory: ${dirPath}`);
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+      throw error;
+    }
+    await fs.mkdir(dirPath, { recursive: true, mode });
+  }
+  await tightenRestoredPath(dirPath, mode);
+}
+
+/**
+ * Move a file into a directory without ever replacing an existing file,
+ * retrying numbered names when the exclusive link loses a race.
+ *
+ * Args:
+ *   sourcePath: File to move from the staging tree.
+ *   targetDir: Destination directory.
+ *   filename: Preferred file name.
+ *   used: Names already claimed during this move.
+ *
+ * Returns:
+ *   Destination path that received the file.
+ */
+async function moveFileExclusively(
+  sourcePath: string,
+  targetDir: string,
+  filename: string,
+  used: Set<string>,
+): Promise<string> {
+  const parsed = path.parse(filename);
+  let counter = 0;
+  let copyPath: string | null = null;
+
+  try {
+    for (;;) {
+      const name = counter === 0 ? filename : `${parsed.name}-${counter}${parsed.ext}`;
+      counter += 1;
+      const candidate = path.join(targetDir, name);
+      if (used.has(candidate)) {
+        continue;
+      }
+      const linkSource = copyPath ?? sourcePath;
+      try {
+        await fs.link(linkSource, candidate);
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === 'EEXIST') {
+          continue;
+        }
+        if (code === 'EXDEV' && !copyPath) {
+          copyPath = path.join(
+            targetDir,
+            `.restore-move-${process.pid}-${crypto.randomUUID()}.tmp`,
+          );
+          await fs.copyFile(sourcePath, copyPath, fsConstants.COPYFILE_EXCL);
+          await tightenRestoredPath(copyPath, RESTORED_FILE_MODE);
+          counter -= 1;
+          continue;
+        }
+        if (code === 'EPERM' || code === 'ENOTSUP') {
+          try {
+            await fs.copyFile(linkSource, candidate, fsConstants.COPYFILE_EXCL);
+            await tightenRestoredPath(candidate, RESTORED_FILE_MODE);
+          } catch (copyError) {
+            if ((copyError as NodeJS.ErrnoException).code === 'EEXIST') {
+              continue;
+            }
+            throw copyError;
+          }
+        } else {
+          throw error;
+        }
+      }
+
+      try {
+        await tightenRestoredPath(candidate, RESTORED_FILE_MODE);
+      } catch (chmodError) {
+        await fs.rm(candidate, { force: true });
+        throw chmodError;
+      }
+      try {
+        await fs.unlink(sourcePath);
+      } catch (unlinkError) {
+        await fs.rm(candidate, { force: true });
+        throw unlinkError;
+      }
+      used.add(candidate);
+      return candidate;
+    }
+  } finally {
+    if (copyPath) {
+      await fs.rm(copyPath, { force: true }).catch(() => {});
+    }
+  }
+}
 
 function getEncryptionSecret(): string {
   const secret = process.env.BACKUP_ENCRYPTION_KEY || process.env.SESSION_SECRET;
@@ -96,6 +300,44 @@ async function listBackups(): Promise<string[]> {
 }
 
 /**
+ * Refuse to restore archive directories over existing symlink or non-directory
+ * targets before any database or file is replaced.
+ *
+ * Args:
+ *   sourceDir: Staging directory holding extracted archive entries.
+ *   targetDir: Destination directory in DATA_DIR.
+ *
+ * Raises:
+ *   Error: A matching destination directory exists as a symlink or file.
+ */
+async function assertSafeDestinationDirectories(
+  sourceDir: string,
+  targetDir: string,
+): Promise<void> {
+  const entries = await fs.readdir(sourceDir, { withFileTypes: true });
+  for (const entry of entries) {
+    if (!entry.isDirectory()) {
+      continue;
+    }
+    const target = path.join(targetDir, entry.name);
+    try {
+      const stats = await fs.lstat(target);
+      if (stats.isSymbolicLink()) {
+        throw new Error(`Refusing to restore into a symlink directory: ${target}`);
+      }
+      if (!stats.isDirectory()) {
+        throw new Error(`Refusing to restore over a non-directory target: ${target}`);
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        throw error;
+      }
+    }
+    await assertSafeDestinationDirectories(path.join(sourceDir, entry.name), target);
+  }
+}
+
+/**
  * Restrict a freshly extracted archive tree to its owner.
  *
  * `tar` restores the modes stored in the archive, and an archive written before
@@ -106,9 +348,14 @@ async function listBackups(): Promise<string[]> {
  *
  * Called on the staging tree, where every entry came from the archive: files the
  * data directory already held keep the permissions their owner gave them.
+ * Symbolic links are rejected before any chmod could follow them outside the
+ * archive.
  *
  * Args:
  *   dir: Directory to restrict, walked recursively.
+ *
+ * Raises:
+ *   Error: The archive contains a symlink or an unsupported entry type.
  */
 async function restrictRestoredPermissions(dir: string): Promise<void> {
   const entries = await fs.readdir(dir, { withFileTypes: true });
@@ -116,11 +363,18 @@ async function restrictRestoredPermissions(dir: string): Promise<void> {
   for (const entry of entries) {
     const entryPath = path.join(dir, entry.name);
 
+    // A link could make chmod or a later move operate on a path outside the
+    // archive, so links are rejected rather than followed.
+    if (entry.isSymbolicLink()) {
+      throw new Error(`Backup archive contains a symlink: ${entry.name}`);
+    }
     if (entry.isDirectory()) {
-      await fs.chmod(entryPath, RESTORED_DIR_MODE);
+      await tightenRestoredPath(entryPath, RESTORED_DIR_MODE);
       await restrictRestoredPermissions(entryPath);
+    } else if (entry.isFile()) {
+      await tightenRestoredPath(entryPath, RESTORED_FILE_MODE);
     } else {
-      await fs.chmod(entryPath, RESTORED_FILE_MODE);
+      throw new Error(`Backup archive contains an unsupported entry: ${entry.name}`);
     }
   }
 }
@@ -137,20 +391,33 @@ async function restrictRestoredPermissions(dir: string): Promise<void> {
  * Args:
  *   sourceDir: Staging directory holding the extracted archive.
  *   targetDir: Data directory to move the entries into.
+ *   preserveExistingNames: Keep existing files instead of replacing them,
+ *     used for the rollback copy directory.
  */
-async function moveRestoredEntries(sourceDir: string, targetDir: string): Promise<void> {
+async function moveRestoredEntries(
+  sourceDir: string,
+  targetDir: string,
+  preserveExistingNames = false,
+): Promise<void> {
   const entries = await fs.readdir(sourceDir, { withFileTypes: true });
+  const used = new Set<string>();
 
   for (const entry of entries) {
     const source = path.join(sourceDir, entry.name);
+    const preserve =
+      preserveExistingNames || entry.name === 'legacy-json-backup';
     const target = path.join(targetDir, entry.name);
 
     if (entry.isDirectory()) {
-      await fs.mkdir(target, { recursive: true, mode: RESTORED_DIR_MODE });
-      // mkdir leaves an existing directory's mode untouched, and a directory the
-      // archive restores must end up as restricted as one it creates.
-      await fs.chmod(target, RESTORED_DIR_MODE);
-      await moveRestoredEntries(source, target);
+      await ensureSafeDirectory(target, RESTORED_DIR_MODE);
+      await moveRestoredEntries(source, target, preserve);
+      continue;
+    }
+    if (entry.isSymbolicLink()) {
+      throw new Error(`Backup archive contains a symlink: ${entry.name}`);
+    }
+    if (preserve) {
+      await moveFileExclusively(source, targetDir, entry.name, used);
       continue;
     }
 
@@ -168,7 +435,7 @@ async function moveRestoredEntries(sourceDir: string, targetDir: string): Promis
       const tempTarget = `${target}.tmp.${process.pid}.${crypto.randomUUID()}`;
       try {
         await fs.copyFile(source, tempTarget);
-        await fs.chmod(tempTarget, RESTORED_FILE_MODE);
+        await tightenRestoredPath(tempTarget, RESTORED_FILE_MODE);
         await fs.rename(tempTarget, target);
       } catch (copyError) {
         await fs.rm(tempTarget, { force: true });
@@ -183,17 +450,30 @@ function quoteIdentifier(name: string): string {
   return `"${name.replace(/"/g, '""')}"`;
 }
 
+/**
+ * Move recognized legacy files left in the staging root into its rollback
+ * directory, preserving names already present there.
+ *
+ * Args:
+ *   stagingDir: Extracted archive directory.
+ */
 async function moveRemainingLegacyFilesToBackup(stagingDir: string): Promise<void> {
   const entries = await fs.readdir(stagingDir, { withFileTypes: true });
   const legacyFiles = entries.filter(
-    (entry) => entry.isFile() && (entry.name.endsWith('.json') || entry.name.endsWith('.enc')),
+    (entry) => entry.isFile() && isLegacyMigrationFile(entry.name),
   );
   if (legacyFiles.length === 0) return;
 
   const legacyDir = path.join(stagingDir, 'legacy-json-backup');
-  await fs.mkdir(legacyDir, { recursive: true, mode: RESTORED_DIR_MODE });
+  await ensureSafeDirectory(legacyDir, RESTORED_DIR_MODE);
+  const used = new Set<string>();
   for (const entry of legacyFiles) {
-    await fs.rename(path.join(stagingDir, entry.name), path.join(legacyDir, entry.name));
+    await moveFileExclusively(
+      path.join(stagingDir, entry.name),
+      legacyDir,
+      entry.name,
+      used,
+    );
   }
 }
 
@@ -244,9 +524,12 @@ async function restoreDatabaseSnapshot(snapshotPath: string, targetPath: string)
     snapshot.close();
   }
 
-  await fs.mkdir(path.dirname(targetPath), { recursive: true, mode: RESTORED_DIR_MODE });
+  await ensureSafeDirectory(path.dirname(targetPath), RESTORED_DIR_MODE);
+  await assertSafeDatabaseTargets(targetPath);
   const destination = new Database(targetPath);
   try {
+    await tightenRestoredPath(targetPath, RESTORED_FILE_MODE);
+    await tightenDatabaseSidecars(targetPath);
     destination.pragma('busy_timeout = 5000');
     destination.pragma('foreign_keys = OFF');
     const escaped = snapshotPath.replace(/'/g, "''");
@@ -333,6 +616,9 @@ async function restoreDatabaseSnapshot(snapshotPath: string, targetPath: string)
             expires_at INTEGER NOT NULL
           );
         `);
+        // Schema and FTS preparation stay inside this transaction so running
+        // workers never observe a committed snapshot without current tables.
+        createStorageSchema(destination, { rebuildContactsFts: true });
         destination.exec('COMMIT');
       } catch (error) {
         try {
@@ -353,15 +639,12 @@ async function restoreDatabaseSnapshot(snapshotPath: string, targetPath: string)
     // A fresh destination is created in SQLite's default journal mode, and
     // the snapshot itself is standalone; the live store must stay in WAL.
     destination.pragma('journal_mode = WAL');
+    await tightenDatabaseSidecars(targetPath);
   } finally {
     destination.close();
   }
 
-  try {
-    await fs.chmod(targetPath, RESTORED_FILE_MODE);
-  } catch {
-    // Ownership may not allow chmod; the data itself is restored.
-  }
+  await tightenRestoredPath(targetPath, RESTORED_FILE_MODE);
 }
 
 /**
@@ -391,7 +674,7 @@ async function restoreBackup(backupFileName: string): Promise<void> {
   const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'homemail-restore-'));
 
   try {
-    await fs.mkdir(DATA_DIR, { recursive: true });
+    await ensureSafeDirectory(DATA_DIR, RESTORED_DIR_MODE);
 
     const encryptedData = await fs.readFile(backupPath);
     const decryptedData = await decryptBackup(encryptedData, secret);
@@ -407,51 +690,73 @@ async function restoreBackup(backupFileName: string): Promise<void> {
 
     await execFileAsync('tar', ['-xzf', tempArchivePath, '-C', stagingDir]);
     await restrictRestoredPermissions(stagingDir);
+    await assertSafeDestinationDirectories(stagingDir, DATA_DIR);
 
     const stagedDatabase = path.join(stagingDir, DATABASE_FILENAME);
+    const rootEntries = await fs.readdir(stagingDir, { withFileTypes: true });
+    const legacyFiles = rootEntries.filter(
+      (entry) => entry.isFile() && isLegacyMigrationFile(entry.name),
+    );
     let databaseSnapshotPath: string | null = null;
+    let hasStagedDatabase = false;
     try {
       await fs.access(stagedDatabase);
-      databaseSnapshotPath = stagedDatabase;
+      hasStagedDatabase = true;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
         throw error;
       }
     }
 
-    if (!databaseSnapshotPath) {
+    if (hasStagedDatabase) {
+      const movedSnapshot = path.join(tempDir, 'snapshot.db');
+      await fs.rename(stagedDatabase, movedSnapshot);
+      databaseSnapshotPath = movedSnapshot;
+      if (legacyFiles.length > 0) {
+        await validateLegacyOAuthFiles(stagingDir);
+        const mergeDb = new Database(movedSnapshot);
+        try {
+          const metaTable = mergeDb
+            .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta'")
+            .get();
+          const marker =
+            metaTable &&
+            mergeDb.prepare('SELECT 1 FROM meta WHERE key = ?').get('legacy-json-migrated');
+          if (!marker) {
+            createStorageSchema(mergeDb, { rebuildContactsFts: true });
+            await migrateLegacyJsonData(mergeDb, stagingDir, {
+              includeLegacyCwd: false,
+              preserveExisting: true,
+            });
+          }
+        } finally {
+          mergeDb.close();
+        }
+        await moveRemainingLegacyFilesToBackup(stagingDir);
+      }
+    } else if (legacyFiles.length > 0) {
       // Pre-SQLite archives carry only legacy JSON files. Import them into a
       // temporary database so the restore path produces the same live SQLite
       // state instead of leaving files a migrated install would ignore.
-      const rootEntries = await fs.readdir(stagingDir, { withFileTypes: true });
-      const legacyFiles = rootEntries.filter(
-        (entry) => entry.isFile() && (entry.name.endsWith('.json') || entry.name.endsWith('.enc')),
-      );
-      if (legacyFiles.length > 0) {
-        const importedDbPath = path.join(tempDir, DATABASE_FILENAME);
-        const importedDb = new Database(importedDbPath);
-        let imported = false;
-        try {
-          createStorageSchema(importedDb);
-          imported = await migrateLegacyJsonData(importedDb, stagingDir, { includeLegacyCwd: false });
-        } finally {
-          importedDb.close();
-        }
-        if (!imported) {
-          throw new Error('Legacy backup contains no importable data');
-        }
-        assertDatabaseHasImportedData(importedDbPath);
-        await moveRemainingLegacyFilesToBackup(stagingDir);
-        databaseSnapshotPath = importedDbPath;
+      const importedDbPath = path.join(tempDir, DATABASE_FILENAME);
+      const importedDb = new Database(importedDbPath);
+      let imported = false;
+      try {
+        createStorageSchema(importedDb);
+        imported = await migrateLegacyJsonData(importedDb, stagingDir, { includeLegacyCwd: false });
+      } finally {
+        importedDb.close();
       }
+      if (!imported) {
+        throw new Error('Legacy backup contains no importable data');
+      }
+      assertDatabaseHasImportedData(importedDbPath);
+      await moveRemainingLegacyFilesToBackup(stagingDir);
+      databaseSnapshotPath = importedDbPath;
     }
 
     if (databaseSnapshotPath) {
-      if (databaseSnapshotPath === stagedDatabase) {
-        const movedSnapshot = path.join(tempDir, 'snapshot.db');
-        await fs.rename(stagedDatabase, movedSnapshot);
-        databaseSnapshotPath = movedSnapshot;
-      }
+      await assertSafeDestinationDirectories(stagingDir, DATA_DIR);
       for (const sidecar of [`${DATABASE_FILENAME}-wal`, `${DATABASE_FILENAME}-shm`, `${DATABASE_FILENAME}-journal`]) {
         await fs.rm(path.join(stagingDir, sidecar), { force: true });
       }
