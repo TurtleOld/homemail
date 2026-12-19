@@ -1,5 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { OAuthDiscovery } from '@/lib/oauth-discovery';
+import { resolveOAuthDiscoveryUrls } from '@/lib/oauth-discovery';
+import { discoverOAuthEndpoints } from '@/lib/oauth-discovery-candidates';
+import { fetchOAuthEndpoint } from '@/lib/oauth-http';
 import { JMAPClient } from '@/providers/stalwart-jmap/jmap-client';
 import { logger } from '@/lib/logger';
 import { getClientIp } from '@/lib/client-ip';
@@ -28,17 +30,6 @@ function getBearerToken(request: NextRequest): string | null {
   return match?.[1]?.trim() || null;
 }
 
-function getDiscoveryUrl(): string | null {
-  const baseUrl = process.env.STALWART_BASE_URL || 'http://stalwart:8080';
-  let discoveryUrl = process.env.OAUTH_DISCOVERY_URL;
-
-  if (!discoveryUrl || discoveryUrl.includes('example.com')) {
-    discoveryUrl = `${trimTrailingSlashes(baseUrl)}/.well-known/oauth-authorization-server`;
-  }
-
-  return discoveryUrl || null;
-}
-
 /**
  * Lists the identities an introspection response claims for the token holder.
  *
@@ -59,15 +50,22 @@ function accountClaims(introspection: IntrospectionResponse): string[] {
 }
 
 async function introspectAccessToken(accessToken: string): Promise<IntrospectionResponse | null> {
-  const discoveryUrl = getDiscoveryUrl();
-  if (!discoveryUrl) {
+  const discoveryUrls = resolveOAuthDiscoveryUrls();
+  if (discoveryUrls.length === 0) {
     return null;
   }
 
-  const discovery = new OAuthDiscovery(discoveryUrl);
-  const endpoints = await discovery.discover(
-    AbortSignal.timeout(MOBILE_NTFY_REQUEST_TIMEOUT_MS)
-  );
+  let endpoints: Awaited<ReturnType<typeof discoverOAuthEndpoints>>['endpoints'];
+  try {
+    ({ endpoints } = await discoverOAuthEndpoints(discoveryUrls, {
+      timeoutMs: MOBILE_NTFY_REQUEST_TIMEOUT_MS,
+    }));
+  } catch (error) {
+    logger.warn('[mobile ntfy] OAuth discovery failed; treating introspection as unavailable', {
+      message: error instanceof Error ? error.message : String(error),
+    });
+    return null;
+  }
   if (!endpoints.introspection_endpoint) {
     return null;
   }
@@ -87,7 +85,7 @@ async function introspectAccessToken(accessToken: string): Promise<Introspection
     headers.Authorization = `Basic ${Buffer.from(`${clientId}:${clientSecret}`).toString('base64')}`;
   }
 
-  const response = await fetch(endpoints.introspection_endpoint, {
+  const response = await fetchOAuthEndpoint(endpoints.introspection_endpoint, {
     method: 'POST',
     headers,
     body: body.toString(),

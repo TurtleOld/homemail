@@ -15,8 +15,10 @@ import {
   type TranslateStatusResponse,
 } from '@/lib/translation';
 import { getLibreTranslateLanguages } from '@/lib/translate-languages';
+import { readBodyWithLimit } from '@/lib/request-body';
 
 const TRANSLATE_REQUEST_TIMEOUT_MS = 10_000;
+const MAX_TRANSLATE_REQUEST_BYTES = 32 * 1024;
 
 const translateSchema = z.object({
   text: z.string().min(1).max(MAX_TRANSLATE_TEXT_LENGTH),
@@ -98,19 +100,29 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  const status = getTranslateStatus();
-  if (!status.enabled) {
-    const provider = getTranslateProvider();
-    const error =
-      provider === 'disabled'
-        ? 'Translation feature is disabled'
-        : 'Translation provider is not configured';
-    return NextResponse.json({ error }, { status: 503 });
-  }
-
   try {
-    const body = await request.json();
+    const rawBody = await readBodyWithLimit(request, MAX_TRANSLATE_REQUEST_BYTES);
+    if (rawBody === null) {
+      return NextResponse.json({ error: 'Request body too large' }, { status: 413 });
+    }
+
+    let body: unknown;
+    try {
+      body = JSON.parse(rawBody);
+    } catch {
+      return NextResponse.json({ error: 'Invalid input' }, { status: 400 });
+    }
     const data = translateSchema.parse(body);
+
+    const status = getTranslateStatus();
+    if (!status.enabled) {
+      const provider = getTranslateProvider();
+      const error =
+        provider === 'disabled'
+          ? 'Translation feature is disabled'
+          : 'Translation provider is not configured';
+      return NextResponse.json({ error }, { status: 503 });
+    }
 
     if (data.provider !== status.provider) {
       return NextResponse.json({ error: 'Translation provider changed' }, { status: 409 });

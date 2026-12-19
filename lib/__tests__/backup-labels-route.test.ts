@@ -174,6 +174,42 @@ describe('/api/backup native label assignments', () => {
     );
   });
 
+  it('restores duplicate maximum-length label names with distinct keywords', async () => {
+    const longName = 'a'.repeat(100);
+    const archive = zipSync({
+      'backup-metadata.json': strToU8(JSON.stringify({
+        accountId: 'account-1',
+        backupDate: new Date().toISOString(),
+        version: '1.0',
+      })),
+      'labels.json': strToU8(JSON.stringify([
+        { id: 'label-a', name: longName, color: '#112233' },
+        { id: 'label-b', name: longName, color: '#445566' },
+      ])),
+      'messageLabels.json': strToU8('{}'),
+    });
+    const formData = new FormData();
+    formData.append('file', new File([archive], 'backup.zip', { type: 'application/zip' }));
+
+    const response = await POST(
+      new NextRequest('https://app.example.test/api/backup', {
+        method: 'POST',
+        body: formData,
+      })
+    );
+
+    expect(response.status).toBe(200);
+    const { readStorage } = await import('@/lib/storage');
+    const stored = await readStorage<Array<{ id: string; keyword?: string }>>(
+      'labels:account-1',
+      []
+    );
+    const keywords = stored.map((label) => label.keyword);
+    expect(keywords).toHaveLength(2);
+    expect(new Set(keywords).size).toBe(2);
+    expect(keywords.every((keyword) => keyword && keyword.length <= 255)).toBe(true);
+  });
+
   it('returns an error instead of an incomplete archive when JMAP label lookup fails', async () => {
     const { createLabel } = await import('@/lib/label-store');
     await createLabel('account-1', { name: 'Work', color: '#112233' });

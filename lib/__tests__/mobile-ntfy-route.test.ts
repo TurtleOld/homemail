@@ -240,6 +240,70 @@ describe('mobile ntfy poll route', () => {
     expect(responseBody).not.toContain(process.env.NTFY_TOKEN);
   });
 
+  it('does not follow introspection redirects to another origin', async () => {
+    vi.mocked(global.fetch)
+      .mockResolvedValueOnce(jsonResponse(DISCOVERY))
+      .mockResolvedValueOnce(
+        new Response('', {
+          status: 307,
+          headers: { Location: 'https://evil.example.test/introspect' },
+        })
+      );
+
+    const response = await GET(pollRequest('user@example.com', 'valid-oauth-token'));
+
+    expect(response.status).toBe(403);
+    expect(global.fetch).toHaveBeenCalledTimes(2);
+    expect(String(vi.mocked(global.fetch).mock.calls[1]?.[0])).toBe(
+      DISCOVERY.introspection_endpoint
+    );
+    expect((vi.mocked(global.fetch).mock.calls[1]?.[1] as RequestInit).redirect).toBe('manual');
+  });
+
+  it('falls back to the next discovery candidate when the first document is unavailable', async () => {
+    process.env.OAUTH_DISCOVERY_URL = '';
+    process.env.STALWART_BASE_URL = 'http://stalwart:8080';
+    process.env.STALWART_PUBLIC_URL = 'https://mail.example.test';
+    const ntfyBody = '{"id":"msg-1","event":"message","message":"hello"}\n';
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(new Response('unavailable', { status: 503 }))
+      .mockResolvedValueOnce(jsonResponse(DISCOVERY))
+      .mockResolvedValueOnce(jsonResponse({ active: true, account_id: 'user@example.com' }))
+      .mockResolvedValueOnce(
+        new Response(ntfyBody, {
+          status: 200,
+          headers: { 'Content-Type': 'application/x-ndjson; charset=utf-8' },
+        })
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const response = await GET(pollRequest('user@example.com', 'valid-oauth-token'));
+
+    expect(response.status).toBe(200);
+    expect(String(fetchMock.mock.calls[0]?.[0])).toBe(
+      'http://stalwart:8080/.well-known/oauth-authorization-server'
+    );
+    expect(String(fetchMock.mock.calls[1]?.[0])).toBe(
+      'https://mail.example.test/.well-known/oauth-authorization-server'
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+  });
+
+  it('keeps an explicit discovery URL whose host contains example.com as a subdomain', async () => {
+    const explicit = 'https://idp.example.com/.well-known/oauth-authorization-server';
+    process.env.OAUTH_DISCOVERY_URL = explicit;
+    process.env.STALWART_BASE_URL = 'https://mail.example.test';
+    vi.mocked(global.fetch)
+      .mockResolvedValueOnce(jsonResponse(DISCOVERY))
+      .mockResolvedValueOnce(jsonResponse({ active: false }));
+
+    const response = await GET(pollRequest('user@example.com', 'valid-oauth-token'));
+
+    expect(response.status).toBe(403);
+    expect(String(vi.mocked(global.fetch).mock.calls[0]?.[0])).toBe(explicit);
+  });
+
   it('gives discovery, introspection and ntfy requests explicit timeouts', async () => {
     const ntfyBody = '{"id":"msg-1","event":"message","message":"hello"}\n';
     const timeoutSpy = vi.spyOn(AbortSignal, 'timeout');

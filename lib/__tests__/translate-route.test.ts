@@ -181,6 +181,32 @@ describe('/api/translate provider routing', () => {
     expect(mocks.checkRateLimit).not.toHaveBeenCalled();
   });
 
+  it('rejects an oversized request body before parsing it', async () => {
+    process.env.TRANSLATE_PROVIDER = 'google';
+    const response = await POST(
+      new NextRequest('https://app.example.test/api/translate', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'content-length': '999999999' },
+        body: JSON.stringify({ text: 'hello', targetLang: 'en', provider: 'google' }),
+      })
+    );
+
+    expect(response.status).toBe(413);
+  });
+
+  it('rejects malformed JSON with a client error', async () => {
+    process.env.TRANSLATE_PROVIDER = 'google';
+    const response = await POST(
+      new NextRequest('https://app.example.test/api/translate', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: '{not-json',
+      })
+    );
+
+    expect(response.status).toBe(400);
+  });
+
   it('rejects translation with a disabled status and no outbound request', async () => {
     const fetchMock = vi.fn();
     vi.stubGlobal('fetch', fetchMock);

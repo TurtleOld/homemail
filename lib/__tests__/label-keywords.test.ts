@@ -26,6 +26,19 @@ describe('label keyword helpers', () => {
     expect(uniqueLabelKeyword('$label_work', taken)).toBe('$label_work_3');
   });
 
+  it('reserves room for the suffix when a maximum-length keyword collides', () => {
+    const longKeyword = `$label_${'a'.repeat(248)}`;
+    const taken = new Set([longKeyword.toLowerCase()]);
+
+    const first = uniqueLabelKeyword(longKeyword, taken);
+    const second = uniqueLabelKeyword(longKeyword, taken);
+
+    expect(first).toBe(`${longKeyword.slice(0, 253)}_2`);
+    expect(second).toBe(`${longKeyword.slice(0, 253)}_3`);
+    expect(first.length).toBeLessThanOrEqual(255);
+    expect(second.length).toBeLessThanOrEqual(255);
+  });
+
   it('recognizes only prefixed label keywords', () => {
     expect(isLabelKeyword('$label_work')).toBe(true);
     expect(isLabelKeyword('$seen')).toBe(false);

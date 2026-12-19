@@ -1,4 +1,5 @@
-import { OAuthDiscovery } from './oauth-discovery';
+import type { OAuthDiscoveryResponse } from './oauth-discovery';
+import { discoverOAuthEndpoints } from './oauth-discovery-candidates';
 import { fetchOAuthEndpoint } from './oauth-http';
 import { OAuthTokenStore, withAccountTokenLock, type StoredToken } from './oauth-token-store';
 import { JMAPClient } from '../providers/stalwart-jmap/jmap-client';
@@ -64,21 +65,38 @@ function isSameToken(left: StoredToken, right: StoredToken): boolean {
 
 export interface OAuthJMAPConfig {
   discoveryUrl: string;
+  discoveryUrls?: string[];
   clientId: string;
   baseUrl: string;
   accountId: string;
 }
 
 export class OAuthJMAPClient {
-  private readonly discovery: OAuthDiscovery;
+  private readonly discoveryUrls: string[];
   private readonly tokenStore: OAuthTokenStore;
   private readonly config: OAuthJMAPConfig;
   private jmapClient: JMAPClient | null = null;
 
   constructor(config: OAuthJMAPConfig) {
     this.config = config;
-    this.discovery = new OAuthDiscovery(config.discoveryUrl);
+    this.discoveryUrls = config.discoveryUrls?.length
+      ? config.discoveryUrls
+      : [config.discoveryUrl];
     this.tokenStore = new OAuthTokenStore();
+  }
+
+  /**
+   * Fetches the authorization server metadata from the first working candidate.
+   *
+   * Args:
+   *   signal: Deadline shared with the request that depends on discovery.
+   *
+   * Returns:
+   *   The discovered authorization server endpoints.
+   */
+  private async discover(signal: AbortSignal): Promise<OAuthDiscoveryResponse> {
+    const { endpoints } = await discoverOAuthEndpoints(this.discoveryUrls, { signal });
+    return endpoints;
   }
 
   async getJMAPClient(forceRefresh: boolean = false): Promise<JMAPClient> {
@@ -253,7 +271,7 @@ export class OAuthJMAPClient {
       // discovery cannot stretch the request past the lock's own timeout.
       await lease?.assertHeld();
       const signal = AbortSignal.timeout(OAUTH_REQUEST_TIMEOUT_MS);
-      const discovery = await this.discovery.discover(signal);
+      const discovery = await this.discover(signal);
 
       const body = new URLSearchParams();
       body.append('grant_type', 'refresh_token');
@@ -317,7 +335,7 @@ export class OAuthJMAPClient {
       // One deadline covers discovery and every revocation request, so the
       // calls together stay inside the account lock's own timeout.
       const signal = AbortSignal.timeout(OAUTH_REQUEST_TIMEOUT_MS);
-      const discovery = await this.discovery.discover(signal);
+      const discovery = await this.discover(signal);
       // Only revoke where the server says it can: posting the token to a guessed
       // path would send it to an endpoint that does not exist (Stalwart 0.15/0.16
       // advertises no revocation endpoint at all).

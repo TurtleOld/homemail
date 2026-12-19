@@ -296,6 +296,9 @@ export async function POST(request: NextRequest) {
     // their shared settings cache immediately instead of waiting for a second GET.
     return NextResponse.json(outcome.settings);
   } catch (error) {
+    if (error instanceof SyntaxError) {
+      return NextResponse.json({ error: 'Invalid input' }, { status: 400 });
+    }
     if (error instanceof z.ZodError) {
       logger.error('Settings validation error:', error.issues);
       return NextResponse.json({ error: 'Invalid input', details: error.issues }, { status: 400 });

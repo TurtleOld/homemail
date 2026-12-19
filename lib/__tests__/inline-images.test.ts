@@ -453,6 +453,43 @@ describe('preview and paste helpers', () => {
     );
   });
 
+  it('removes data image tags whose attributes are separated by slashes', () => {
+    const html = '<img/src="data:image/png;base64,AAAA">';
+
+    expect(stripUnsafeInlineImageTags(html)).toBe('');
+    expect(resolveInlineImageSources(html, [])).toBe('');
+    const prepared = preparePastedHtmlInlineImages(html);
+    expect(prepared.images).toHaveLength(1);
+    expect(prepared.html).toContain(`data-cid="${prepared.images[0]!.contentId}"`);
+    const extracted = extractInlineImageFilesFromHtml(html);
+    expect(extracted.files).toHaveLength(1);
+    expect(extracted.html).toBe('');
+  });
+
+  it('skips comments before cleaning the real image tag that follows them', () => {
+    const html =
+      '<!-- <img alt=" --><img src="data:image/png;base64,AAAA">';
+
+    expect(stripUnsafeInlineImageTags(html)).toBe('<!-- <img alt=" -->');
+    expect(resolveInlineImageSources(html, [])).toBe('<!-- <img alt=" -->');
+    expect(extractInlineImageFilesFromHtml(html).html).toBe('<!-- <img alt=" -->');
+  });
+
+  it('closes abruptly terminated comments and skips malformed attributes before src', () => {
+    const abruptComment = '<!---><img src="data:image/png;base64,AAAA">';
+    expect(stripUnsafeInlineImageTags(abruptComment)).toBe('<!--->');
+    expect(resolveInlineImageSources(abruptComment, [])).toBe('<!--->');
+
+    for (const tag of [
+      '<img = src="data:image/png;base64,AAAA">',
+      '<img "a" src="data:image/png;base64,AAAA">',
+      '<img alt="x"=y src="data:image/png;base64,AAAA">',
+    ]) {
+      expect(stripUnsafeInlineImageTags(tag)).toBe('');
+      expect(resolveInlineImageSources(tag, [])).toBe('');
+    }
+  });
+
   it('uses the shared inline image size limit', () => {
     expect(MAX_INLINE_IMAGE_BYTES).toBe(8 * 1024 * 1024);
   });

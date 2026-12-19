@@ -129,4 +129,30 @@ describe('bulk message route boundaries', () => {
     expect(response.status).toBe(400);
     expect(mocks.bulkUpdateMessages).not.toHaveBeenCalled();
   });
+
+  it('rejects an oversized request body before parsing it', async () => {
+    const response = await POST(
+      new NextRequest('https://app.example.test/api/mail/messages/bulk', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'content-length': '999999999' },
+        body: JSON.stringify({ ids: ['msg-1'], action: 'markRead' }),
+      })
+    );
+
+    expect(response.status).toBe(413);
+    expect(mocks.bulkUpdateMessages).not.toHaveBeenCalled();
+  });
+
+  it('rejects malformed JSON with a client error', async () => {
+    const response = await POST(
+      new NextRequest('https://app.example.test/api/mail/messages/bulk', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: '{not-json',
+      })
+    );
+
+    expect(response.status).toBe(400);
+    expect(mocks.bulkUpdateMessages).not.toHaveBeenCalled();
+  });
 });

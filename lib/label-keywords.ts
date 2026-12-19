@@ -8,6 +8,7 @@
 export const LABEL_KEYWORD_PREFIX = '$label_';
 
 const MAX_LABEL_KEYWORD_LENGTH = 255;
+const MAX_LABEL_KEYWORD_SUFFIX_ATTEMPTS = 1000;
 
 const CYRILLIC_TO_LATIN: Record<string, string> = {
   а: 'a',
@@ -120,7 +121,25 @@ export function isLabelKeyword(keyword: string): boolean {
 }
 
 /**
+ * Builds a keyword whose base is shortened enough for its suffix to fit.
+ *
+ * Args:
+ *   keyword: Preferred keyword.
+ *   suffix: Suffix including its leading underscore.
+ *
+ * Returns:
+ *   A keyword no longer than the protocol limit.
+ */
+function keywordWithSuffix(keyword: string, suffix: string): string {
+  const baseLength = Math.max(0, MAX_LABEL_KEYWORD_LENGTH - suffix.length);
+  return `${keyword.slice(0, baseLength)}${suffix}`;
+}
+
+/**
  * Appends a numeric suffix until the keyword is unused.
+ *
+ * Numeric suffixes are tried a bounded number of times before a random suffix
+ * takes over, so a collision on a maximum-length keyword cannot spin forever.
  *
  * Args:
  *   keyword: Preferred keyword.
@@ -128,14 +147,36 @@ export function isLabelKeyword(keyword: string): boolean {
  *
  * Returns:
  *   The preferred keyword, or a suffixed variant when it is already taken.
+ *
+ * Raises:
+ *   Error: A unique keyword could not be allocated.
  */
 export function uniqueLabelKeyword(keyword: string, taken: Set<string>): string {
-  let candidate = keyword;
-  for (let suffix = 2; taken.has(candidate.toLowerCase()); suffix += 1) {
-    candidate = fitLabelKeyword(`${keyword}_${suffix}`);
+  if (!taken.has(keyword.toLowerCase())) {
+    taken.add(keyword.toLowerCase());
+    return keyword;
   }
-  taken.add(candidate.toLowerCase());
-  return candidate;
+
+  for (let suffix = 2; suffix < MAX_LABEL_KEYWORD_SUFFIX_ATTEMPTS; suffix += 1) {
+    const candidate = keywordWithSuffix(keyword, `_${suffix}`);
+    const normalized = candidate.toLowerCase();
+    if (!taken.has(normalized)) {
+      taken.add(normalized);
+      return candidate;
+    }
+  }
+
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    const suffix = `_${Math.random().toString(36).slice(2, 8)}`;
+    const candidate = keywordWithSuffix(keyword, suffix);
+    const normalized = candidate.toLowerCase();
+    if (!taken.has(normalized)) {
+      taken.add(normalized);
+      return candidate;
+    }
+  }
+
+  throw new Error('Unable to allocate a unique label keyword');
 }
 
 /**

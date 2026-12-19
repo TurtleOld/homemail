@@ -10,6 +10,9 @@ import {
   SpamFolderUnavailableError,
 } from '@/providers/stalwart-jmap/stalwart-provider';
 import { oauthReauthorizationResponse } from '@/lib/mail-route-errors';
+import { readBodyWithLimit } from '@/lib/request-body';
+
+const MAX_BULK_REQUEST_BYTES = 1024 * 1024;
 
 const bulkActionSchema = z
   .object({
@@ -50,7 +53,17 @@ export async function POST(request: NextRequest) {
   }
 
   try {
-    const body = await request.json();
+    const rawBody = await readBodyWithLimit(request, MAX_BULK_REQUEST_BYTES);
+    if (rawBody === null) {
+      return NextResponse.json({ error: 'Request body too large' }, { status: 413 });
+    }
+
+    let body: unknown;
+    try {
+      body = JSON.parse(rawBody);
+    } catch {
+      return NextResponse.json({ error: 'Invalid input' }, { status: 400 });
+    }
     const action = bulkActionSchema.parse(body);
 
     const provider = getMailProviderForAccount(session.accountId);

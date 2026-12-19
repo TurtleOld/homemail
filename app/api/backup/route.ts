@@ -32,6 +32,12 @@ import {
 } from '@/lib/backup-archive';
 
 const MAX_BACKUP_REQUEST_BYTES = MAX_BACKUP_SIZE_BYTES + 1024 * 1024;
+const MAX_BACKUP_COLLECTION_ITEMS = 10_000;
+const MAX_BACKUP_LABELS = 500;
+const MAX_BACKUP_MESSAGE_LABELS = 100_000;
+const MAX_BACKUP_LABEL_IDS_PER_MESSAGE = 500;
+const MAX_BACKUP_SETTINGS_KEYS = 1_000;
+const MAX_RESTORE_LABEL_KEYWORDS = 1_000;
 
 // ─── Zod schemas for each backup slot ────────────────────────────────────────
 
@@ -45,7 +51,7 @@ const ContactSchema = z.object({
 
 const LabelSchema = z.object({
   id: z.string().min(1).max(256),
-  name: z.string().min(1).max(256),
+  name: z.string().min(1).max(100),
   color: z.string().regex(/^#[0-9A-Fa-f]{6}$/).optional(),
   keyword: z
     .string()
@@ -57,7 +63,12 @@ const LabelSchema = z.object({
   deleting: z.literal(false).optional(),
 });
 
-const SettingsSchema = z.record(z.string(), z.unknown()).nullable();
+const SettingsSchema = z
+  .record(z.string(), z.unknown())
+  .refine((value) => Object.keys(value).length <= MAX_BACKUP_SETTINGS_KEYS, {
+    message: 'Settings contain too many entries',
+  })
+  .nullable();
 
 const EmailTemplateSchema = z.object({
   id: z.string().max(256),
@@ -66,7 +77,14 @@ const EmailTemplateSchema = z.object({
   body: z.string().max(102400).optional(),
 }).passthrough();
 
-const MessageLabelsSchema = z.record(z.string(), z.array(z.string().max(256)));
+const MessageLabelsSchema = z
+  .record(
+    z.string(),
+    z.array(z.string().max(256)).max(MAX_BACKUP_LABEL_IDS_PER_MESSAGE)
+  )
+  .refine((value) => Object.keys(value).length <= MAX_BACKUP_MESSAGE_LABELS, {
+    message: 'Too many message label entries',
+  });
 
 const ContactGroupSchema = z.object({
   id: z.string().max(256),
@@ -112,8 +130,8 @@ interface RestoreSlot<T> {
 }
 
 const RESTORE_SLOTS: RestoreSlot<any>[] = [
-  { filename: 'contacts.json',       schema: z.array(ContactSchema),       restore: (id, value) => writeStorage(`contacts:${id}`, value) },
-  { filename: 'labels.json',         schema: z.array(LabelSchema),         restore: (id, value) => writeStorage(`labels:${id}`, value) },
+  { filename: 'contacts.json',       schema: z.array(ContactSchema).max(MAX_BACKUP_COLLECTION_ITEMS),       restore: (id, value) => writeStorage(`contacts:${id}`, value) },
+  { filename: 'labels.json',         schema: z.array(LabelSchema).max(MAX_BACKUP_LABELS),         restore: (id, value) => writeStorage(`labels:${id}`, value) },
   {
     filename: 'messageLabels.json',
     schema: MessageLabelsSchema,
@@ -145,6 +163,9 @@ const RESTORE_SLOTS: RestoreSlot<any>[] = [
       };
 
       const managedKeywords = new Set([...previousLabelKeywords, ...labels.map(labelKeyword)]);
+      if (managedKeywords.size > MAX_RESTORE_LABEL_KEYWORDS) {
+        throw new Error('Too many label keywords to reconcile during restore');
+      }
       for (const keyword of managedKeywords) {
         const currentIds = new Set(await provider.getMessageIdsByKeyword(id, keyword));
         const desiredIds = desiredByKeyword.get(keyword);
@@ -233,14 +254,14 @@ const RESTORE_SLOTS: RestoreSlot<any>[] = [
       if (value) await setAccountSettings(id, value);
     },
   },
-  { filename: 'emailTemplates.json', schema: z.array(EmailTemplateSchema), restore: (id, value) => writeStorage(`emailTemplates:${id}`, value) },
-  { filename: 'contactGroups.json',  schema: z.array(ContactGroupSchema),  restore: (id, value) => writeStorage(`contactGroups:${id}`, value) },
-  { filename: 'autoSortRules.json',  schema: z.array(storedAutoSortRuleSchema), restore: (id, value) => saveRules(id, value as AutoSortRule[]) },
-  { filename: 'savedFilters.json',   schema: z.array(SavedFilterSchema),   restore: (id, value) => saveFilters(id, value as SavedFilter[]) },
-  { filename: 'subscriptions.json',  schema: z.array(SubscriptionSchema),  restore: (id, value) => writeStorage(`subscriptions:${id}`, value as EmailSubscription[]) },
+  { filename: 'emailTemplates.json', schema: z.array(EmailTemplateSchema).max(MAX_BACKUP_COLLECTION_ITEMS), restore: (id, value) => writeStorage(`emailTemplates:${id}`, value) },
+  { filename: 'contactGroups.json',  schema: z.array(ContactGroupSchema).max(MAX_BACKUP_COLLECTION_ITEMS),  restore: (id, value) => writeStorage(`contactGroups:${id}`, value) },
+  { filename: 'autoSortRules.json',  schema: z.array(storedAutoSortRuleSchema).max(MAX_BACKUP_COLLECTION_ITEMS), restore: (id, value) => saveRules(id, value as AutoSortRule[]) },
+  { filename: 'savedFilters.json',   schema: z.array(SavedFilterSchema).max(MAX_BACKUP_COLLECTION_ITEMS),   restore: (id, value) => saveFilters(id, value as SavedFilter[]) },
+  { filename: 'subscriptions.json',  schema: z.array(SubscriptionSchema).max(MAX_BACKUP_COLLECTION_ITEMS),  restore: (id, value) => writeStorage(`subscriptions:${id}`, value as EmailSubscription[]) },
   {
     filename: 'hotkeys.json',
-    schema: z.array(HotkeySchema).nullable(),
+    schema: z.array(HotkeySchema).max(MAX_BACKUP_COLLECTION_ITEMS).nullable(),
     restore: async (id, value) => {
       if (value !== null) await writeStorage(`hotkeys:${id}`, value);
     },

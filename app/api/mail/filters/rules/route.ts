@@ -88,6 +88,9 @@ export async function POST(request: NextRequest) {
 
     return NextResponse.json(rule);
   } catch (error) {
+    if (error instanceof SyntaxError) {
+      return NextResponse.json({ error: 'Invalid input' }, { status: 400 });
+    }
     if (error instanceof z.ZodError) {
       return NextResponse.json({ error: 'Invalid rule data', details: error.issues }, { status: 400 });
     }

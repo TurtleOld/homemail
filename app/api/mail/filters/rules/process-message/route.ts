@@ -55,6 +55,10 @@ export async function POST(request: NextRequest) {
       return reauthorization;
     }
 
+    if (error instanceof SyntaxError) {
+      return NextResponse.json({ error: 'Invalid input' }, { status: 400 });
+    }
+
     console.error('[process-message] Error processing message:', error);
     return NextResponse.json({ error: 'Failed to process message' }, { status: 500 });
   }

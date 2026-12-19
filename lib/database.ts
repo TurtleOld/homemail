@@ -325,10 +325,12 @@ function openConnection(dbPath: string, busyTimeoutMs: number): StorageDatabase 
     // the sidecars explicitly for installs where an older run left them wide.
     ensureOwnerOnly(dbPath, DATABASE_FILE_MODE);
     if (busyTimeoutMs > 0) {
+      // Switching journal mode needs the write lock, so the timeout has to be
+      // in place first to wait for another process instead of failing at once.
+      db.pragma('busy_timeout = 5000');
       db.pragma('journal_mode = WAL');
       tightenDatabaseSidecars(dbPath);
       db.pragma('synchronous = NORMAL');
-      db.pragma('busy_timeout = 5000');
     } else {
       // A synchronous busy timeout would block this process's event loop while
       // another connection holds the write lock; transaction writers retry
