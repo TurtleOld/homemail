@@ -21,13 +21,13 @@ OAuth-клиенты и настройки сервера создаются н�
 3. Заполните `.env.production`: `STALWART_PUBLIC_URL`, `OAUTH_CLIENT_ID`,
    `OAUTH_REDIRECT_URI`, `SESSION_SECRET`, `NEXT_PUBLIC_APP_URL`, `USE_HTTPS`,
    `TRUST_PROXY` и при необходимости `ALLOWED_ORIGIN_HOSTS` /
-   `BACKUP_ENCRYPTION_KEY`.
+   `ALLOWED_STALWART_ORIGINS` / `BACKUP_ENCRYPTION_KEY`.
 4. Пересоздайте контейнер `webmail` и проверьте вход через браузер.
 
-Никогда не храните пароли администратора в репозитории и в `config.toml`
-открытым текстом: для локальной разработки на Stalwart 0.15 используйте шаблон
-`config/stalwart/config.toml.example` (в нём намеренно нет секции с паролем) и
-задайте администратора в WebUI либо bcrypt-хешем.
+Никогда не храните пароли администратора в репозитории и в конфигурации
+открытым текстом: для локальной разработки на Stalwart 0.16 используйте шаблон
+`config/stalwart/config.json.example` (в нём намеренно нет секции с паролем) и
+задайте администратора в WebUI.
 
 ## Проверка подключения
 

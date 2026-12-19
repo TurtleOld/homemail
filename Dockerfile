@@ -35,15 +35,18 @@ ENV HOSTNAME="0.0.0.0"
 
 RUN addgroup --system --gid 1001 nodejs && \
     adduser --system --uid 1001 --ingroup nodejs nextjs && \
-    apk add --no-cache wget
+    apk add --no-cache libc6-compat wget
 
 COPY --from=builder --chown=nextjs:nodejs /app/.next/standalone ./
 COPY --from=builder --chown=nextjs:nodejs /app/.next/static ./.next/static
 COPY --from=builder --chown=nextjs:nodejs /app/public ./public
 COPY --from=builder --chown=nextjs:nodejs /app/dist ./dist
 # Next.js file tracing can miss the prebuilt native addon selected at runtime;
-# copy the whole package so both server.js and dist/scripts can load it.
-COPY --from=builder --chown=nextjs:nodejs /app/node_modules/better-sqlite3 ./node_modules/better-sqlite3
+# copy only the package metadata, JS wrapper and prebuilt binaries so server.js
+# and dist/scripts can load it without carrying C sources or build intermediates.
+COPY --from=builder --chown=nextjs:nodejs /app/node_modules/better-sqlite3/package.json ./node_modules/better-sqlite3/package.json
+COPY --from=builder --chown=nextjs:nodejs /app/node_modules/better-sqlite3/lib ./node_modules/better-sqlite3/lib
+COPY --from=builder --chown=nextjs:nodejs /app/node_modules/better-sqlite3/prebuilds ./node_modules/better-sqlite3/prebuilds
 
 RUN mkdir -p /app/data && \
     chown -R nextjs:nodejs /app/data

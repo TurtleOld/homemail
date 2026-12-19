@@ -17,13 +17,23 @@ cp .env.production.example .env.production
 # 2. Отредактируйте настройки
 nano .env.production
 
-# 3. Запустите (только для новой установки)
+# 3. Подготовьте каталог данных для UID 1001 (пользователь nextjs контейнера)
+mkdir -p data && sudo chown -R 1001:1001 data
+
+# 4. Запустите (только для новой установки)
 docker compose -f docker-compose.production.yml up -d
 
 # Готово! Приложение отвечает на внутреннем Nginx: http://localhost:1080
 # Снаружи его публикует HTTPS-прокси по вашему домену.
 # Первичная настройка Stalwart и OAuth-клиента — в DEPLOYMENT.md.
 ```
+
+Стек поднимает Stalwart 0.16, веб-клиент, локальный `libretranslate` и Nginx.
+Перевод по умолчанию идёт через `config/translate.env`
+(`TRANSLATE_PROVIDER=libretranslate`, `TRANSLATE_API_URL=http://libretranslate:5000`),
+модели ru/en лежат в томе `libretranslate-models` и скачиваются при первом
+старте. Суммарные лимиты памяти стека — около 5.25 GB с LibreTranslate,
+рекомендуется не менее 6 GB RAM.
 
 ### Вариант 2: Автоматический скрипт
 
@@ -32,16 +42,21 @@ docker compose -f docker-compose.production.yml up -d
 ```
 
 Скрипт автоматически:
-- Проверит конфигурацию
+- Проверит конфигурацию (для production — `.env.production`, для dev — `.env`)
 - Предложит запуск через Docker или PM2
-- Для Docker скачает/соберёт образ, для PM2 установит зависимости и соберёт приложение
+- Проверит владельца `./data` (`1001:1001`) и покажет команду исправления прав
+- Для Docker скачает/обновит `webmail` и `libretranslate`, не останавливая
+  Stalwart, либо соберёт образ для dev; для PM2 установит зависимости и соберёт
+  приложение
 
 ### Вариант 3: PM2 (Node.js)
 
 ```bash
 npm ci
 npm run build
-pm2 start npm --name "mailclient" -- start
+cp -r .next/static .next/standalone/.next/
+cp -r public .next/standalone/
+pm2 start .next/standalone/server.js --name "mailclient"
 ```
 
 ## Что нужно настроить
@@ -55,6 +70,11 @@ pm2 start npm --name "mailclient" -- start
      `SESSION_SECRET`)
    - `USE_HTTPS`, `TRUST_PROXY`, `ALLOWED_ORIGIN_HOSTS` — настройки HTTPS, прокси
      и допустимых origin-хостов
+   - `ALLOWED_STALWART_ORIGINS` — необязательный список origin через запятую для
+     URL из JMAP session (например, отдельного blob-хоста)
+   - `TRANSLATE_PROVIDER`, `TRANSLATE_API_URL`, `LIBRETRANSLATE_URL`,
+     `LIBRETRANSLATE_API_KEY` — перевод; Docker Compose подключает
+     `config/translate.env` с локальным LibreTranslate по умолчанию
    - Остальные переменные — в `.env.production.example` и
      [PRODUCTION.md](./PRODUCTION.md#переменные-окружения)
 

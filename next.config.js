@@ -11,6 +11,8 @@ const nextConfig = {
   poweredByHeader: false,
   compress: true,
   experimental: {
+    // Keep middleware from truncating uploads that Nginx accepts.
+    proxyClientMaxBodySize: '40mb',
     serverActions: {
       bodySizeLimit: '10mb',
     },

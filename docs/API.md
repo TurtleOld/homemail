@@ -15,7 +15,7 @@ HomeMail предоставляет RESTful API для управления по
 Вход возможен только через OAuth 2.1 + PKCE (`/api/auth/oauth/authorize`); режима
 входа по паролю нет.
 
-Успешный вход создаёт два объекта: запись сессии в базе `DATA_DIR/homemail.db` на сервере и
+Успешный вход создаёт два объекта: запись сессии в базе `DATA_DIR/homemail.db` (SQLite в режиме WAL) на сервере и
 HTTP-only cookie `mail_session`, в которой лежит идентификатор этой записи в
 зашифрованном виде. Cookie сама по себе доступ не даёт: сервер сверяет её с записью,
 поэтому выход из системы удаляет запись, и старая копия cookie перестаёт работать.
@@ -264,15 +264,194 @@ callback возвращает пользователя на эту страни�
 
 #### GET /api/mail/scheduled
 
-Список ожидающих отправки писем (`EmailSubmission` с `undoStatus: "pending"`), возможности отложенной отправки аккаунта и записи, перенесённые из старой локальной очереди и требующие решения пользователя.
+Список ожидающих отправки писем и возможности аккаунта:
+
+```json
+{
+  "items": [
+    {
+      "id": "submission123",
+      "emailId": "msg123",
+      "sendAt": "2024-12-21T10:00:00Z",
+      "undoStatus": "pending",
+      "subject": "Тема письма",
+      "to": [{ "email": "recipient@example.com", "name": "Recipient" }]
+    }
+  ],
+  "capability": {
+    "supported": true,
+    "maxDelayedSend": 604800,
+    "futureRelease": true
+  },
+  "migrated": []
+}
+```
+
+`items` — `EmailSubmission` на стороне Stalwart с `undoStatus: "pending"`. `capability` описывает поддержку `FUTURERELEASE` и предел `maxDelayedSend` (в секундах; `reason` присутствует, когда задержка недоступна). `migrated` содержит сводки записей старой локальной очереди, которым нужно решение пользователя (`status`: `needs_review`, `failed` или `retained`).
+
+#### POST /api/mail/scheduled
+
+Решение по перенесённой записи старой локальной очереди:
+
+```json
+{
+  "action": "retry",
+  "id": "legacy-id"
+}
+```
+
+`retry` повторно ставит письмо со статусом `failed` или `retained` в нативную отложенную отправку. Для `needs_review` запись остаётся без изменений. `discard` удаляет запись.
 
 #### POST /api/mail/scheduled/[id]/cancel
 
-Отмена ожидающей отправки (`EmailSubmission/set` с `undoStatus: "canceled"`) с возвратом письма в черновики.
+Отмена ожидающей отправки (`EmailSubmission/set` с `undoStatus: "canceled"`) с возвратом письма в черновики. Отвечает `409` с кодом `cannot_unsend`, если отправку уже нельзя отменить.
 
 #### POST /api/mail/scheduled/[id]/send-now
 
-Немедленная отправка удерживаемого письма: отмена ожидающей отправки и повторная отправка того же письма без удержания.
+Немедленная отправка удерживаемого письма: отмена ожидающей отправки и повторная отправка того же письма без удержания. Отвечает `409` с кодом `submission_conflict`, если отправка уже не ожидает.
+
+#### GET /api/mail/quota
+
+Квота почтового ящика из JMAP `Quota/get`:
+
+```json
+{
+  "used": 123456789,
+  "hardLimit": 1073741824,
+  "warnLimit": 858993459,
+  "softLimit": 966367641
+}
+```
+
+Поля `warnLimit` и `softLimit` необязательны и приходят только если их отдаёт сервер; если Stalwart не сообщает квоту, возвращается `null`.
+
+#### GET /api/mail/realtime
+
+Server-Sent Events поток обновлений почты для текущей сессии. Отдаёт события `connected`, `ping`, `mailbox.counts`, `message.new`, `message.updated` и `oauth.reauthorization_required`. Одновременно допускается до пяти соединений на аккаунт в одном процессе (`429` при превышении); соединение принудительно закрывается через 30 минут, после чего `EventSource` переподключается.
+
+Сервер держит одну исходящую подписку на JMAP `eventSourceUrl` на аккаунт (`RFC 8620 §7.3`) и раздаёт события всем браузерным SSE-клиентам и движку авто-сортировки. Если сервер не предоставляет `eventSourceUrl`, используется один общий fallback-опрос на аккаунт.
+
+#### GET /api/mail/vacation
+
+Чтение нативного автоответчика (`VacationResponse`) из Stalwart:
+
+```json
+{
+  "id": "singleton",
+  "isEnabled": false,
+  "fromDate": null,
+  "toDate": null,
+  "subject": null,
+  "textBody": null,
+  "htmlBody": null
+}
+```
+
+#### POST /api/mail/vacation
+
+Обновление автоответчика. Все поля опциональны:
+
+```json
+{
+  "isEnabled": true,
+  "fromDate": "2024-12-20T00:00:00Z",
+  "toDate": "2024-12-31T23:59:59Z",
+  "subject": "Я в отпуске",
+  "textBody": "Отвечу после праздников",
+  "htmlBody": "<p>Отвечу после праздников</p>",
+  "confirmSwitchActiveScriptId": "script123"
+}
+```
+
+Нативный `VacationResponse` может конфликтовать с активным сторонним Sieve-скриптом. В этом случае запрос возвращает `409` с `code: "active_script_conflict"` и `activeScript`; чтобы осознанно переключить активный скрипт, повторите запрос с `confirmSwitchActiveScriptId`. Изменение состояния Sieve во время записи возвращает `409` с `code: "state_mismatch"`. Если сервер не поддерживает `vacationresponse`, возвращается `501`.
+
+#### GET /api/mail/forwarding
+
+Состояние пересылки, которую HomeMail ведёт через собственный Sieve-скрипт `homemail-forwarding`:
+
+```json
+{
+  "enabled": false,
+  "email": "",
+  "keepCopy": true,
+  "activeScript": null,
+  "conflict": false
+}
+```
+
+#### POST /api/mail/forwarding
+
+Включение или изменение пересылки:
+
+```json
+{
+  "enabled": true,
+  "email": "forward@example.com",
+  "keepCopy": true,
+  "confirmSwitchActiveScriptId": "script123"
+}
+```
+
+Другие активные Sieve-скрипты не изменяются: если включение пересылки должно заменить активный скрипт, без `confirmSwitchActiveScriptId` возвращается `409` с `code: "active_script_conflict"` и `activeScript`. При `state_mismatch` возвращается `409` с текущим состоянием в `state`. Если Sieve недоступен, возвращается `501`.
+
+#### GET /api/mail/labels
+
+Список меток аккаунта:
+
+```json
+[
+  {
+    "id": "label_123",
+    "name": "Работа",
+    "color": "#3b82f6",
+    "keyword": "$label_work",
+    "createdAt": "2024-12-20T12:00:00Z",
+    "updatedAt": "2024-12-20T12:00:00Z"
+  }
+]
+```
+
+Назначение метки на письме хранится на сервере Stalwart как нативный JMAP keyword с префиксом `$label_*` (`Email.keywords`), а имя, цвет и порядок меток — локально в `DATA_DIR/homemail.db`. Пока идёт удаление, метка скрыта (`deleting: true`).
+
+#### POST /api/mail/labels
+
+Создание метки:
+
+```json
+{
+  "name": "Работа",
+  "color": "#3b82f6"
+}
+```
+
+`color` необязателен; без него берётся акцентный цвет аккаунта. Возвращается созданная метка вместе с `keyword`.
+
+#### PUT /api/mail/labels/[id]
+
+Изменение метки: `name` и/или `color` в теле запроса. `404`, если метки нет.
+
+#### DELETE /api/mail/labels/[id]
+
+Удаление метки: с писем снимается `$label_*` keyword, затем удаляется локальная запись метки.
+
+#### POST /api/mail/messages/[id]/labels
+
+Назначение меток письму. В теле передаётся одно из:
+
+```json
+{ "labelIds": ["label_123"] }
+```
+
+или
+
+```json
+{
+  "addLabelIds": ["label_123"],
+  "removeLabelIds": ["label_456"]
+}
+```
+
+`labelIds` заменяет полный набор меток письма; `addLabelIds`/`removeLabelIds` комбинировать с `labelIds` нельзя. Изменения уходят в JMAP keywords `$label_*` через `Email/set`.
 
 ### Настройки
 
@@ -347,6 +526,46 @@ callback возвращает пользователя на эту страни�
   }
 }
 ```
+
+### Перевод
+
+#### GET /api/translate
+
+Статус перевода и доступные языки:
+
+```json
+{
+  "enabled": true,
+  "provider": "libretranslate",
+  "external": false,
+  "languages": ["ru", "en"]
+}
+```
+
+`provider` — `libretranslate`, `google` или `disabled`; `external: true` только у `google`, который отправляет текст во внешний сервис. Для `libretranslate` список языков берётся из локального LibreTranslate, а если он недоступен, возвращается пустой массив с `Cache-Control: no-store`.
+
+#### POST /api/translate
+
+Перевод текста сообщения:
+
+```json
+{
+  "text": "Hello",
+  "targetLang": "ru",
+  "sourceLang": "en",
+  "provider": "libretranslate"
+}
+```
+
+`text` — до 5000 символов, `targetLang` и `sourceLang` — двухбуквенные коды языков (`sourceLang` необязателен). `provider` должен совпадать с текущей конфигурацией, иначе возвращается `409`. При успехе:
+
+```json
+{
+  "translatedText": "Привет"
+}
+```
+
+Запросы ограничены rate limit `translate` (по умолчанию 30 в минуту). Если перевод выключен, возвращается `503`; при неверном теле — `400`; при превышении лимита — `429`. Настройки провайдера: `TRANSLATE_PROVIDER`, `TRANSLATE_API_URL`, `LIBRETRANSLATE_URL`, `LIBRETRANSLATE_API_KEY`; в Docker-стеке значения по умолчанию задаёт `config/translate.env`.
 
 ## Обработка ошибок
 

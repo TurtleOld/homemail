@@ -30,15 +30,21 @@ fi
 
 echo "🚀 Starting deployment for environment: $ENVIRONMENT"
 
-# Check if .env.production exists
-if [ ! -f ".env.production" ]; then
-    echo "⚠️  Warning: .env.production not found. Creating from example..."
-    if [ -f ".env.production.example" ]; then
-        cp .env.production.example .env.production
-        echo "📝 Please edit .env.production with your configuration"
+ENV_FILE=".env"
+ENV_EXAMPLE=".env.example"
+if [ "$ENVIRONMENT" = "production" ]; then
+    ENV_FILE=".env.production"
+    ENV_EXAMPLE=".env.production.example"
+fi
+
+if [ ! -f "$ENV_FILE" ]; then
+    echo "⚠️  Warning: $ENV_FILE not found. Creating from example..."
+    if [ -f "$ENV_EXAMPLE" ]; then
+        cp "$ENV_EXAMPLE" "$ENV_FILE"
+        echo "📝 Please edit $ENV_FILE with your configuration"
         exit 1
     else
-        echo "❌ Error: .env.production.example not found"
+        echo "❌ Error: $ENV_EXAMPLE not found"
         exit 1
     fi
 fi
@@ -93,11 +99,30 @@ stalwart_migration_guard() {
     return 1
 }
 
+# The container runs as uid/gid 1001 and bind-mounts ./data as-is, so a
+# mismatched owner leaves SQLite unable to write its database on first start.
+data_directory_guard() {
+    local data_dir owner
+    data_dir="$SCRIPT_DIR/data"
+    if [ ! -d "$data_dir" ]; then
+        echo "⛔ Каталог ./data не найден. Создайте его перед запуском:"
+        echo "   mkdir -p data && sudo chown -R 1001:1001 data"
+        return 1
+    fi
+    owner="$(stat -c '%u:%g' "$data_dir")"
+    if [ "$owner" != "1001:1001" ]; then
+        echo "⛔ Каталог ./data принадлежит $owner, а контейнер работает под uid/gid 1001:1001."
+        echo "   Исправьте права: sudo chown -R 1001:1001 data"
+        return 1
+    fi
+}
+
 # If using Docker
 if [ -n "${COMPOSE:-}" ] && [ -f "$COMPOSE_MAIN" ]; then
     read -p "🐳 Deploy with Docker? (y/n) " -n 1 -r
     echo
     if [[ $REPLY =~ ^[Yy]$ ]]; then
+        data_directory_guard || exit 1
         if [ "$ENVIRONMENT" = "production" ] && [ "${STALWART_MIGRATION_CONFIRMED:-}" != "1" ]; then
             stalwart_migration_guard || exit 1
         fi
@@ -106,7 +131,7 @@ if [ -n "${COMPOSE:-}" ] && [ -f "$COMPOSE_MAIN" ]; then
         # so the host never builds Next.js.
         if [ "$ENVIRONMENT" = "production" ]; then
             echo "🐳 Pulling Docker images..."
-            $COMPOSE $COMPOSE_FILES pull webmail
+            $COMPOSE $COMPOSE_FILES pull webmail libretranslate
         else
             echo "🐳 Building Docker images..."
             $COMPOSE $COMPOSE_FILES build --no-cache webmail
@@ -116,10 +141,10 @@ if [ -n "${COMPOSE:-}" ] && [ -f "$COMPOSE_MAIN" ]; then
             exit 1
         fi
         if [ -n "$stalwart_container" ]; then
-            # Existing stack: recreate only the web client and restart nginx so it
-            # resolves the new container; Stalwart keeps running untouched even
-            # when the webmail container is currently stopped.
-            $COMPOSE $COMPOSE_FILES up -d --no-deps webmail
+            # Existing stack: recreate only the web client and translation
+            # service, then restart nginx so it resolves the new container;
+            # Stalwart keeps running untouched even when webmail is stopped.
+            $COMPOSE $COMPOSE_FILES up -d --no-deps webmail libretranslate
             $COMPOSE $COMPOSE_FILES restart nginx
         else
             # First install: create every service, including Stalwart and nginx.
@@ -154,6 +179,11 @@ if [ ! -d ".next" ]; then
     exit 1
 fi
 
+# Standalone server.js resolves static assets next to itself, not from the
+# repository root where the build placed them.
+cp -r .next/static .next/standalone/.next/
+cp -r public .next/standalone/
+
 echo "✅ Build completed successfully!"
 
 # If using PM2
@@ -163,7 +193,7 @@ if command -v pm2 &> /dev/null; then
     if [[ $REPLY =~ ^[Yy]$ ]]; then
         echo "⚡ Starting with PM2..."
         pm2 delete mailclient 2>/dev/null || true
-        pm2 start npm --name "mailclient" -- start
+        pm2 start .next/standalone/server.js --name "mailclient"
         pm2 save
         echo "✅ PM2 deployment completed!"
         echo "📊 Check status: pm2 status"
@@ -177,7 +207,8 @@ echo ""
 echo "📋 Manual deployment steps:"
 echo "1. Ensure .env.production is configured"
 echo "2. Run: npm run build"
-echo "3. Run: npm start"
-echo "4. Or use a process manager like PM2: pm2 start npm --name mailclient -- start"
+echo "3. Run: cp -r .next/static .next/standalone/.next/ && cp -r public .next/standalone/"
+echo "4. Run: node .next/standalone/server.js"
+echo "5. Or use a process manager like PM2: pm2 start .next/standalone/server.js --name mailclient"
 echo ""
 echo "✅ Deployment script completed!"

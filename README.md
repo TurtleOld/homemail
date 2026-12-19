@@ -15,17 +15,30 @@
 > (см. [PRODUCTION.md](./PRODUCTION.md#обновление)).
 
 ```bash
+mkdir -p data && sudo chown -R 1001:1001 data
 docker compose -f docker-compose.production.yml up -d
 ```
 
-Прод-стек включает Stalwart 0.16, веб-клиент и внутренний Nginx
-(`config/nginx/default.conf`, опубликован на `127.0.0.1:1080`). Снаружи его
-публикует внешний HTTPS-прокси.
+Прод-стек включает Stalwart 0.16, веб-клиент, локальный переводчик
+`libretranslate` и внутренний Nginx (`config/nginx/default.conf`, опубликован на
+`127.0.0.1:1080`). Снаружи его публикует внешний HTTPS-прокси.
+
+Перевод по умолчанию включён через локальный LibreTranslate: настройки
+`TRANSLATE_PROVIDER=libretranslate` и `TRANSLATE_API_URL=http://libretranslate:5000`
+приходят из `config/translate.env`, а `.env.production` может их переопределить
+или отключить перевод (`TRANSLATE_PROVIDER=disabled`). Модели языков ru/en
+хранятся в именованном томе `libretranslate-models` и скачиваются при первом
+старте. Суммарные лимиты памяти compose-стека с LibreTranslate — около 5.25 GB
+(webmail 1 GB, Stalwart 2 GB, LibreTranslate 2 GB, Nginx 256 MB), поэтому
+рекомендуется не менее 6 GB RAM.
 
 Перед первым запуском скопируйте `.env.production.example` в `.env.production`,
 заполните переменные и пройдите первичную настройку Stalwart и OAuth-клиента:
 порядок описан в [DEPLOYMENT.md](./DEPLOYMENT.md). Полное руководство по
 развертыванию, обновлению и резервным копиям — в [PRODUCTION.md](./PRODUCTION.md).
+Обновление существующей установки выполняйте через `./deploy.sh production`: он
+проверяет владельца `./data` (`1001:1001`), обновляет `webmail` и
+`libretranslate` и не останавливает Stalwart.
 
 ### PM2 и systemd
 
@@ -34,10 +47,16 @@ docker compose -f docker-compose.production.yml up -d
 ```bash
 npm ci --production=false
 npm run build
-pm2 start npm --name "mailclient" -- start
+cp -r .next/static .next/standalone/.next/
+cp -r public .next/standalone/
+pm2 start .next/standalone/server.js --name "mailclient"
 ```
 
-Systemd-юнит — `mailclient.service`; для развертывания скриптом используйте
+Systemd-юнит `mailclient.service` запускает
+`node /opt/mailclient/.next/standalone/server.js`; не копируйте содержимое
+`.next/standalone` поверх корня репозитория — достаточно скопировать статику
+внутрь standalone (`cp -r .next/static .next/standalone/.next/` и
+`cp -r public .next/standalone/`). Для развертывания скриптом используйте
 `./deploy.sh production`. Шаблон Nginx для установки на хост (PM2/systemd) —
 `config/nginx/default.conf` (замените `upstream webmail:3000` на `127.0.0.1:3000`,
 добавьте `server_name` и TLS).
@@ -57,7 +76,9 @@ npm run dev
 
 ```bash
 npm run build
-npm start
+cp -r .next/static .next/standalone/.next/
+cp -r public .next/standalone/
+node .next/standalone/server.js
 ```
 
 ## Технологии
@@ -69,7 +90,11 @@ npm start
 - **react-virtuoso** для виртуализации списков (поддержка 50k+ писем)
 - **TipTap** для редактирования писем
 - **DOMPurify** для санитизации HTML
-- **Server-Sent Events (SSE)** для realtime обновлений
+- **Server-Sent Events (SSE)** для realtime обновлений: одна серверная подписка на
+  JMAP `eventSourceUrl` на аккаунт с общим fallback-опросом, если сервер не отдаёт
+  `eventSourceUrl`
+- **SQLite (WAL)** через `better-sqlite3` для локального состояния
+- **LibreTranslate / Google / disabled** для перевода писем
 - **Vitest** + **Playwright** для тестирования
 
 ## Тестирование
@@ -110,6 +135,9 @@ npm run test:e2e:ui
 - **Валидацию**: все входные данные валидируются через Zod
 - **Проксирование**: скрывает OAuth-токены почтового сервера; access- и
   refresh-токены хранятся только на сервере, зашифрованными в `DATA_DIR/homemail.db`
+  (SQLite в режиме WAL)
+- **Перевод**: нативный `/api/translate` с локальным LibreTranslate по умолчанию;
+  выбор `google` отправляет текст во внешний сервис
 - **Нормализацию**: выдает единообразные DTO для фронтенда
 
 HomeMail рассчитан на один экземпляр с одним каталогом `DATA_DIR`; горизонтальное
@@ -204,6 +232,11 @@ SESSION_SECRET=
 USE_HTTPS=true
 TRUST_PROXY=true
 ALLOWED_ORIGIN_HOSTS=example.com
+# Необязательно: дополнительные origin для URL из JMAP session (например, отдельный blob-хост)
+# ALLOWED_STALWART_ORIGINS=https://blobs.example.com
+# Перевод: libretranslate (по умолчанию через config/translate.env), google или disabled
+TRANSLATE_PROVIDER=libretranslate
+TRANSLATE_API_URL=http://libretranslate:5000
 # Ключ для npm run backup / restore (не короче 32 символов); иначе берётся SESSION_SECRET
 BACKUP_ENCRYPTION_KEY=
 ```
@@ -238,6 +271,7 @@ TCP-проверки доступности SMTP в `/api/mail/status` и на �
 - **JMAP Mailbox.role** → `Folder.role` (inbox/sent/drafts/trash/spam/archive)
 - **JMAP Email.id** → `MessageDetail.id`
 - **JMAP Email.keywords** → `MessageFlags` (отсутствие `$seen` → `unread`, `$flagged` → `starred`)
+- **JMAP keywords `$label_*`** → назначения меток на письмах; имена, цвета и порядок меток хранятся в `DATA_DIR/homemail.db`
 - **JMAP Blob.id** → `Attachment.id` (скачивание через blob download)
 
 ## Структура проекта
