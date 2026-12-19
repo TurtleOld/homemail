@@ -11,7 +11,7 @@
 
 import crypto from 'node:crypto';
 import { logger } from '@/lib/logger';
-import { withStorageLease } from '@/lib/database';
+import { withStorageLease, type StorageLease } from '@/lib/database';
 import { getMailProviderForAccount } from '@/lib/get-provider';
 import { OAuthTokenStore, type StoredToken } from '@/lib/oauth-token-store';
 import { decryptData, readStorage, withStorageLock, writeStorage } from '@/lib/storage';
@@ -447,6 +447,7 @@ async function processPendingRecord(
   recordId: string,
   provider: MailProvider,
   now: Date,
+  lease: StorageLease,
 ): Promise<void> {
   const record = await claimRecord(accountId, recordId, now);
   if (!record) {
@@ -474,6 +475,7 @@ async function processPendingRecord(
   let holdUntil: string | undefined;
   if (future) {
     const delaySeconds = Math.ceil((sendAtMs - now.getTime()) / 1000);
+    await lease?.assertHeld();
     const capability = provider.getDelayedSendCapability
       ? await provider.getDelayedSendCapability(accountId)
       : { supported: false, maxDelayedSend: 0, futureRelease: false };
@@ -499,6 +501,7 @@ async function processPendingRecord(
 
   let submissionId: string | undefined;
   try {
+    await lease?.assertHeld();
     const result = await provider.sendMessage(accountId, {
       to: record.to,
       cc: record.cc,
@@ -577,6 +580,7 @@ async function processPendingRecord(
 
   if (record.draftId) {
     try {
+      await lease?.assertHeld();
       await provider.deleteDraft(accountId, record.draftId);
     } catch (error) {
       logger.error(`Failed to delete draft ${record.draftId} of migrated message ${record.id}:`, error);
@@ -602,7 +606,8 @@ export async function migrateLegacyScheduledMessages(
   provider: MailProvider,
   now: Date = new Date(),
 ): Promise<void> {
-  await withStorageLease(migrationLeaseKey(accountId), async () => {
+  await withStorageLease(migrationLeaseKey(accountId), async (lease) => {
+    await lease?.assertHeld();
     await importLegacyQueue(accountId);
     await recoverInterruptedSends(accountId);
     const store = await readStore();
@@ -610,7 +615,8 @@ export async function migrateLegacyScheduledMessages(
       .filter((record) => record.accountId === accountId && record.status === 'pending')
       .map((record) => record.id);
     for (const id of pendingIds) {
-      await processPendingRecord(accountId, id, provider, now);
+      await lease?.assertHeld();
+      await processPendingRecord(accountId, id, provider, now, lease);
     }
   });
 }

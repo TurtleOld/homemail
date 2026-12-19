@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import Database from 'better-sqlite3';
 
 describe('legacy JSON migration', () => {
   let dataDir: string;
@@ -173,25 +174,25 @@ describe('legacy JSON migration', () => {
     await expect(fs.access(path.join(dataDir, 'legacy-json-backup'))).rejects.toThrow();
   });
 
-  it('finishes moving files after a rename failure without re-importing over newer data', async () => {
+  it('finishes moving files after a move failure without re-importing over newer data', async () => {
     const labelsFile = path.join(dataDir, 'labels_account-1.json');
     await fs.writeFile(labelsFile, JSON.stringify([{ id: 'label-original' }]));
-    const realRename = fs.rename.bind(fs);
-    const renameSpy = vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+    const realLink = fs.link.bind(fs);
+    const linkSpy = vi.spyOn(fs, 'link').mockImplementation(async (from, to) => {
       if (String(from) === labelsFile) {
-        throw Object.assign(new Error('rename denied'), { code: 'EACCES' });
+        throw Object.assign(new Error('link denied'), { code: 'EACCES' });
       }
-      return realRename(from, to);
+      return realLink(from, to);
     });
 
     const first = await import('@/lib/storage');
     await expect(first.readStorage('labels:account-1', [])).resolves.toEqual([
       { id: 'label-original' },
     ]);
-    expect(renameSpy).toHaveBeenCalled();
+    expect(linkSpy).toHaveBeenCalled();
     await expect(fs.access(labelsFile)).resolves.toBeUndefined();
 
-    renameSpy.mockRestore();
+    linkSpy.mockRestore();
     await first.writeStorage('labels:account-1', [{ id: 'label-new' }]);
 
     vi.resetModules();
@@ -258,6 +259,137 @@ describe('legacy JSON migration', () => {
     expect(JSON.parse(row?.value ?? 'null')).toEqual([{ id: 'label-newer' }]);
   });
 
+  it('fails without moving OAuth files or marking completion when SESSION_SECRET is missing', async () => {
+    const { encryptData } = await import('@/lib/storage');
+    const encryptedTokens = encryptData(
+      JSON.stringify({ 'account-1': { accountId: 'account-1', accessToken: 'secret-token' } }),
+    );
+    const tokensFile = path.join(dataDir, 'oauth_tokens.enc');
+    const labelsFile = path.join(dataDir, 'labels_account-1.json');
+    await fs.writeFile(tokensFile, encryptedTokens);
+    await fs.writeFile(labelsFile, JSON.stringify([{ id: 'label-1' }]));
+    delete process.env.SESSION_SECRET;
+
+    const { getStorageDatabase } = await import('@/lib/database');
+    await expect(getStorageDatabase()).rejects.toThrow(/SESSION_SECRET/);
+
+    await expect(fs.readFile(tokensFile, 'utf-8')).resolves.toBe(encryptedTokens);
+    await expect(fs.readFile(labelsFile, 'utf-8')).resolves.toContain('label-1');
+    await expect(fs.access(path.join(dataDir, 'legacy-json-backup'))).rejects.toThrow();
+    const db = new Database(path.join(dataDir, 'homemail.db'), { readonly: true });
+    try {
+      expect(
+        db.prepare('SELECT 1 FROM meta WHERE key = ?').get('legacy-json-migrated'),
+      ).toBeUndefined();
+    } finally {
+      db.close();
+    }
+  });
+
+  it('fails without moving OAuth files or marking completion when an OAuth file cannot be decrypted', async () => {
+    const statesFile = path.join(dataDir, 'oauth_states.enc');
+    const labelsFile = path.join(dataDir, 'labels_account-1.json');
+    await fs.writeFile(statesFile, 'not-a-valid-encrypted-payload');
+    await fs.writeFile(labelsFile, JSON.stringify([{ id: 'label-1' }]));
+
+    const { getStorageDatabase } = await import('@/lib/database');
+    await expect(getStorageDatabase()).rejects.toThrow(/oauth_states\.enc/);
+
+    await expect(fs.readFile(statesFile, 'utf-8')).resolves.toBe('not-a-valid-encrypted-payload');
+    await expect(fs.readFile(labelsFile, 'utf-8')).resolves.toContain('label-1');
+    await expect(fs.access(path.join(dataDir, 'legacy-json-backup'))).rejects.toThrow();
+    const db = new Database(path.join(dataDir, 'homemail.db'), { readonly: true });
+    try {
+      expect(
+        db.prepare('SELECT 1 FROM meta WHERE key = ?').get('legacy-json-migrated'),
+      ).toBeUndefined();
+    } finally {
+      db.close();
+    }
+  });
+
+  it('keeps earlier legacy backup files when a name collides', async () => {
+    const backupDir = path.join(dataDir, 'legacy-json-backup');
+    await fs.mkdir(backupDir, { recursive: true });
+    const existingBackup = path.join(backupDir, 'labels_account-1.json');
+    await fs.writeFile(existingBackup, 'earlier-backup');
+    await fs.writeFile(
+      path.join(dataDir, 'labels_account-1.json'),
+      JSON.stringify([{ id: 'new-label' }]),
+    );
+
+    const { readStorage } = await import('@/lib/storage');
+    await expect(readStorage('labels:account-1', [])).resolves.toEqual([{ id: 'new-label' }]);
+
+    await expect(fs.readFile(existingBackup, 'utf-8')).resolves.toBe('earlier-backup');
+    await expect(
+      fs.readFile(path.join(backupDir, 'labels_account-1-1.json'), 'utf-8'),
+    ).resolves.toContain('new-label');
+  });
+
+  it('fails migration without marking completion when reading an OAuth file fails', async () => {
+    const { encryptData } = await import('@/lib/storage');
+    const tokensFile = path.join(dataDir, 'oauth_tokens.enc');
+    const labelsFile = path.join(dataDir, 'labels_account-1.json');
+    const encryptedTokens = encryptData(
+      JSON.stringify({ 'account-1': { accountId: 'account-1', accessToken: 'token' } }),
+    );
+    await fs.writeFile(tokensFile, encryptedTokens);
+    await fs.writeFile(labelsFile, JSON.stringify([{ id: 'label-1' }]));
+    const realReadFile = fs.readFile.bind(fs);
+    const readSpy = vi.spyOn(fs, 'readFile').mockImplementation(((filePath: unknown, ...args: unknown[]) => {
+      if (String(filePath) === tokensFile) {
+        return Promise.reject(Object.assign(new Error('permission denied'), { code: 'EACCES' }));
+      }
+      return (realReadFile as (...a: unknown[]) => Promise<unknown>)(filePath, ...args);
+    }) as typeof fs.readFile);
+
+    try {
+      const { getStorageDatabase } = await import('@/lib/database');
+      await expect(getStorageDatabase()).rejects.toThrow(/oauth_tokens\.enc/);
+    } finally {
+      readSpy.mockRestore();
+    }
+
+    await expect(fs.readFile(tokensFile, 'utf-8')).resolves.toBe(encryptedTokens);
+    await expect(fs.readFile(labelsFile, 'utf-8')).resolves.toContain('label-1');
+    await expect(fs.access(path.join(dataDir, 'legacy-json-backup'))).rejects.toThrow();
+    const db = new Database(path.join(dataDir, 'homemail.db'), { readonly: true });
+    try {
+      expect(
+        db.prepare('SELECT 1 FROM meta WHERE key = ?').get('legacy-json-migrated'),
+      ).toBeUndefined();
+    } finally {
+      db.close();
+    }
+  });
+
+  it('reserves encrypted OAuth slot keys from generic JSON files sorted earlier', async () => {
+    const { encryptData } = await import('@/lib/storage');
+    const plaintextFile = path.join(dataDir, 'oauth-tokens.json');
+    const encryptedFile = path.join(dataDir, 'oauth_tokens.enc');
+    const encryptedTokens = encryptData(
+      JSON.stringify({ 'account-1': { accountId: 'account-1', accessToken: 'secret-token' } }),
+    );
+    await fs.writeFile(plaintextFile, JSON.stringify({ 'account-1': { accessToken: 'plaintext' } }));
+    await fs.writeFile(encryptedFile, encryptedTokens);
+
+    const { readEncryptedStorage } = await import('@/lib/storage');
+    await expect(readEncryptedStorage('oauth-tokens', {})).resolves.toEqual({
+      'account-1': { accountId: 'account-1', accessToken: 'secret-token' },
+    });
+    const db = new Database(path.join(dataDir, 'homemail.db'), { readonly: true });
+    try {
+      const row = db
+        .prepare('SELECT value, encrypted FROM storage_slots WHERE key = ?')
+        .get('oauth-tokens') as { value: string; encrypted: number } | undefined;
+      expect(row).toEqual({ value: encryptedTokens, encrypted: 1 });
+    } finally {
+      db.close();
+    }
+    await expect(fs.readFile(plaintextFile, 'utf-8')).resolves.toContain('plaintext');
+  });
+
   it('imports legacy files left at the pre-DATA_DIR working location', async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'homemail-migration-cwd-'));
     vi.spyOn(process, 'cwd').mockReturnValue(root);
@@ -300,5 +432,64 @@ describe('legacy JSON migration', () => {
     } finally {
       await fs.rm(root, { recursive: true, force: true });
     }
+  });
+
+  it('preserves existing accounts and sessions while importing missing records', async () => {
+    const { getStorageDatabase, runStorageWrite } = await import('@/lib/database');
+    const db = await getStorageDatabase();
+    await runStorageWrite((tx) => {
+      tx.prepare(
+        'INSERT INTO account_settings (account_id, value, updated_at) VALUES (?, ?, ?)',
+      ).run('account-a', JSON.stringify({ theme: 'fresh' }), Date.now());
+      tx.prepare(
+        'INSERT INTO sessions (session_id, account_id, email, expires_at, cookie_value) VALUES (?, ?, ?, ?, ?)',
+      ).run('session-a', 'account-a', 'a@example.test', Date.now() + 60_000, 'cookie-a-fresh');
+    });
+    await fs.writeFile(
+      path.join(dataDir, '.settings.json'),
+      JSON.stringify({
+        'account-a': { theme: 'stale' },
+        'account-b': { theme: 'imported' },
+      }),
+    );
+    await fs.writeFile(
+      path.join(dataDir, 'sessions.json'),
+      JSON.stringify({
+        'session-a': {
+          sessionId: 'session-a',
+          accountId: 'account-a',
+          email: 'a@example.test',
+          expiresAt: Date.now() + 120_000,
+          cookieValue: 'cookie-a-stale',
+        },
+        'session-b': {
+          sessionId: 'session-b',
+          accountId: 'account-b',
+          email: 'b@example.test',
+          expiresAt: Date.now() + 120_000,
+          cookieValue: 'cookie-b-imported',
+        },
+      }),
+    );
+
+    const { migrateLegacyJsonData } = await import('@/lib/legacy-json-migration');
+    await expect(
+      migrateLegacyJsonData(db, dataDir, { preserveExisting: true }),
+    ).resolves.toBe(true);
+
+    const settings = db
+      .prepare('SELECT account_id, value FROM account_settings ORDER BY account_id')
+      .all() as Array<{ account_id: string; value: string }>;
+    expect(settings).toEqual([
+      { account_id: 'account-a', value: JSON.stringify({ theme: 'fresh' }) },
+      { account_id: 'account-b', value: JSON.stringify({ theme: 'imported' }) },
+    ]);
+    const sessions = db
+      .prepare('SELECT session_id, cookie_value FROM sessions ORDER BY session_id')
+      .all() as Array<{ session_id: string; cookie_value: string }>;
+    expect(sessions).toEqual([
+      { session_id: 'session-a', cookie_value: 'cookie-a-fresh' },
+      { session_id: 'session-b', cookie_value: 'cookie-b-imported' },
+    ]);
   });
 });

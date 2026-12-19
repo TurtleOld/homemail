@@ -5,7 +5,7 @@ import {
   withStorageLock,
   StorageReadError,
 } from './storage';
-import { withStorageLease } from './database';
+import { withStorageLease, type StorageLease } from './database';
 
 const TOKENS_STORAGE_KEY = 'oauth-tokens';
 
@@ -31,7 +31,10 @@ const TOKENS_LOCK_KEY = 'oauth-tokens';
  * Returns:
  *   Whatever `fn` returned.
  */
-export async function withAccountTokenLock<T>(accountId: string, fn: () => Promise<T>): Promise<T> {
+export async function withAccountTokenLock<T>(
+  accountId: string,
+  fn: (lease: StorageLease) => Promise<T>,
+): Promise<T> {
   const digest = crypto.createHash('sha256').update(accountId).digest('hex');
   return withStorageLease(`oauth-refresh:${digest}`, fn);
 }

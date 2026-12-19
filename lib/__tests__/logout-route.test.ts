@@ -183,6 +183,49 @@ describe('POST /api/auth/logout', () => {
     expect(mocks.deleteTokenIfMatches).not.toHaveBeenCalled();
   });
 
+  it('does nothing when the account lease is lost before sign-out work starts', async () => {
+    await seedSessions({ sess_only: storedSession('sess_only') });
+    mocks.getSession.mockResolvedValueOnce(sessionData('sess_only'));
+    const leaseLost = Object.assign(new Error('lease lost'), { code: 'STORAGE_LEASE_LOST' });
+    const assertHeld = vi.fn().mockRejectedValue(leaseLost);
+    mocks.withAccountTokenLock.mockImplementationOnce(
+      async (_accountId: string, fn: (lease: unknown) => Promise<unknown>) =>
+        fn({ key: 'oauth-refresh', owner: 'test', assertHeld }),
+    );
+
+    const response = await POST(logoutRequest());
+
+    expect(response.status).toBe(503);
+    expect(mocks.getToken).not.toHaveBeenCalled();
+    expect(mocks.revokeToken).not.toHaveBeenCalled();
+    expect(mocks.deleteTokenIfMatches).not.toHaveBeenCalled();
+    expect(mocks.deleteSession).not.toHaveBeenCalled();
+    expect(Object.keys(await readStoredSessions())).toEqual(['sess_only']);
+  });
+
+  it('keeps the session and token when the lease is lost before token cleanup', async () => {
+    await seedSessions({ sess_only: storedSession('sess_only') });
+    mocks.getSession.mockResolvedValueOnce(sessionData('sess_only'));
+    const leaseLost = Object.assign(new Error('lease lost'), { code: 'STORAGE_LEASE_LOST' });
+    const assertHeld = vi
+      .fn()
+      .mockResolvedValueOnce(undefined)
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(leaseLost);
+    mocks.withAccountTokenLock.mockImplementationOnce(
+      async (_accountId: string, fn: (lease: unknown) => Promise<unknown>) =>
+        fn({ key: 'oauth-refresh', owner: 'test', assertHeld }),
+    );
+
+    const response = await POST(logoutRequest());
+
+    expect(response.status).toBe(503);
+    expect(mocks.revokeToken).toHaveBeenCalledOnce();
+    expect(mocks.deleteTokenIfMatches).not.toHaveBeenCalled();
+    expect(mocks.deleteSession).not.toHaveBeenCalled();
+    expect(Object.keys(await readStoredSessions())).toEqual(['sess_only']);
+  });
+
   it('drops the token when the other session expired after the cache was loaded', async () => {
     const now = Date.now();
     await seedSessions({

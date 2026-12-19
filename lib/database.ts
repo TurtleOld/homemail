@@ -16,9 +16,17 @@ export const BUSY_TIMEOUT_MS = 5_000;
 
 const LOCK_RETRY_MS = 10;
 const DEFAULT_LEASE_TTL_MS = 30_000;
+const DATA_DIR_MODE = 0o700;
+const DATABASE_FILE_MODE = 0o600;
+const DATABASE_SIDECAR_SUFFIXES = ['-wal', '-shm'] as const;
 
 interface TransactionContext {
   db: StorageDatabase;
+}
+
+interface DatabaseFileIdentity {
+  dev: number;
+  ino: number;
 }
 
 const transactionStorage = new AsyncLocalStorage<TransactionContext>();
@@ -27,7 +35,11 @@ let currentDataDir: string | null = null;
 let readyPromise: Promise<StorageDatabase> | null = null;
 let defaultDb: StorageDatabase | null = null;
 let transactionDb: StorageDatabase | null = null;
-let openInode: number | null = null;
+let transactionDbIdentity: DatabaseFileIdentity | null = null;
+let openIdentity: DatabaseFileIdentity | null = null;
+let activeWriteTransactions = 0;
+let transactionDbStale = false;
+let transactionInvalidated = false;
 let writeQueue: Promise<void> = Promise.resolve();
 
 /**
@@ -56,7 +68,42 @@ export function getDatabasePath(dataDir: string = resolveDataDir()): string {
   return path.join(dataDir, DATABASE_FILENAME);
 }
 
-export function createStorageSchema(db: StorageDatabase): void {
+/**
+ * Read the device and inode identity of a file, or null when it is missing.
+ *
+ * Args:
+ *   filePath: Path to stat.
+ *
+ * Returns:
+ *   Current file identity, or null on stat failure.
+ */
+function readFileIdentity(filePath: string): DatabaseFileIdentity | null {
+  try {
+    const stats = fs.statSync(filePath);
+    return { dev: stats.dev, ino: stats.ino };
+  } catch {
+    return null;
+  }
+}
+
+function sameFileIdentity(
+  left: DatabaseFileIdentity | null,
+  right: DatabaseFileIdentity | null,
+): boolean {
+  return Boolean(left && right && left.dev === right.dev && left.ino === right.ino);
+}
+
+/**
+ * Create every table the HomeMail database needs and rebuild the contact
+ * search mirror when it drifted out of sync with the source table.
+ *
+ * Args:
+ *   db: Open database connection whose schema is prepared.
+ */
+export function createStorageSchema(
+  db: StorageDatabase,
+  options: { rebuildContactsFts?: boolean } = {},
+): void {
   db.exec(`
     CREATE TABLE IF NOT EXISTS storage_slots (
       key TEXT PRIMARY KEY,
@@ -117,45 +164,194 @@ export function createStorageSchema(db: StorageDatabase): void {
     );
   `);
 
-  const contactCount = (
-    db.prepare('SELECT COUNT(*) AS count FROM contacts').get() as { count: number }
-  ).count;
-  const ftsCount = (
-    db.prepare('SELECT COUNT(*) AS count FROM contacts_fts').get() as { count: number }
-  ).count;
-  if (contactCount !== ftsCount) {
-    db.exec(`
-      DELETE FROM contacts_fts;
-      INSERT INTO contacts_fts (account_id, id, email, name)
-      SELECT account_id, id, email_lower, COALESCE(name_lower, '') FROM contacts;
-    `);
+  if (options.rebuildContactsFts || contactsFtsNeedsRebuild(db)) {
+    const rebuild = (): void => {
+      db.exec(`
+        DELETE FROM contacts_fts;
+        INSERT INTO contacts_fts (account_id, id, email, name)
+        SELECT account_id, id, email_lower, COALESCE(name_lower, '') FROM contacts;
+      `);
+    };
+    if (db.inTransaction) {
+      rebuild();
+    } else {
+      db.transaction(rebuild)();
+    }
+  }
+}
+
+/**
+ * Tell whether the contact search mirror differs from the source table,
+ * including duplicate rows that keep the total count equal.
+ *
+ * Args:
+ *   db: Open database connection whose contacts mirror is checked.
+ *
+ * Returns:
+ *   True when the FTS mirror must be rebuilt from contacts.
+ */
+function contactsFtsNeedsRebuild(db: StorageDatabase): boolean {
+  interface Row {
+    accountId: string;
+    id: string;
+    email: string;
+    name: string;
+  }
+  const contacts = db
+    .prepare(
+      `SELECT account_id AS accountId, id, email_lower AS email, COALESCE(name_lower, '') AS name
+       FROM contacts
+       ORDER BY account_id, id`,
+    )
+    .all() as Row[];
+  const ftsRows = db
+    .prepare(
+      `SELECT account_id AS accountId, id, email, COALESCE(name, '') AS name
+       FROM contacts_fts
+       ORDER BY account_id, id`,
+    )
+    .all() as Row[];
+  if (contacts.length !== ftsRows.length) {
+    return true;
+  }
+  for (let index = 0; index < contacts.length; index += 1) {
+    const contact = contacts[index];
+    const fts = ftsRows[index];
+    if (
+      contact.accountId !== fts.accountId ||
+      contact.id !== fts.id ||
+      contact.email !== fts.email ||
+      contact.name !== fts.name
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Reject a symbolic link before opening a database file or changing permissions.
+ *
+ * Args:
+ *   filePath: Path of the file or directory.
+ *   options: Set `missingOk` when the path may not exist yet.
+ *
+ * Raises:
+ *   Error: The path is a symbolic link or cannot be inspected.
+ */
+function assertNoSymlinkTarget(
+  filePath: string,
+  options: { missingOk?: boolean } = {},
+): void {
+  let stats: fs.Stats;
+  try {
+    stats = fs.lstatSync(filePath);
+  } catch (error) {
+    if (options.missingOk && (error as NodeJS.ErrnoException).code === 'ENOENT') {
+      return;
+    }
+    throw error;
+  }
+  if (stats.isSymbolicLink()) {
+    throw new Error(`Refusing to use a symlink: ${filePath}`);
+  }
+}
+
+/**
+ * Restrict a path to the expected owner-only mode and verify the result.
+ *
+ * Args:
+ *   filePath: Path of the file or directory.
+ *   mode: Expected permission bits.
+ *   options: Set `missingOk` when the path may not exist yet.
+ */
+function ensureOwnerOnly(
+  filePath: string,
+  mode: number,
+  options: { missingOk?: boolean } = {},
+): void {
+  let before: fs.Stats;
+  try {
+    before = fs.lstatSync(filePath);
+  } catch (error) {
+    if (options.missingOk && (error as NodeJS.ErrnoException).code === 'ENOENT') {
+      return;
+    }
+    throw error;
+  }
+  if (before.isSymbolicLink()) {
+    throw new Error(`Refusing to use a symlink: ${filePath}`);
+  }
+  try {
+    fs.chmodSync(filePath, mode);
+  } catch {
+    // The check below decides whether the path is still too wide.
+  }
+  const stats = fs.lstatSync(filePath);
+  if (stats.isSymbolicLink()) {
+    throw new Error(`Refusing to use a symlink: ${filePath}`);
+  }
+  const actual = stats.mode & 0o777;
+  if (actual !== mode) {
+    throw Object.assign(
+      new Error(
+        `Insecure permissions on ${filePath}: expected 0${mode.toString(8)}, got 0${actual.toString(8)}`,
+      ),
+      { code: 'STORAGE_INSECURE_PERMISSIONS' },
+    );
+  }
+}
+
+/**
+ * Restrict the SQLite WAL and shared-memory sidecars to their owner.
+ *
+ * Args:
+ *   dbPath: Path of the main database file.
+ */
+function tightenDatabaseSidecars(dbPath: string): void {
+  for (const suffix of DATABASE_SIDECAR_SUFFIXES) {
+    ensureOwnerOnly(`${dbPath}${suffix}`, DATABASE_FILE_MODE, { missingOk: true });
   }
 }
 
 function openConnection(dbPath: string, busyTimeoutMs: number): StorageDatabase {
+  assertNoSymlinkTarget(dbPath, { missingOk: true });
+  for (const suffix of DATABASE_SIDECAR_SUFFIXES) {
+    assertNoSymlinkTarget(`${dbPath}${suffix}`, { missingOk: true });
+  }
   const db = new Database(dbPath);
-  if (busyTimeoutMs > 0) {
-    db.pragma('journal_mode = WAL');
-    db.pragma('synchronous = NORMAL');
-    db.pragma('busy_timeout = 5000');
-  } else {
-    // A synchronous busy timeout would block this process's event loop while
-    // another connection holds the write lock; transaction writers retry
-    // asynchronously instead.
-    db.pragma('busy_timeout = 0');
-  }
-  db.pragma('foreign_keys = ON');
   try {
-    fs.chmodSync(dbPath, 0o600);
-  } catch {
-    // Directory ownership may forbid chmod on a read-only mount; SQLite itself
-    // still opens the file.
+    // Tighten the main file before WAL mode creates its sidecars, and tighten
+    // the sidecars explicitly for installs where an older run left them wide.
+    ensureOwnerOnly(dbPath, DATABASE_FILE_MODE);
+    if (busyTimeoutMs > 0) {
+      db.pragma('journal_mode = WAL');
+      tightenDatabaseSidecars(dbPath);
+      db.pragma('synchronous = NORMAL');
+      db.pragma('busy_timeout = 5000');
+    } else {
+      // A synchronous busy timeout would block this process's event loop while
+      // another connection holds the write lock; transaction writers retry
+      // asynchronously instead.
+      db.pragma('busy_timeout = 0');
+      tightenDatabaseSidecars(dbPath);
+    }
+    db.pragma('foreign_keys = ON');
+    return db;
+  } catch (error) {
+    try {
+      db.close();
+    } catch {
+      // Keep the permission error for the caller.
+    }
+    throw error;
   }
-  return db;
 }
 
 async function openAndMigrate(dataDir: string): Promise<StorageDatabase> {
-  fs.mkdirSync(dataDir, { recursive: true });
+  assertNoSymlinkTarget(dataDir, { missingOk: true });
+  fs.mkdirSync(dataDir, { recursive: true, mode: DATA_DIR_MODE });
+  ensureOwnerOnly(dataDir, DATA_DIR_MODE);
   const dbPath = getDatabasePath(dataDir);
   const db = openConnection(dbPath, BUSY_TIMEOUT_MS);
   try {
@@ -172,39 +368,88 @@ async function openAndMigrate(dataDir: string): Promise<StorageDatabase> {
   }
 }
 
-/**
- * Open the HomeMail database for the current DATA_DIR and run the one-time
- * legacy JSON migration before any reader or writer touches it.
- *
- * Returns:
- *   The shared read connection.
- */
 function connectionFileChanged(dataDir: string): boolean {
   if (!defaultDb) {
     return false;
   }
-  try {
-    return fs.statSync(getDatabasePath(dataDir)).ino !== openInode;
-  } catch {
-    return true;
-  }
+  return !sameFileIdentity(readFileIdentity(getDatabasePath(dataDir)), openIdentity);
 }
 
+/**
+ * Close the writer connection after it is no longer used by a transaction.
+ */
+function closeTransactionDb(): void {
+  try {
+    transactionDb?.close();
+  } catch {
+    // Connection may already be closed.
+  }
+  transactionDb = null;
+  transactionDbIdentity = null;
+  transactionDbStale = false;
+}
+
+/**
+ * Close cached connections and reset the open state for a fresh open.
+ */
 function closeConnections(): void {
   try {
     defaultDb?.close();
   } catch {
     // Connection may already be closed.
   }
-  try {
-    transactionDb?.close();
-  } catch {
-    // Connection may already be closed.
-  }
   defaultDb = null;
-  transactionDb = null;
-  openInode = null;
+  openIdentity = null;
   readyPromise = null;
+  if (transactionDb) {
+    // Closing a connection in the middle of a transaction would break the
+    // caller still holding it; retire it once the transaction finishes.
+    if (activeWriteTransactions > 0) {
+      transactionDbStale = true;
+      transactionInvalidated = true;
+    } else {
+      closeTransactionDb();
+    }
+  }
+}
+
+/**
+ * Release one active write transaction and retire a stale writer connection
+ * once no transaction holds it.
+ */
+function finishWriteTransaction(): void {
+  activeWriteTransactions -= 1;
+  if (activeWriteTransactions === 0) {
+    if (transactionDbStale) {
+      closeTransactionDb();
+    }
+    transactionInvalidated = false;
+  }
+}
+
+/**
+ * Abort a transaction whose database file was replaced while it stayed open.
+ *
+ * Raises:
+ *   Error: The cached database generation no longer matches DATA_DIR.
+ */
+function assertTransactionValid(): void {
+  const replaced = (): never => {
+    transactionInvalidated = true;
+    transactionDbStale = true;
+    throw Object.assign(
+      new Error('Storage transaction aborted: database file was replaced'),
+      { code: 'STORAGE_DATABASE_REPLACED' },
+    );
+  };
+  if (transactionInvalidated) {
+    replaced();
+  }
+  const dbPath = getDatabasePath(currentDataDir ?? resolveDataDir());
+  const currentIdentity = readFileIdentity(dbPath);
+  if (!sameFileIdentity(currentIdentity, transactionDbIdentity)) {
+    replaced();
+  }
 }
 
 /**
@@ -213,27 +458,31 @@ function closeConnections(): void {
  *
  * The cached connection is reopened when DATA_DIR changes or the database file
  * was removed/replaced underneath it, so a long-lived process does not keep
- * writing to an unlinked file.
+ * writing to an unlinked file. Concurrent callers during the first open share
+ * one migration instead of closing and restarting each other.
  *
  * Returns:
  *   The shared read connection.
  */
 export async function getStorageDatabase(): Promise<StorageDatabase> {
   const dataDir = resolveDataDir();
-  const needsReset =
-    currentDataDir !== dataDir ||
-    (currentDataDir === dataDir && (connectionFileChanged(dataDir) || !defaultDb));
 
-  if (needsReset && (currentDataDir !== null || defaultDb || transactionDb)) {
+  if (currentDataDir !== dataDir) {
+    if (currentDataDir !== null || defaultDb || transactionDb) {
+      closeConnections();
+    }
+    currentDataDir = dataDir;
+  } else if (!defaultDb && readyPromise) {
+    return readyPromise;
+  } else if (defaultDb && connectionFileChanged(dataDir)) {
     closeConnections();
   }
-  currentDataDir = dataDir;
 
   if (!readyPromise) {
     const opening = openAndMigrate(dataDir)
       .then((db) => {
         defaultDb = db;
-        openInode = fs.statSync(getDatabasePath(dataDir)).ino;
+        openIdentity = readFileIdentity(getDatabasePath(dataDir));
         return db;
       })
       .catch((error) => {
@@ -250,7 +499,9 @@ export async function getStorageDatabase(): Promise<StorageDatabase> {
 
 function getTransactionDb(): StorageDatabase {
   if (!transactionDb) {
-    transactionDb = openConnection(getDatabasePath(), 0);
+    const dbPath = getDatabasePath();
+    transactionDb = openConnection(dbPath, 0);
+    transactionDbIdentity = readFileIdentity(dbPath);
   }
   return transactionDb;
 }
@@ -336,6 +587,7 @@ export async function runStorageRead<T>(fn: (db: StorageDatabase) => T): Promise
 export async function runStorageWrite<T>(fn: (db: StorageDatabase) => T): Promise<T> {
   const active = transactionStorage.getStore();
   if (active) {
+    assertTransactionValid();
     return fn(active.db);
   }
 
@@ -343,18 +595,25 @@ export async function runStorageWrite<T>(fn: (db: StorageDatabase) => T): Promis
   try {
     await getStorageDatabase();
     const db = getTransactionDb();
-    await beginImmediateWithRetry(db, 'storage');
+    activeWriteTransactions += 1;
+    transactionInvalidated = false;
     try {
-      const result = fn(db);
-      db.exec('COMMIT');
-      return result;
-    } catch (error) {
+      await beginImmediateWithRetry(db, 'storage');
       try {
-        db.exec('ROLLBACK');
-      } catch {
-        // The transaction may already have been rolled back by SQLite.
+        const result = fn(db);
+        assertTransactionValid();
+        db.exec('COMMIT');
+        return result;
+      } catch (error) {
+        try {
+          db.exec('ROLLBACK');
+        } catch {
+          // The transaction may already have been rolled back by SQLite.
+        }
+        throw error;
       }
-      throw error;
+    } finally {
+      finishWriteTransaction();
     }
   } finally {
     release();
@@ -380,6 +639,7 @@ export async function withStorageTransaction<T>(
 ): Promise<T> {
   const active = transactionStorage.getStore();
   if (active) {
+    assertTransactionValid();
     return fn();
   }
 
@@ -387,18 +647,25 @@ export async function withStorageTransaction<T>(
   try {
     await getStorageDatabase();
     const db = getTransactionDb();
-    await beginImmediateWithRetry(db, label);
+    activeWriteTransactions += 1;
+    transactionInvalidated = false;
     try {
-      const result = await transactionStorage.run({ db }, fn);
-      db.exec('COMMIT');
-      return result;
-    } catch (error) {
+      await beginImmediateWithRetry(db, label);
       try {
-        db.exec('ROLLBACK');
-      } catch {
-        // The transaction may already have been rolled back by SQLite.
+        const result = await transactionStorage.run({ db }, fn);
+        assertTransactionValid();
+        db.exec('COMMIT');
+        return result;
+      } catch (error) {
+        try {
+          db.exec('ROLLBACK');
+        } catch {
+          // The transaction may already have been rolled back by SQLite.
+        }
+        throw error;
       }
-      throw error;
+    } finally {
+      finishWriteTransaction();
     }
   } finally {
     release();
@@ -411,8 +678,9 @@ export async function withStorageTransaction<T>(
  *
  * Acquiring and releasing the lease are short SQLite transactions; the lease
  * row itself carries an expiry so a crashed process does not leave the lock
- * stuck forever. The callback may await network calls without blocking other
- * database writers.
+ * stuck forever. A heartbeat extends the expiry while the callback runs, so a
+ * long operation does not lose its lease mid-flight. The callback may await
+ * network calls without blocking other database writers.
  *
  * Args:
  *   key: Lease name identifying the shared resource.
@@ -422,9 +690,28 @@ export async function withStorageTransaction<T>(
  * Returns:
  *   Whatever `fn` returned.
  */
+export interface StorageLease {
+  readonly key: string;
+  readonly owner: string;
+  /** Verify this holder still owns the lease before the next external action. */
+  assertHeld(): Promise<void>;
+}
+
+/**
+ * Create the error raised after a lease was lost to another owner or expired.
+ *
+ * Args:
+ *   key: Lease name.
+ */
+function leaseLostError(key: string): Error {
+  return Object.assign(new Error(`Lost storage lease: ${key}`), {
+    code: 'STORAGE_LEASE_LOST',
+  });
+}
+
 export async function withStorageLease<T>(
   key: string,
-  fn: () => Promise<T>,
+  fn: (lease: StorageLease) => Promise<T>,
   options: { ttlMs?: number; timeoutMs?: number } = {},
 ): Promise<T> {
   const owner = crypto.randomUUID();
@@ -461,9 +748,73 @@ export async function withStorageLease<T>(
     await sleep(LOCK_RETRY_MS);
   }
 
+  let lostError: Error | null = null;
+  let finished = false;
+  let rejectLost!: (error: Error) => void;
+  const lostPromise = new Promise<never>((_, reject) => {
+    rejectLost = reject;
+  });
+  const markLost = (): void => {
+    if (lostError || finished) {
+      return;
+    }
+    lostError = leaseLostError(key);
+    rejectLost(lostError);
+  };
+  const lease: StorageLease = {
+    key,
+    owner,
+    assertHeld: async () => {
+      if (lostError) {
+        throw lostError;
+      }
+      const row = await runStorageRead(
+        (db) =>
+          db.prepare(selectLease).get(key) as { owner: string; expires_at: number } | undefined,
+      );
+      if (!row || row.owner !== owner || row.expires_at <= Date.now()) {
+        markLost();
+        throw lostError ?? leaseLostError(key);
+      }
+    },
+  };
+
+  const renewalIntervalMs = Math.max(5, Math.floor(ttlMs / 3));
+  let renewing = false;
+  const timer = setInterval(() => {
+    if (renewing || finished) {
+      return;
+    }
+    renewing = true;
+    void runStorageWrite((db) =>
+      db
+        .prepare('UPDATE storage_locks SET expires_at = ? WHERE key = ? AND owner = ?')
+        .run(Date.now() + ttlMs, key, owner)
+        .changes,
+    )
+      .then((changes) => {
+        if (changes === 0) {
+          markLost();
+        }
+      })
+      .catch((error) => {
+        logger.error(
+          '[storage] Failed to renew lease',
+          error instanceof Error ? error.name : 'unknown',
+        );
+      })
+      .finally(() => {
+        renewing = false;
+      });
+  }, renewalIntervalMs);
+  (timer as { unref?: () => void }).unref?.();
+
+  const work = Promise.resolve().then(() => fn(lease));
   try {
-    return await fn();
+    return await Promise.race([work, lostPromise]);
   } finally {
+    finished = true;
+    clearInterval(timer);
     try {
       await runStorageWrite((db) => {
         db.prepare('DELETE FROM storage_locks WHERE key = ? AND owner = ?').run(key, owner);

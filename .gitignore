@@ -60,6 +60,11 @@ data/sessions.json
 # Encrypted stores (OAuth tokens, PKCE state)
 data/*.enc
 
+# SQLite database, sidecars and backup copies
+data/*.db*
+data/legacy-json-backup/
+data/backups/
+
 # Security logs contain client IPs and email addresses
 data/security-logs/
 

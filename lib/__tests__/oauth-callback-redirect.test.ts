@@ -13,6 +13,7 @@ const mocks = vi.hoisted(() => ({
   saveToken: vi.fn(),
   getToken: vi.fn().mockResolvedValue({ accessToken: 'access-token' }),
   fetch: vi.fn(),
+  assertHeld: vi.fn(),
 }));
 
 vi.mock('@/lib/oauth-state-store', () => ({
@@ -39,7 +40,15 @@ vi.mock('@/lib/oauth-discovery', async (importOriginal) => {
 });
 
 vi.mock('@/lib/oauth-token-store', () => ({
-  withAccountTokenLock: async (_accountId: string, fn: () => Promise<unknown>) => fn(),
+  withAccountTokenLock: async (
+    _accountId: string,
+    fn: (lease: unknown) => Promise<unknown>,
+  ) =>
+    fn({
+      key: 'oauth-refresh',
+      owner: 'test',
+      assertHeld: mocks.assertHeld,
+    }),
   OAuthTokenStore: class {
     saveToken = mocks.saveToken;
     getToken = mocks.getToken;
@@ -92,6 +101,8 @@ describe('GET /api/auth/oauth/callback destination', () => {
 
     mocks.consumeOAuthState.mockReset();
     mocks.fetch.mockReset();
+    mocks.assertHeld.mockReset();
+    mocks.assertHeld.mockResolvedValue(undefined);
     mocks.fetch.mockResolvedValue({
       ok: true,
       json: async () => ({
@@ -154,4 +165,21 @@ describe('GET /api/auth/oauth/callback destination', () => {
     expect(timeoutSpy).toHaveBeenCalledWith(10_000);
   });
 
+
+  it('does not store tokens or create a session when the account lease is lost', async () => {
+    mocks.saveToken.mockClear();
+    mocks.createSession.mockClear();
+    mocks.consumeOAuthState.mockResolvedValue({ codeVerifier: 'verifier-1' });
+    mocks.assertHeld.mockRejectedValueOnce(
+      Object.assign(new Error('lease lost'), { code: 'STORAGE_LEASE_LOST' }),
+    );
+
+    const response = await GET(callbackRequest());
+
+    expect(response.headers.get('location')).toBe(
+      'https://mail.example.test/login?error_code=oauth_failed',
+    );
+    expect(mocks.saveToken).not.toHaveBeenCalled();
+    expect(mocks.createSession).not.toHaveBeenCalled();
+  });
 });

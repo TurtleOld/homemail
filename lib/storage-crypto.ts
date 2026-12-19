@@ -63,10 +63,14 @@ export function encryptData(data: string): string {
  *
  * Returns:
  *   Decrypted UTF-8 text, or null when authentication or decoding fails.
+ *
+ * Raises:
+ *   Error: SESSION_SECRET is missing or too short, which is a configuration
+ *     error rather than a corrupt payload.
  */
 export function decryptData(encryptedData: string): string | null {
+  const key = getEncryptionKey();
   try {
-    const key = getEncryptionKey();
     const data = Buffer.from(encryptedData, 'base64url');
 
     if (data.length < IV_LENGTH + TAG_LENGTH) {

@@ -228,7 +228,8 @@ export class OAuthJMAPClient {
     // Refresh tokens rotate on redemption, so the request has to be exclusive
     // across processes as well: redeeming the same token twice fails and can
     // invalidate the session. The same lock serializes logout for the account.
-    await withAccountTokenLock(this.config.accountId, async () => {
+    await withAccountTokenLock(this.config.accountId, async (lease) => {
+      await lease?.assertHeld();
       const token = await this.tokenStore.getToken(this.config.accountId);
 
       if (!token) {
@@ -249,6 +250,7 @@ export class OAuthJMAPClient {
 
       // One deadline covers discovery and the token request, so a slow
       // discovery cannot stretch the request past the lock's own timeout.
+      await lease?.assertHeld();
       const signal = AbortSignal.timeout(OAUTH_REQUEST_TIMEOUT_MS);
       const discovery = await this.discovery.discover(signal);
 
@@ -257,6 +259,7 @@ export class OAuthJMAPClient {
       body.append('refresh_token', refreshToken);
       body.append('client_id', this.config.clientId);
 
+      await lease?.assertHeld();
       const response = await fetch(discovery.token_endpoint, {
         method: 'POST',
         headers: {
@@ -281,6 +284,7 @@ export class OAuthJMAPClient {
       // The refresh rotated the token that `token` holds, so the write is only
       // valid while that record is still the stored one: a logout or a refresh
       // from another process must win over this response.
+      await lease?.assertHeld();
       const savedToken = await this.tokenStore.saveRefreshedToken(this.config.accountId, token, {
         accessToken: newToken.access_token,
         tokenType: newToken.token_type,
