@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import { OAuthDiscovery, resolveOAuthDiscoveryUrls } from '@/lib/oauth-discovery';
+import { resolveOAuthDiscoveryUrls } from '@/lib/oauth-discovery';
+import { discoverOAuthEndpoints } from '@/lib/oauth-discovery-candidates';
 import { fetchOAuthEndpoint } from '@/lib/oauth-http';
 import { consumeOAuthState, isStateRecentlyConsumed } from '@/lib/oauth-state-store';
 import { OAuthTokenStore, withAccountTokenLock } from '@/lib/oauth-token-store';
@@ -261,17 +262,23 @@ export async function GET(request: NextRequest) {
       return NextResponse.redirect(loginUrl);
     }
 
-    // 4. Discover token endpoint. The URL comes from the shared resolver so
-    // this route fetches the same document the authorize route used to register
-    // the code.
-    const [discoveryUrl] = resolveOAuthDiscoveryUrls();
-
-    if (!discoveryUrl) {
+    // 4. Discover token endpoint. The candidates come from the shared resolver
+    // so this route fetches the same document the authorize route used to
+    // register the code.
+    const discoveryUrls = resolveOAuthDiscoveryUrls();
+    if (discoveryUrls.length === 0) {
       throw new Error('No OAuth discovery URL configured — check OAUTH_DISCOVERY_URL, STALWART_BASE_URL, STALWART_PUBLIC_URL');
     }
 
-    const discovery = new OAuthDiscovery(discoveryUrl);
-    const endpoints = await discovery.discover(AbortSignal.timeout(OAUTH_REQUEST_TIMEOUT_MS));
+    const { endpoints } = await discoverOAuthEndpoints(discoveryUrls, {
+      timeoutMs: OAUTH_REQUEST_TIMEOUT_MS,
+      onCandidateError: (candidate, error) => {
+        logger.warn('[OAuth Callback] Discovery candidate failed', {
+          discoveryUrl: candidate,
+          message: error instanceof Error ? error.message : String(error),
+        });
+      },
+    });
 
     if (!endpoints.token_endpoint) {
       throw new Error('token_endpoint not found in discovery response');

@@ -137,6 +137,19 @@ describe('mail archive route', () => {
     expect(mocks.bulkUpdateMessages).not.toHaveBeenCalled();
   });
 
+  it('rejects malformed JSON with 400', async () => {
+    const response = await POST(
+      new NextRequest('https://app.example.test/api/mail/archive', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: '{not-json',
+      })
+    );
+
+    expect(response.status).toBe(400);
+    expect(mocks.getMessages).not.toHaveBeenCalled();
+  });
+
   it('reports an archive folder the provider cannot create', async () => {
     mocks.getMessages.mockResolvedValueOnce({ messages: [{ id: 'msg-1' }] });
     mocks.bulkUpdateMessages.mockRejectedValue(new ArchiveFolderUnavailableError());

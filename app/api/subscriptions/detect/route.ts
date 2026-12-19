@@ -169,6 +169,10 @@ export async function POST(request: NextRequest) {
       return reauthorization;
     }
 
+    if (error instanceof SyntaxError) {
+      return NextResponse.json({ error: 'Invalid input' }, { status: 400 });
+    }
+
     console.error('Error detecting subscriptions:', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }

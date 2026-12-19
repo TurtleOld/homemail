@@ -54,6 +54,9 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: 'Sieve is not supported by this server' }, { status: 501 });
     }
 
+    if (error instanceof SyntaxError) {
+      return NextResponse.json({ error: 'Invalid input' }, { status: 400 });
+    }
     if (error instanceof z.ZodError) {
       return NextResponse.json({ error: 'Invalid request', details: error.issues }, { status: 400 });
     }

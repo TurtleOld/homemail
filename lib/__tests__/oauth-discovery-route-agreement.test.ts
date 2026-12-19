@@ -19,7 +19,12 @@ const mocks = vi.hoisted(() => {
   return {
     dataDir,
     discoveryUrls: [] as string[],
-    oauthConfigs: [] as Array<{ discoveryUrl: string; accountId: string }>,
+    failingDiscoveryUrls: new Set<string>(),
+    oauthConfigs: [] as Array<{
+      discoveryUrl: string;
+      discoveryUrls?: string[];
+      accountId: string;
+    }>,
     storeOAuthState: vi.fn().mockResolvedValue(undefined),
     consumeOAuthState: vi.fn(),
     getToken: vi.fn(),
@@ -40,11 +45,17 @@ vi.mock('@/lib/oauth-discovery', async (importOriginal) => {
   return {
     ...actual,
     OAuthDiscovery: class {
+      private readonly url: string;
+
       constructor(url: string) {
+        this.url = url;
         mocks.discoveryUrls.push(url);
       }
 
       async discover() {
+        if (mocks.failingDiscoveryUrls.has(this.url)) {
+          throw new Error(`Discovery unavailable: ${this.url}`);
+        }
         return {
           issuer: 'https://mail.example.test',
           authorization_endpoint: 'https://mail.example.test/oauth/authorize',
@@ -178,6 +189,7 @@ describe('OAuth discovery URL across the auth routes', () => {
     storedDataDir = mocks.dataDir;
     vi.clearAllMocks();
     mocks.discoveryUrls.length = 0;
+    mocks.failingDiscoveryUrls.clear();
     mocks.oauthConfigs.length = 0;
     mocks.consumeOAuthState.mockResolvedValue({ codeVerifier: 'verifier-1' });
     mocks.getToken.mockResolvedValue({
@@ -252,6 +264,47 @@ describe('OAuth discovery URL across the auth routes', () => {
     expect(await authorizeDiscoveryUrl()).toBe(internal);
     expect(await callbackDiscoveryUrl()).toBe(internal);
     expect(await logoutDiscoveryUrl()).toBe(internal);
+  });
+
+  it('falls back to the next discovery candidate in callback and logout', async () => {
+    process.env.OAUTH_DISCOVERY_URL = 'https://first.example.test/metadata';
+    process.env.STALWART_BASE_URL = 'http://stalwart:8080';
+    mocks.failingDiscoveryUrls.add('https://first.example.test/metadata');
+
+    mocks.discoveryUrls.length = 0;
+    const callbackResponse = await callback(
+      new NextRequest(
+        'https://mail.example.test/api/auth/oauth/callback?code=code-1&state=state-1'
+      )
+    );
+
+    expect(callbackResponse.status).toBe(307);
+    expect(mocks.discoveryUrls).toEqual([
+      'https://first.example.test/metadata',
+      'http://stalwart:8080/.well-known/oauth-authorization-server',
+    ]);
+
+    mocks.oauthConfigs.length = 0;
+    const logoutResponse = await logout(
+      new NextRequest('https://mail.example.test/api/auth/logout', {
+        method: 'POST',
+        headers: {
+          origin: 'https://mail.example.test',
+          'x-forwarded-host': 'mail.example.test',
+          'x-forwarded-proto': 'https',
+        },
+      })
+    );
+
+    expect(logoutResponse.status).toBe(200);
+    expect(mocks.oauthConfigs[0]).toMatchObject({
+      discoveryUrl: 'https://first.example.test/metadata',
+      discoveryUrls: [
+        'https://first.example.test/metadata',
+        'http://stalwart:8080/.well-known/oauth-authorization-server',
+        PUBLIC_WELL_KNOWN,
+      ],
+    });
   });
 
   it('clears the recorded refresh failure when the callback stores a new token', async () => {
