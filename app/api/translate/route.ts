@@ -32,7 +32,26 @@ const translateSchema = z.object({
  * Returns:
  *   The current translation feature status for the UI.
  */
-export async function GET() {
+export async function GET(request?: NextRequest) {
+  const session = await getSession();
+  if (!session) {
+    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  }
+
+  const clientIp = request ? getClientIp(request) : 'unknown';
+  const rateLimit = checkRateLimit(
+    `${session.accountId}:${clientIp}`,
+    'translate',
+    request,
+    clientIp
+  );
+  if (!rateLimit.allowed) {
+    return NextResponse.json(
+      { error: 'Too many requests', resetAt: rateLimit.resetAt },
+      { status: 429 }
+    );
+  }
+
   const status = getTranslateStatus();
   const languages =
     status.enabled && status.provider === 'libretranslate'
@@ -59,6 +78,26 @@ export async function GET() {
  *   unauthorized, rate limited, invalid or failing upstream.
  */
 export async function POST(request: NextRequest) {
+  const session = await getSession();
+
+  if (!session) {
+    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  }
+
+  const clientIp = getClientIp(request);
+  const rateLimit = checkRateLimit(
+    `${session.accountId}:${clientIp}`,
+    'translate',
+    request,
+    clientIp
+  );
+  if (!rateLimit.allowed) {
+    return NextResponse.json(
+      { error: 'Too many requests', resetAt: rateLimit.resetAt },
+      { status: 429 }
+    );
+  }
+
   const status = getTranslateStatus();
   if (!status.enabled) {
     const provider = getTranslateProvider();
@@ -70,26 +109,6 @@ export async function POST(request: NextRequest) {
   }
 
   try {
-    const session = await getSession();
-
-    if (!session) {
-      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-    }
-
-    const clientIp = getClientIp(request);
-    const rateLimit = checkRateLimit(
-      `${session.accountId}:${clientIp}`,
-      'translate',
-      request,
-      clientIp
-    );
-    if (!rateLimit.allowed) {
-      return NextResponse.json(
-        { error: 'Too many requests', resetAt: rateLimit.resetAt },
-        { status: 429 }
-      );
-    }
-
     const body = await request.json();
     const data = translateSchema.parse(body);
 

@@ -5,8 +5,13 @@ import { getMailProviderForAccount } from '@/lib/get-provider';
 import { oauthReauthorizationResponse } from '@/lib/mail-route-errors';
 import { UnsupportedCapabilityError } from '@/providers/stalwart-jmap/jmap-capabilities';
 import { SieveStateMismatchError, type MailProvider } from '@/providers/mail-provider';
+import { checkRateLimit } from '@/lib/rate-limit';
+import { getClientIp } from '@/lib/client-ip';
+import { readBodyWithLimit } from '@/lib/request-body';
 
 const UNSUPPORTED_MESSAGE = 'Auto-reply is not supported by this server';
+const MAX_VACATION_REQUEST_BYTES = 512 * 1024;
+const MAX_VACATION_BODY_CHARS = 100_000;
 
 function unsupportedVacationResponse(error: unknown): NextResponse | null {
   if (!(error instanceof UnsupportedCapabilityError)) return null;
@@ -17,10 +22,10 @@ const vacationUpdateSchema = z.object({
   isEnabled: z.boolean().optional(),
   fromDate: z.string().datetime().nullable().optional(),
   toDate: z.string().datetime().nullable().optional(),
-  subject: z.string().nullable().optional(),
-  textBody: z.string().nullable().optional(),
-  htmlBody: z.string().nullable().optional(),
-  confirmSwitchActiveScriptId: z.string().optional(),
+  subject: z.string().max(1000).nullable().optional(),
+  textBody: z.string().max(MAX_VACATION_BODY_CHARS).nullable().optional(),
+  htmlBody: z.string().max(MAX_VACATION_BODY_CHARS).nullable().optional(),
+  confirmSwitchActiveScriptId: z.string().max(256).optional(),
 });
 
 type ActiveScriptRef = { id: string; name: string | null };
@@ -67,11 +72,20 @@ async function readSieveSnapshot(
   }
 }
 
-export async function GET(_request: NextRequest) {
+export async function GET(request: NextRequest) {
   try {
     const session = await getSession();
     if (!session) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+    }
+
+    const clientIp = getClientIp(request);
+    const rateLimit = checkRateLimit(`${session.accountId}:${clientIp}`, 'api', request, clientIp);
+    if (!rateLimit.allowed) {
+      return NextResponse.json(
+        { error: 'Too many requests', resetAt: rateLimit.resetAt },
+        { status: 429 }
+      );
     }
 
     const provider = getMailProviderForAccount(session.accountId);
@@ -102,7 +116,20 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
 
-    const body = await request.json();
+    const clientIp = getClientIp(request);
+    const rateLimit = checkRateLimit(`${session.accountId}:${clientIp}`, 'api', request, clientIp);
+    if (!rateLimit.allowed) {
+      return NextResponse.json(
+        { error: 'Too many requests', resetAt: rateLimit.resetAt },
+        { status: 429 }
+      );
+    }
+
+    const rawBody = await readBodyWithLimit(request, MAX_VACATION_REQUEST_BYTES);
+    if (rawBody === null) {
+      return NextResponse.json({ error: 'Request body too large' }, { status: 413 });
+    }
+    const body = JSON.parse(rawBody);
     const data = vacationUpdateSchema.parse(body);
 
     const provider = getMailProviderForAccount(session.accountId);

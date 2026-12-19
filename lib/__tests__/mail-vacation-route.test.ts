@@ -8,6 +8,7 @@ import { NextRequest } from 'next/server';
 const mocks = vi.hoisted(() => ({
   getSession: vi.fn(),
   getMailProviderForAccount: vi.fn(),
+  checkRateLimit: vi.fn(),
   logger: { error: vi.fn(), warn: vi.fn(), info: vi.fn(), debug: vi.fn() },
 }));
 
@@ -15,6 +16,7 @@ vi.mock('@/lib/session', () => ({ getSession: mocks.getSession }));
 vi.mock('@/lib/get-provider', () => ({
   getMailProviderForAccount: mocks.getMailProviderForAccount,
 }));
+vi.mock('@/lib/rate-limit', () => ({ checkRateLimit: mocks.checkRateLimit }));
 vi.mock('@/lib/logger', () => ({ logger: mocks.logger }));
 
 import { GET, POST } from '@/app/api/mail/vacation/route';
@@ -59,6 +61,7 @@ describe('/api/mail/vacation', () => {
     vi.clearAllMocks();
     consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
     mocks.getSession.mockResolvedValue({ accountId: 'account-1' });
+    mocks.checkRateLimit.mockReturnValue({ allowed: true, remaining: 99, resetAt: 0 });
   });
 
   it('returns the current VacationResponse from the server', async () => {
@@ -316,6 +319,42 @@ describe('/api/mail/vacation', () => {
 
     expect(response.status).toBe(400);
     expect(vacation.setVacationResponse).not.toHaveBeenCalled();
+  });
+
+  it('rejects an oversized auto-reply body before parsing it', async () => {
+    const vacation = createVacationProvider();
+    mocks.getMailProviderForAccount.mockReturnValue(vacation.provider);
+    const oversized = new NextRequest('https://app.example.test/api/mail/vacation', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'content-length': '999999999' },
+      body: JSON.stringify({ isEnabled: true }),
+    });
+
+    const response = await POST(oversized);
+
+    expect(response.status).toBe(413);
+    expect(vacation.setVacationResponse).not.toHaveBeenCalled();
+  });
+
+  it('rejects auto-reply fields above their schema limits', async () => {
+    const vacation = createVacationProvider();
+    mocks.getMailProviderForAccount.mockReturnValue(vacation.provider);
+
+    const response = await POST(request('POST', { isEnabled: true, subject: 'x'.repeat(1001) }));
+
+    expect(response.status).toBe(400);
+    expect(vacation.setVacationResponse).not.toHaveBeenCalled();
+  });
+
+  it('rate limits saving auto-reply settings', async () => {
+    mocks.checkRateLimit.mockReturnValue({ allowed: false, remaining: 0, resetAt: 1234 });
+    const req = request('POST', { isEnabled: true });
+
+    const response = await POST(req);
+
+    expect(response.status).toBe(429);
+    expect(await response.json()).toEqual({ error: 'Too many requests', resetAt: 1234 });
+    expect(mocks.checkRateLimit).toHaveBeenCalledWith('account-1:unknown', 'api', req, 'unknown');
   });
 
   it('requires a session', async () => {

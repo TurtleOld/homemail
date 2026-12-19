@@ -91,7 +91,13 @@ export async function GET(
   const session = await getSession(request);
   if (!session) return placeholder('unauthorized', token, false);
 
-  const rateLimit = checkRateLimit(`${session.accountId}:${getClientIp(request)}`, 'image_resource', request);
+  const clientIp = getClientIp(request);
+  const rateLimit = checkRateLimit(
+    `${session.accountId}:${clientIp}`,
+    'image_resource',
+    request,
+    clientIp
+  );
   if (!rateLimit.allowed) return placeholder('rate_limited', token);
 
   const payload = verifyImageResourceToken(token);

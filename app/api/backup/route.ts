@@ -17,6 +17,10 @@ import { z } from 'zod';
 import { logger } from '@/lib/logger';
 import { checkRateLimit } from '@/lib/rate-limit';
 import { getClientIp } from '@/lib/client-ip';
+import { readBodyBytesWithLimit } from '@/lib/request-body';
+import { isLabelKeyword } from '@/lib/label-keywords';
+import { oauthReauthorizationResponse } from '@/lib/mail-route-errors';
+import type { MessageKeywordChanges } from '@/providers/mail-provider';
 import {
   BackupFileCountExceededError,
   BackupLimitExceededError,
@@ -26,6 +30,8 @@ import {
   MAX_UNCOMPRESSED_BYTES,
   extractZipEntriesLimited,
 } from '@/lib/backup-archive';
+
+const MAX_BACKUP_REQUEST_BYTES = MAX_BACKUP_SIZE_BYTES + 1024 * 1024;
 
 // ─── Zod schemas for each backup slot ────────────────────────────────────────
 
@@ -38,10 +44,18 @@ const ContactSchema = z.object({
 }).passthrough();
 
 const LabelSchema = z.object({
-  id: z.string().max(256),
-  name: z.string().max(256),
-  color: z.string().max(64).optional(),
-}).passthrough();
+  id: z.string().min(1).max(256),
+  name: z.string().min(1).max(256),
+  color: z.string().regex(/^#[0-9A-Fa-f]{6}$/).optional(),
+  keyword: z
+    .string()
+    .max(255)
+    .refine(isLabelKeyword, { message: 'Invalid label keyword' })
+    .optional(),
+  createdAt: z.union([z.string(), z.date()]).optional(),
+  updatedAt: z.union([z.string(), z.date()]).optional(),
+  deleting: z.literal(false).optional(),
+});
 
 const SettingsSchema = z.record(z.string(), z.unknown()).nullable();
 
@@ -147,14 +161,61 @@ const RESTORE_SLOTS: RestoreSlot<any>[] = [
         }
       }
 
+      const batchUpdates: Record<string, MessageKeywordChanges> = {};
       for (const [messageId, delta] of deltas) {
         const add = [...delta.add];
         const remove = [...delta.remove];
         if (add.length === 0 && remove.length === 0) {
           continue;
         }
+        batchUpdates[messageId] = { add, remove };
+      }
+
+      if (Object.keys(batchUpdates).length === 0) {
+        return;
+      }
+
+      if (typeof provider.updateMessagesKeywords === 'function') {
         try {
-          await provider.updateMessageKeywords(id, messageId, { add, remove });
+          await provider.updateMessagesKeywords(id, batchUpdates);
+          return;
+        } catch (error) {
+          if (oauthReauthorizationResponse(error)) {
+            throw error;
+          }
+          const notUpdated = (error as { notUpdated?: unknown } | null)?.notUpdated;
+          const rejections =
+            notUpdated && typeof notUpdated === 'object' && !Array.isArray(notUpdated)
+              ? (notUpdated as Record<string, unknown>)
+              : null;
+          if (rejections) {
+            const hasRealFailure = Object.values(rejections).some(
+              (entry) =>
+                !(entry && typeof entry === 'object' && (entry as { type?: unknown }).type === 'notFound')
+            );
+            if (hasRealFailure) {
+              throw error;
+            }
+            return;
+          }
+          for (const [messageId, changes] of Object.entries(batchUpdates)) {
+            try {
+              await provider.updateMessageKeywords(id, messageId, changes);
+            } catch (retryError) {
+              if (oauthReauthorizationResponse(retryError)) {
+                throw retryError;
+              }
+              if (isNotFoundError(retryError, messageId)) continue;
+              throw retryError;
+            }
+          }
+          return;
+        }
+      }
+
+      for (const [messageId, changes] of Object.entries(batchUpdates)) {
+        try {
+          await provider.updateMessageKeywords(id, messageId, changes);
         } catch (error) {
           if (isNotFoundError(error, messageId)) {
             continue;
@@ -188,11 +249,20 @@ const RESTORE_SLOTS: RestoreSlot<any>[] = [
 
 // ─── GET: create backup ───────────────────────────────────────────────────────
 
-export async function GET() {
+export async function GET(request?: NextRequest) {
   const session = await getSession();
 
   if (!session) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  }
+
+  const clientIp = request ? getClientIp(request) : 'unknown';
+  const rateLimit = checkRateLimit(`${session.accountId}:${clientIp}`, 'backup', request, clientIp);
+  if (!rateLimit.allowed) {
+    return NextResponse.json(
+      { error: 'Too many requests', resetAt: rateLimit.resetAt },
+      { status: 429 }
+    );
   }
 
   try {
@@ -249,6 +319,10 @@ export async function GET() {
       },
     });
   } catch (error) {
+    const reauthorization = oauthReauthorizationResponse(error);
+    if (reauthorization) {
+      return reauthorization;
+    }
     logger.error('[Backup] Error creating backup', { error: String(error) });
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
@@ -278,7 +352,32 @@ export async function POST(request: NextRequest) {
   }
 
   try {
-    const formData = await request.formData();
+    const declaredLength = Number(request.headers.get('content-length') ?? 0);
+    if (Number.isFinite(declaredLength) && declaredLength > MAX_BACKUP_REQUEST_BYTES) {
+      logger.warn('[Restore] Upload exceeds size limit', {
+        size: declaredLength,
+        accountId: session.accountId,
+      });
+      return NextResponse.json({ error: 'Backup file too large' }, { status: 413 });
+    }
+
+    let formData: FormData;
+    if (request.body) {
+      const rawBody = await readBodyBytesWithLimit(request, MAX_BACKUP_REQUEST_BYTES);
+      if (rawBody === null) {
+        logger.warn('[Restore] Upload exceeds size limit', { accountId: session.accountId });
+        return NextResponse.json({ error: 'Backup file too large' }, { status: 413 });
+      }
+      const headers = new Headers(request.headers);
+      headers.delete('content-length');
+      formData = await new Request(request.url, {
+        method: 'POST',
+        headers,
+        body: rawBody,
+      }).formData();
+    } else {
+      formData = await request.formData();
+    }
     const file = formData.get('file') as File | null;
 
     if (!file) {
@@ -332,6 +431,7 @@ export async function POST(request: NextRequest) {
       restore: (previousLabelKeywords: readonly string[]) => Promise<void>;
     }> = [];
     const errors: string[] = [];
+    let labelsRejected = false;
 
     for (const slot of RESTORE_SLOTS) {
       const content = entries.get(slot.filename);
@@ -345,6 +445,9 @@ export async function POST(request: NextRequest) {
             slot.restore(session.accountId, validated, previousLabelKeywords),
         });
       } catch (err) {
+        if (slot.filename === 'labels.json') {
+          labelsRejected = true;
+        }
         // Log detail server-side, return generic message to client.
         logger.error('[Restore] Failed to restore slot', {
           filename: slot.filename,
@@ -355,6 +458,15 @@ export async function POST(request: NextRequest) {
       }
     }
 
+    if (labelsRejected) {
+      const messageLabelsIndex = pendingWrites.findIndex(
+        (write) => write.filename === 'messageLabels.json'
+      );
+      if (messageLabelsIndex !== -1) {
+        pendingWrites.splice(messageLabelsIndex, 1);
+      }
+    }
+
     let previousLabelKeywords: string[] = [];
     if (pendingWrites.some((write) => write.filename === 'messageLabels.json')) {
       try {
@@ -362,6 +474,10 @@ export async function POST(request: NextRequest) {
         await ensureLegacyMessageLabelsMigrated(session.accountId, provider);
         previousLabelKeywords = (await loadLabels(session.accountId)).map(labelKeyword);
       } catch (error) {
+        const reauthorization = oauthReauthorizationResponse(error);
+        if (reauthorization) {
+          return reauthorization;
+        }
         logger.error('[Restore] Failed to prepare label restore', {
           accountId: session.accountId,
           error: String(error),
@@ -377,6 +493,10 @@ export async function POST(request: NextRequest) {
         await write.restore(previousLabelKeywords);
         restoredCount++;
       } catch (err) {
+        const reauthorization = oauthReauthorizationResponse(err);
+        if (reauthorization) {
+          return reauthorization;
+        }
         logger.error('[Restore] Failed to restore slot', {
           filename: write.filename,
           accountId: session.accountId,
@@ -402,6 +522,10 @@ export async function POST(request: NextRequest) {
       ...(errors.length > 0 && { errors }),
     });
   } catch (error) {
+    const reauthorization = oauthReauthorizationResponse(error);
+    if (reauthorization) {
+      return reauthorization;
+    }
     if (error instanceof BackupFileCountExceededError) {
       logger.warn('[Restore] Archive contains too many files', { accountId: session.accountId });
       return NextResponse.json({ error: 'Backup archive contains too many files' }, { status: 400 });

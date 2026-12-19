@@ -4,9 +4,16 @@ import { getSession } from '@/lib/session';
 import { getMailProviderForAccount } from '@/lib/get-provider';
 import { oauthReauthorizationResponse } from '@/lib/mail-route-errors';
 import { UnsupportedCapabilityError } from '@/providers/stalwart-jmap/jmap-capabilities';
+import { checkRateLimit } from '@/lib/rate-limit';
+import { getClientIp } from '@/lib/client-ip';
+import { readBodyWithLimit } from '@/lib/request-body';
+import {
+  MAX_SIEVE_REQUEST_BYTES,
+  MAX_SIEVE_SCRIPT_CHARS,
+} from '@/lib/mail-request-limits';
 
 const schema = z.object({
-  content: z.string().min(1),
+  content: z.string().min(1).max(MAX_SIEVE_SCRIPT_CHARS),
 });
 
 export async function POST(request: NextRequest) {
@@ -16,7 +23,20 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
 
-    const body = await request.json();
+    const clientIp = getClientIp(request);
+    const rateLimit = checkRateLimit(`${session.accountId}:${clientIp}`, 'api', request, clientIp);
+    if (!rateLimit.allowed) {
+      return NextResponse.json(
+        { error: 'Too many requests', resetAt: rateLimit.resetAt },
+        { status: 429 }
+      );
+    }
+
+    const rawBody = await readBodyWithLimit(request, MAX_SIEVE_REQUEST_BYTES);
+    if (rawBody === null) {
+      return NextResponse.json({ error: 'Sieve script is too large' }, { status: 413 });
+    }
+    const body = JSON.parse(rawBody);
     const { content } = schema.parse(body);
 
     const provider = getMailProviderForAccount(session.accountId);

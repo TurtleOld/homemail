@@ -114,6 +114,7 @@ export function isLabelKeyword(keyword: string): boolean {
   return (
     keyword.startsWith(LABEL_KEYWORD_PREFIX) &&
     keyword.length > LABEL_KEYWORD_PREFIX.length &&
+    keyword.length <= MAX_LABEL_KEYWORD_LENGTH &&
     /^[A-Za-z0-9_$-]+$/.test(keyword)
   );
 }

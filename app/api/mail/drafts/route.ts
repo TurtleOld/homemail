@@ -10,14 +10,25 @@ import { AttachmentLimitError } from '@/lib/mail-request-limits';
 import { signImageResourceToken } from '@/lib/protected-message-content';
 import { PROTECTED_IMAGE_PATH } from '@/lib/sanitize';
 import { DraftConflictError } from '@/providers/stalwart-jmap/stalwart-provider';
+import { checkRateLimit } from '@/lib/rate-limit';
+import { getClientIp } from '@/lib/client-ip';
+import { readBodyWithLimit } from '@/lib/request-body';
+
+const MAX_DRAFT_REQUEST_BYTES = 35 * 1024 * 1024;
+const MAX_DRAFT_DELETE_BODY_BYTES = 8 * 1024;
+const MAX_DRAFT_HTML_CHARS = 10 * 1024 * 1024;
+const MAX_DRAFT_RECIPIENTS = 100;
+const MAX_EMAIL_LENGTH = 320;
+
+const draftEmailSchema = z.string().email().max(MAX_EMAIL_LENGTH);
 
 const draftSchema = z.object({
-  id: z.string().optional(),
-  to: z.array(z.string().email()).optional().default([]),
-  cc: z.array(z.string().email()).optional(),
-  bcc: z.array(z.string().email()).optional(),
-  subject: z.string().optional().default(''),
-  html: z.string().optional().default(''),
+  id: z.string().max(512).optional(),
+  to: z.array(draftEmailSchema).max(MAX_DRAFT_RECIPIENTS).optional().default([]),
+  cc: z.array(draftEmailSchema).max(MAX_DRAFT_RECIPIENTS).optional(),
+  bcc: z.array(draftEmailSchema).max(MAX_DRAFT_RECIPIENTS).optional(),
+  subject: z.string().max(1000).optional().default(''),
+  html: z.string().max(MAX_DRAFT_HTML_CHARS).optional().default(''),
   identityId: z.string().min(1).max(255).optional(),
   inReplyTo: z.string().max(1000).optional(),
   references: z.array(z.string().max(1000)).max(100).optional(),
@@ -31,8 +42,21 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   }
 
+  const clientIp = getClientIp(request);
+  const rateLimit = checkRateLimit(`${session.accountId}:${clientIp}`, 'api', request, clientIp);
+  if (!rateLimit.allowed) {
+    return NextResponse.json(
+      { error: 'Too many requests', resetAt: rateLimit.resetAt },
+      { status: 429 }
+    );
+  }
+
   try {
-    const body = await request.json();
+    const rawBody = await readBodyWithLimit(request, MAX_DRAFT_REQUEST_BYTES);
+    if (rawBody === null) {
+      return NextResponse.json({ error: 'Draft is too large' }, { status: 413 });
+    }
+    const body = JSON.parse(rawBody);
     const parsed = draftSchema.parse(body);
 
     const provider = getMailProviderForAccount(session.accountId);
@@ -105,10 +129,29 @@ export async function DELETE(request: NextRequest) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   }
 
+  const clientIp = getClientIp(request);
+  const rateLimit = checkRateLimit(`${session.accountId}:${clientIp}`, 'api', request, clientIp);
+  if (!rateLimit.allowed) {
+    return NextResponse.json(
+      { error: 'Too many requests', resetAt: rateLimit.resetAt },
+      { status: 429 }
+    );
+  }
+
   try {
     let rawId = request.nextUrl.searchParams.get('id') ?? undefined;
     if (!rawId) {
-      const body = (await request.json().catch(() => null)) as { id?: unknown } | null;
+      const rawBody = await readBodyWithLimit(request, MAX_DRAFT_DELETE_BODY_BYTES);
+      if (rawBody === null) {
+        return NextResponse.json({ error: 'Request body too large' }, { status: 413 });
+      }
+      const body = (() => {
+        try {
+          return JSON.parse(rawBody) as { id?: unknown } | null;
+        } catch {
+          return null;
+        }
+      })();
       if (typeof body?.id === 'string') rawId = body.id;
     }
     const data = deleteDraftSchema.parse({ id: rawId });

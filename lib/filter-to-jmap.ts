@@ -1,5 +1,5 @@
 import type { FilterGroup, FilterCondition, QuickFilterType } from './types';
-import { labelKeywordFromTagValue } from './label-keywords';
+import { isLabelKeyword, labelKeywordFromTagValue } from './label-keywords';
 
 /**
  * Conversion of search conditions into the JMAP filter shape of RFC 8621.
@@ -455,7 +455,8 @@ function convertTagCondition(condition: FilterCondition): JMAPFilter | null {
 
   const keywords = Array.from(
     new Set(rawValues.map((entry) => labelKeywordFromTagValue(entry)))
-  );
+  ).filter((keyword) => isLabelKeyword(keyword));
+  if (keywords.length === 0) return null;
   const negated = operator === 'notIn';
   const filters = keywords.map(
     (keyword): JMAPEmailFilter => (negated ? { notKeyword: keyword } : { hasKeyword: keyword })

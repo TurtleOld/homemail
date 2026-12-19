@@ -15,7 +15,7 @@ import {
   MAX_ATTACHMENT_TOTAL_BYTES,
   MAX_INLINE_IMAGE_BYTES,
 } from '@/lib/mail-request-limits';
-import { isAllowedInlineImageMime } from '@/lib/inline-images';
+import { isAllowedInlineImageMime, isSafeInlineContentId } from '@/lib/inline-images';
 
 /**
  * Checks that a string is padded standard base64, without recursing over it.
@@ -72,7 +72,12 @@ const attachmentFile = {
   filename: z.string().min(1).max(255),
   mime: z.string().min(1).max(100),
   disposition: z.enum(['attachment', 'inline']).optional(),
-  contentId: z.string().min(1).max(255).optional(),
+  contentId: z
+    .string()
+    .min(1)
+    .max(255)
+    .refine(isSafeInlineContentId, { message: 'Invalid contentId' })
+    .optional(),
 };
 
 function validateInlineAttachment(

@@ -1721,6 +1721,7 @@ export class JMAPClient {
     const entries = Object.entries(updates);
     if (entries.length === 0) return;
     const batchSize = await this.maxObjectsInSet();
+    const rejectedUpdates: Record<string, unknown> = {};
 
     for (let i = 0; i < entries.length; i += batchSize) {
       const response = await this.request([
@@ -1739,8 +1740,14 @@ export class JMAPClient {
         throw new Error('Invalid email set response');
       }
 
-      throwIfEmailsRejected(setResponse[1], 'notUpdated');
+      const notUpdated = (setResponse[1] as { notUpdated?: Record<string, unknown> } | undefined)
+        ?.notUpdated;
+      if (notUpdated) {
+        Object.assign(rejectedUpdates, notUpdated);
+      }
     }
+
+    throwIfEmailsRejected({ notUpdated: rejectedUpdates }, 'notUpdated');
   }
 
   async destroyEmails(emailIds: string[], accountId?: string): Promise<void> {

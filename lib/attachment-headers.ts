@@ -70,8 +70,7 @@ export function safeMime(raw: string): string {
   if (
     base === 'text/html' ||
     base === 'text/xml' ||
-    base === 'application/xhtml+xml' ||
-    base === 'application/xml' && !SAFE_MIME_TYPES.has(base)
+    base === 'application/xhtml+xml'
   ) {
     return 'application/octet-stream';
   }

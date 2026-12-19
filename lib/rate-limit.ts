@@ -1,5 +1,6 @@
 import { RATE_LIMITS, isIpWhitelisted, isIpBlacklisted, type RateLimitConfig } from './rate-limit-config';
 import { SecurityLogger } from './security-logger';
+import { getClientIp } from './client-ip';
 
 interface RateLimitEntry {
   count: number;
@@ -71,7 +72,7 @@ function evaluateRateLimit(
   request: Request | undefined,
   ip?: string
 ): RateLimitResult {
-  const clientIp = ip ?? identifier;
+  const clientIp = ip ?? (request ? getClientIp(request) : identifier);
   if (isIpWhitelisted(clientIp)) {
     return {
       allowed: true,

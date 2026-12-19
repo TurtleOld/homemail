@@ -62,7 +62,12 @@ describe('bulk message route boundaries', () => {
     );
     await POST(request);
 
-    expect(mocks.checkRateLimit).toHaveBeenCalledWith('account-1:203.0.113.7', 'bulk', request);
+    expect(mocks.checkRateLimit).toHaveBeenCalledWith(
+      'account-1:203.0.113.7',
+      'bulk',
+      request,
+      '203.0.113.7'
+    );
   });
 
   it('does not let a client pick its own bucket through a forwarding header', async () => {
@@ -72,7 +77,12 @@ describe('bulk message route boundaries', () => {
       bulkRequest({ ids: ['msg-1'], action: 'markRead' }, { 'x-forwarded-for': '203.0.113.7' })
     );
 
-    expect(mocks.checkRateLimit).toHaveBeenCalledWith('account-1:unknown', 'bulk', expect.anything());
+    expect(mocks.checkRateLimit).toHaveBeenCalledWith(
+      'account-1:unknown',
+      'bulk',
+      expect.anything(),
+      'unknown'
+    );
   });
 
   it('reports a throttled action with the time the window resets', async () => {

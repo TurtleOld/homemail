@@ -18,12 +18,21 @@ import {
   suppressLegacyLabelsForMessage,
 } from '@/lib/label-migration';
 import { oauthReauthorizationResponse } from '@/lib/mail-route-errors';
+import { checkRateLimit } from '@/lib/rate-limit';
+import { getClientIp } from '@/lib/client-ip';
+import { readBodyWithLimit } from '@/lib/request-body';
+
+const MAX_LABEL_REQUEST_BYTES = 256 * 1024;
+const MAX_LABEL_IDS_PER_REQUEST = 500;
+const MAX_LABEL_ID_LENGTH = 256;
+
+const labelIdSchema = z.string().min(1).max(MAX_LABEL_ID_LENGTH);
 
 const updateLabelsSchema = z
   .object({
-    labelIds: z.array(z.string()).optional(),
-    addLabelIds: z.array(z.string()).optional(),
-    removeLabelIds: z.array(z.string()).optional(),
+    labelIds: z.array(labelIdSchema).max(MAX_LABEL_IDS_PER_REQUEST).optional(),
+    addLabelIds: z.array(labelIdSchema).max(MAX_LABEL_IDS_PER_REQUEST).optional(),
+    removeLabelIds: z.array(labelIdSchema).max(MAX_LABEL_IDS_PER_REQUEST).optional(),
   })
   .refine(
     (data) =>
@@ -52,10 +61,23 @@ export async function POST(
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
 
+    const clientIp = getClientIp(request);
+    const rateLimit = checkRateLimit(`${session.accountId}:${clientIp}`, 'api', request, clientIp);
+    if (!rateLimit.allowed) {
+      return NextResponse.json(
+        { error: 'Too many requests', resetAt: rateLimit.resetAt },
+        { status: 429 }
+      );
+    }
+
     accountId = session.accountId;
     const { id } = await params;
     messageId = id;
-    const body = await request.json();
+    const rawBody = await readBodyWithLimit(request, MAX_LABEL_REQUEST_BYTES);
+    if (rawBody === null) {
+      return NextResponse.json({ error: 'Request body too large' }, { status: 413 });
+    }
+    const body = JSON.parse(rawBody);
     const data = updateLabelsSchema.parse(body);
     const provider = getMailProviderForAccount(session.accountId);
     const suppressedLabelIds = new Set<string>();

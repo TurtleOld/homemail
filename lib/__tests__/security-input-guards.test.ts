@@ -217,6 +217,10 @@ describe('safeMime', () => {
     expect(safeMime('application/xhtml+xml')).toBe('application/octet-stream');
   });
 
+  it('keeps whitelisted application/xml while denying text/xml', () => {
+    expect(safeMime('application/xml')).toBe('application/xml');
+  });
+
   it('passes safe MIME types through', () => {
     expect(safeMime('image/png')).toBe('image/png');
     expect(safeMime('application/pdf')).toBe('application/pdf');
