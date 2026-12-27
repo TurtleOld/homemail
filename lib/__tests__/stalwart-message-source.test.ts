@@ -29,12 +29,12 @@ function mockClient(overrides: Partial<Record<string, unknown>> = {}) {
         to: [{ email: 'recipient@example.test' }],
         subject: 'Quarterly report',
         size: 1234,
-        'header:Message-ID:asText': '<abc@example.test>\r\n',
-        'header:Authentication-Results:asText:all': [
-          'mx.example.test; dkim=pass header.d=example.test; spf=pass smtp.mailfrom=sender@example.test; dmarc=pass header.from=example.test',
+        'header:Message-ID': ' <abc@example.test>\r\n',
+        'header:Authentication-Results:all': [
+          ' mx.example.test;\r\n dkim=pass header.d=example.test; spf=pass smtp.mailfrom=sender@example.test; dmarc=pass header.from=example.test',
         ],
-        'header:Received-SPF:asText:all': [],
-        'header:DKIM-Signature:asText:all': ['v=1; d=example.test; s=selector'],
+        'header:Received-SPF:all': [],
+        'header:DKIM-Signature:all': ['v=1; d=example.test; s=selector'],
       },
     ]),
     downloadBlob: vi.fn().mockResolvedValue(new Response('raw rfc822 bytes', { status: 200 })),
@@ -65,10 +65,21 @@ describe('StalwartJMAPProvider.getMessageSource', () => {
 
   it('reports diagnostics with server-provided domains, defaulting missing checks to unavailable', async () => {
     const provider = new StalwartJMAPProvider();
-    withMockedClient(provider, mockClient());
+    const client = mockClient();
+    withMockedClient(provider, client);
 
     const handle = await provider.getMessageSource('account-1', 'message-1');
 
+    const requestedProperties: string[] = client.getEmails.mock.calls[0][1].properties;
+    expect(requestedProperties).toEqual(
+      expect.arrayContaining([
+        'header:Message-ID',
+        'header:Authentication-Results:all',
+        'header:Received-SPF:all',
+        'header:DKIM-Signature:all',
+      ])
+    );
+    expect(requestedProperties.some((prop) => prop.includes(':asText'))).toBe(false);
     expect(handle?.size).toBe(1234);
     expect(handle?.diagnostics).toMatchObject({
       messageId: '<abc@example.test>',
@@ -91,9 +102,9 @@ describe('StalwartJMAPProvider.getMessageSource', () => {
             to: [],
             subject: 'No auth headers',
             size: 10,
-            'header:Authentication-Results:asText:all': [],
-            'header:Received-SPF:asText:all': [],
-            'header:DKIM-Signature:asText:all': [],
+            'header:Authentication-Results:all': [],
+            'header:Received-SPF:all': [],
+            'header:DKIM-Signature:all': [],
           },
         ]),
       })
@@ -123,9 +134,9 @@ describe('StalwartJMAPProvider.getMessageSource', () => {
             // raw content blob of its own — only leaf parts do. Real
             // messages hit this path far more often than single-part ones.
             bodyStructure: { type: 'multipart/mixed', blobId: null, subParts: [] },
-            'header:Authentication-Results:asText:all': [],
-            'header:Received-SPF:asText:all': [],
-            'header:DKIM-Signature:asText:all': [],
+            'header:Authentication-Results:all': [],
+            'header:Received-SPF:all': [],
+            'header:DKIM-Signature:all': [],
           },
         ]),
       })
@@ -150,12 +161,12 @@ describe('StalwartJMAPProvider.getMessageSource', () => {
             to: [],
             subject: 'Authentication results',
             size: 10,
-            'header:Authentication-Results:asText:all': [
+            'header:Authentication-Results:all': [
               'mx.example.test; spf=pass smtp.mailfrom=sender@example.test; dkim=pass header.d=example.test; dmarc=pass header.from=example.test',
               'mx.forged.test; spf=fail smtp.mailfrom=evil.test; dkim=fail header.d=evil.test; dmarc=fail header.from=evil.test',
             ],
-            'header:Received-SPF:asText:all': [],
-            'header:DKIM-Signature:asText:all': [],
+            'header:Received-SPF:all': [],
+            'header:DKIM-Signature:all': [],
           },
         ]),
       })
@@ -181,11 +192,11 @@ describe('StalwartJMAPProvider.getMessageSource', () => {
             to: [],
             subject: 'Account domain authentication results',
             size: 10,
-            'header:Authentication-Results:asText:all': [
+            'header:Authentication-Results:all': [
               'mail.example.test; spf=pass smtp.mailfrom=sender@example.test',
             ],
-            'header:Received-SPF:asText:all': [],
-            'header:DKIM-Signature:asText:all': [],
+            'header:Received-SPF:all': [],
+            'header:DKIM-Signature:all': [],
           },
         ]),
       })
@@ -209,12 +220,12 @@ describe('StalwartJMAPProvider.getMessageSource', () => {
             to: [],
             subject: 'Received-SPF fallback',
             size: 10,
-            'header:Authentication-Results:asText:all': [],
-            'header:Received-SPF:asText:all': [
+            'header:Authentication-Results:all': [],
+            'header:Received-SPF:all': [
               'Pass (sender SPF authorized) identity=mailfrom; client-ip=192.0.2.1; envelope-from="user@example.test"; helo=mail.example.test',
               'Fail (forged) identity=mailfrom; envelope-from=forged@evil.test',
             ],
-            'header:DKIM-Signature:asText:all': ['v=1; d=example.test; s=selector'],
+            'header:DKIM-Signature:all': ['v=1; d=example.test; s=selector'],
           },
         ]),
       })
@@ -240,11 +251,11 @@ describe('StalwartJMAPProvider.getMessageSource', () => {
             to: [],
             subject: 'Received-SPF helo identity',
             size: 10,
-            'header:Authentication-Results:asText:all': [],
-            'header:Received-SPF:asText:all': [
+            'header:Authentication-Results:all': [],
+            'header:Received-SPF:all': [
               'Pass (sender SPF authorized) identity=helo; client-ip=192.0.2.1; envelope-from="user@example.test"; helo="mx.sender.example.test"',
             ],
-            'header:DKIM-Signature:asText:all': [],
+            'header:DKIM-Signature:all': [],
           },
         ]),
       })
@@ -268,13 +279,13 @@ describe('StalwartJMAPProvider.getMessageSource', () => {
             to: [],
             subject: 'Untrusted authentication results',
             size: 10,
-            'header:Authentication-Results:asText:all': [
+            'header:Authentication-Results:all': [
               'mx.attacker.test; spf=pass smtp.mailfrom=sender@example.test; dkim=pass header.d=example.test; dmarc=pass header.from=example.test',
             ],
-            'header:Received-SPF:asText:all': [
+            'header:Received-SPF:all': [
               'Pass (sender SPF authorized) identity=mailfrom; envelope-from="user@example.test"; helo=mail.example.test',
             ],
-            'header:DKIM-Signature:asText:all': [],
+            'header:DKIM-Signature:all': [],
           },
         ]),
       })

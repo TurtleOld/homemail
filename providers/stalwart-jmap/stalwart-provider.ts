@@ -288,11 +288,16 @@ function extractAttachmentsFromBodyStructure(part: any): Attachment[] {
 }
 
 /** Reads the value of the topmost instance from a `:all` header property. */
+function unfoldHeaderValue(value: unknown): string {
+  if (typeof value !== 'string') return '';
+  return value.replace(/\r?\n[ \t]+/g, ' ').trim();
+}
+
 function topHeaderValue(value: unknown): string {
   if (Array.isArray(value)) {
-    return typeof value[0] === 'string' ? value[0] : '';
+    return unfoldHeaderValue(value[0]);
   }
-  return typeof value === 'string' ? value : '';
+  return unfoldHeaderValue(value);
 }
 
 function normalizeHost(value: string): string {
@@ -871,13 +876,13 @@ async function renderBodyParts(
  */
 function listUnsubscribeHeaders(email: Record<string, unknown>): Record<string, string> | undefined {
   const headers: Record<string, string> = {};
-  const unsubscribe = email['header:List-Unsubscribe:asText'];
-  const post = email['header:List-Unsubscribe-Post:asText'];
-  if (typeof unsubscribe === 'string' && unsubscribe.trim()) {
-    headers['list-unsubscribe'] = unsubscribe.trim();
+  const unsubscribe = unfoldHeaderValue(email['header:List-Unsubscribe']);
+  const post = unfoldHeaderValue(email['header:List-Unsubscribe-Post']);
+  if (unsubscribe) {
+    headers['list-unsubscribe'] = unsubscribe;
   }
-  if (typeof post === 'string' && post.trim()) {
-    headers['list-unsubscribe-post'] = post.trim();
+  if (post) {
+    headers['list-unsubscribe-post'] = post;
   }
   return Object.keys(headers).length > 0 ? headers : undefined;
 }
@@ -913,19 +918,17 @@ function buildMessageSourceHandle(
   const messageId = email.id;
   const size: number = typeof email.size === 'number' ? email.size : 0;
   const from = email.from?.[0] || { email: 'unknown' };
-  const rawAuthResultsHeader = topHeaderValue(email['header:Authentication-Results:asText:all']);
+  const rawAuthResultsHeader = topHeaderValue(email['header:Authentication-Results:all']);
   const authHeaderRejected =
     rawAuthResultsHeader.length > 0 &&
     !isTrustedAuthServId(rawAuthResultsHeader, trustedAuthServIds);
   const authResultsHeader = authHeaderRejected
     ? ''
     : trustedAuthResultsHeader(rawAuthResultsHeader, trustedAuthServIds);
-  const receivedSpfHeader = topHeaderValue(email['header:Received-SPF:asText:all']);
-  const dkimSignatureHeader = topHeaderValue(email['header:DKIM-Signature:asText:all']);
-  const messageIdHeader: string | undefined =
-    typeof email['header:Message-ID:asText'] === 'string'
-      ? email['header:Message-ID:asText'].trim() || undefined
-      : undefined;
+  const receivedSpfHeader = topHeaderValue(email['header:Received-SPF:all']);
+  const dkimSignatureHeader = topHeaderValue(email['header:DKIM-Signature:all']);
+  const rawMessageId = unfoldHeaderValue(email['header:Message-ID']);
+  const messageIdHeader: string | undefined = rawMessageId || undefined;
 
   const diagnostics: MessageSourceDiagnostics = {
     from: { email: from.email, name: from.name },
@@ -2312,11 +2315,13 @@ export class StalwartJMAPProvider implements MailProvider {
         'attachments',
         'hasAttachment',
         'size',
-        'header:Authentication-Results:asText:all',
-        'header:Received-SPF:asText:all',
-        'header:DKIM-Signature:asText:all',
-        'header:List-Unsubscribe:asText',
-        'header:List-Unsubscribe-Post:asText',
+        // Use RFC 8621 §4.1.2.1 raw header form so strict JMAP servers
+        // (Stalwart v1+) accept structured RFC 2369/5322 headers.
+        'header:Authentication-Results:all',
+        'header:Received-SPF:all',
+        'header:DKIM-Signature:all',
+        'header:List-Unsubscribe',
+        'header:List-Unsubscribe-Post',
       ],
       fetchTextBodyValues: true,
       fetchHTMLBodyValues: true,
@@ -2408,13 +2413,13 @@ export class StalwartJMAPProvider implements MailProvider {
     }
 
     // Parse DKIM/SPF/DMARC from the topmost server-added headers
-    const rawAuthHeader = topHeaderValue((email as any)['header:Authentication-Results:asText:all']);
+    const rawAuthHeader = topHeaderValue((email as any)['header:Authentication-Results:all']);
     const authHeaderRejected =
       rawAuthHeader.length > 0 && !isTrustedAuthServId(rawAuthHeader, trustedAuthServIds);
     const authHeader = authHeaderRejected
       ? ''
       : trustedAuthResultsHeader(rawAuthHeader, trustedAuthServIds);
-    const spfHeader = topHeaderValue((email as any)['header:Received-SPF:asText:all']);
+    const spfHeader = topHeaderValue((email as any)['header:Received-SPF:all']);
     const parsedSpf = parseAuthResultValue(authHeader, 'spf');
 
     const authResults: import('@/lib/types').MessageAuthResults = {
@@ -2508,10 +2513,10 @@ export class StalwartJMAPProvider implements MailProvider {
         'cc',
         'subject',
         'size',
-        'header:Message-ID:asText',
-        'header:Authentication-Results:asText:all',
-        'header:Received-SPF:asText:all',
-        'header:DKIM-Signature:asText:all',
+        'header:Message-ID',
+        'header:Authentication-Results:all',
+        'header:Received-SPF:all',
+        'header:DKIM-Signature:all',
       ],
     });
 
@@ -2556,7 +2561,7 @@ export class StalwartJMAPProvider implements MailProvider {
         'id',
         'from',
         'receivedAt',
-        ...headerNames.map((name) => `header:${name}:asText`),
+        ...headerNames.map((name) => `header:${name}`),
       ],
     });
 
@@ -2570,9 +2575,9 @@ export class StalwartJMAPProvider implements MailProvider {
 
       const headers: Record<string, string> = {};
       for (const name of headerNames) {
-        const value = email[`header:${name}:asText`];
-        if (typeof value === 'string' && value.trim()) {
-          headers[name.toLowerCase()] = value.trim();
+        const value = unfoldHeaderValue(email[`header:${name}`]);
+        if (value) {
+          headers[name.toLowerCase()] = value;
         }
       }
 
