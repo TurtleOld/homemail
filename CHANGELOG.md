@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.11.0](https://github.com/TurtleOld/homemail/compare/v0.10.0...v0.11.0) (2026-12-27)
+
+
+### Features
+
+* **push:** добавить FCM push-релей для мобильного клиента ([#265](https://github.com/TurtleOld/homemail/issues/265)) ([5b11ffe](https://github.com/TurtleOld/homemail/commit/5b11ffeda9fee14516a491ba5d142a4ddf94531c))
+
 ## [0.10.0](https://github.com/TurtleOld/homemail/compare/v0.9.1...v0.10.0) (2026-12-19)
 
 
