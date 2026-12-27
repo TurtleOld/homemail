@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.11.1](https://github.com/TurtleOld/homemail/compare/v0.11.0...v0.11.1) (2026-12-27)
+
+
+### Bug Fixes
+
+* **jmap:** запрашивать заголовки Email/get в raw-форме по RFC 8621 ([#266](https://github.com/TurtleOld/homemail/issues/266)) ([44b8461](https://github.com/TurtleOld/homemail/commit/44b8461684fe22e5c0a1e189f60601d45832cf82))
+
 ## [0.11.0](https://github.com/TurtleOld/homemail/compare/v0.10.0...v0.11.0) (2026-12-27)
 
 
