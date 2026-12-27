@@ -93,14 +93,27 @@ describe('middleware CSRF guard', () => {
     expect(response.status).toBe(200);
   });
 
-  it('does not require a token for auth and mobile API routes', async () => {
-    const [authResponse, mobileResponse] = await Promise.all([
+  it('does not require a token for auth, mobile and FCM push relay API routes', async () => {
+    const [authResponse, mobileResponse, fcmRegisterResponse, fcmHookResponse] = await Promise.all([
       middleware(apiRequest('/api/auth/logout', 'POST')),
       middleware(apiRequest('/api/mobile/ntfy/poll', 'POST')),
+      middleware(
+        new NextRequest(`${APP_ORIGIN}/api/push/fcm/register`, {
+          method: 'POST',
+          headers: { Authorization: 'Bearer token' },
+        })
+      ),
+      middleware(
+        new NextRequest(`${APP_ORIGIN}/api/push/fcm/hook/${'a'.repeat(64)}`, {
+          method: 'POST',
+        })
+      ),
     ]);
 
     expect(authResponse.status).toBe(200);
     expect(mobileResponse.status).toBe(200);
+    expect(fcmRegisterResponse.status).toBe(200);
+    expect(fcmHookResponse.status).toBe(200);
   });
 
   it('accepts CSP violation reports sent by the browser without a token or session', async () => {

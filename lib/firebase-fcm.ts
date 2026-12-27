@@ -1,4 +1,5 @@
 import { createHash, createSign } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 
 type FirebaseServiceAccount = {
   project_id: string;
@@ -10,6 +11,27 @@ type TokenResponse = {
   access_token?: string;
   expires_in?: number;
 };
+
+type FcmErrorPayload = {
+  error?: {
+    status?: string;
+    message?: string;
+    details?: Array<{
+      errorCode?: string;
+    }>;
+  };
+};
+
+/** Result of sending a data-only wake-up push to a single FCM token. */
+export type FcmSendTokenResult = 'sent' | 'unregistered';
+
+/** Raised when FCM delivery is attempted without a configured service account. */
+export class FcmNotConfiguredError extends Error {
+  constructor() {
+    super('[fcm] Firebase service account is not configured');
+    this.name = 'FcmNotConfiguredError';
+  }
+}
 
 const FCM_SCOPE = 'https://www.googleapis.com/auth/firebase.messaging';
 const TOKEN_URL = 'https://oauth2.googleapis.com/token';
@@ -29,11 +51,27 @@ let warnedMissingConfig = false;
 const tokenRequests = new Map<string, Promise<string>>();
 
 function readServiceAccount(): FirebaseServiceAccount | null {
-  const raw = process.env.FIREBASE_SERVICE_ACCOUNT_JSON?.trim();
+  let raw = process.env.FIREBASE_SERVICE_ACCOUNT_JSON?.trim();
+  let source = 'FIREBASE_SERVICE_ACCOUNT_JSON';
+  const serviceAccountPath = process.env.FIREBASE_SERVICE_ACCOUNT_PATH?.trim();
+
+  if (!raw && serviceAccountPath) {
+    source = 'FIREBASE_SERVICE_ACCOUNT_PATH';
+    try {
+      raw = readFileSync(serviceAccountPath, 'utf8').trim();
+    } catch (error) {
+      throw new Error(
+        `[fcm] Failed to read FIREBASE_SERVICE_ACCOUNT_PATH: ${error instanceof Error ? error.message : String(error)}`
+      );
+    }
+  }
+
   if (!raw) {
     if (!warnedMissingConfig) {
       warnedMissingConfig = true;
-      console.warn('[fcm] FIREBASE_SERVICE_ACCOUNT_JSON is missing, wake-up ping is disabled');
+      console.warn(
+        '[fcm] FIREBASE_SERVICE_ACCOUNT_JSON and FIREBASE_SERVICE_ACCOUNT_PATH are missing, wake-up ping is disabled'
+      );
     }
     return null;
   }
@@ -43,7 +81,7 @@ function readServiceAccount(): FirebaseServiceAccount | null {
     parsed = JSON.parse(raw) as Partial<FirebaseServiceAccount>;
   } catch (error) {
     throw new Error(
-      `[fcm] Invalid FIREBASE_SERVICE_ACCOUNT_JSON: ${error instanceof Error ? error.message : String(error)}`
+      `[fcm] Invalid ${source}: ${error instanceof Error ? error.message : String(error)}`
     );
   }
 
@@ -154,6 +192,98 @@ async function getAccessToken(serviceAccount: FirebaseServiceAccount): Promise<s
       tokenRequests.delete(key);
     }
   }
+}
+
+function isUnregisteredResponse(status: number, body: string): boolean {
+  if (status === 404) {
+    return true;
+  }
+
+  if (!body) {
+    return false;
+  }
+
+  try {
+    const parsed = JSON.parse(body) as FcmErrorPayload;
+    if (parsed.error?.status === 'NOT_FOUND') {
+      return true;
+    }
+    if (parsed.error?.details?.some((detail) => detail.errorCode === 'UNREGISTERED')) {
+      return true;
+    }
+    return parsed.error?.message?.includes('UNREGISTERED') ?? false;
+  } catch {
+    return body.includes('UNREGISTERED');
+  }
+}
+
+/**
+ * Sends a data-only JMAP state-change ping to a single FCM registration token.
+ *
+ * No message metadata is included in the payload so sensitive mail details
+ * never pass through Google's push infrastructure.
+ *
+ * Args:
+ *   token: Device FCM registration token.
+ *
+ * Returns:
+ *   `'sent'` when FCM accepts the message, or `'unregistered'` when the token
+ *   is no longer valid (HTTP 404 or `UNREGISTERED`).
+ *
+ * Raises:
+ *   FcmNotConfiguredError: No Firebase service account is configured.
+ *   Error: OAuth exchange or FCM send fails for another reason.
+ */
+export async function sendPushToToken({ token }: { token: string }): Promise<FcmSendTokenResult> {
+  const normalizedToken = token.trim();
+  if (!normalizedToken) {
+    return 'unregistered';
+  }
+
+  const serviceAccount = readServiceAccount();
+  if (!serviceAccount) {
+    throw new FcmNotConfiguredError();
+  }
+
+  const accessToken = await getAccessToken(serviceAccount);
+  const response = await fetch(
+    `${FCM_API_BASE}/${encodeURIComponent(serviceAccount.project_id)}/messages:send`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        message: {
+          token: normalizedToken,
+          data: {
+            type: 'jmap_state_change',
+          },
+          android: {
+            priority: 'HIGH',
+          },
+        },
+      }),
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    }
+  );
+
+  if (!response.ok) {
+    if (response.status === 401) {
+      const key = credentialsKey(serviceAccount);
+      if (cachedToken?.key === key && cachedToken.token === accessToken) {
+        cachedToken = null;
+      }
+    }
+    const body = typeof response.text === 'function' ? await response.text().catch(() => '') : '';
+    if (isUnregisteredResponse(response.status, body)) {
+      return 'unregistered';
+    }
+    throw new Error(`[fcm] Send failed: ${response.status}${body ? ` ${body}` : ''}`);
+  }
+
+  return 'sent';
 }
 
 /**

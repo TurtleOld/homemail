@@ -259,7 +259,7 @@ describe('sendWakeUpPing', () => {
 
     expect(calls).toHaveLength(0);
     expect(warn).toHaveBeenCalledWith(
-      expect.stringContaining('FIREBASE_SERVICE_ACCOUNT_JSON is missing')
+      expect.stringContaining('FIREBASE_SERVICE_ACCOUNT_JSON and FIREBASE_SERVICE_ACCOUNT_PATH are missing')
     );
   });
 

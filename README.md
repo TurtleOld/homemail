@@ -264,6 +264,23 @@ TCP-проверки доступности SMTP в `/api/mail/status` и на �
 
 **Подробная документация:** см. `providers/stalwart-jmap/README.md`.
 
+### FCM push-релей (MobileMail)
+
+Для пробуждения Android-клиента MobileMail по событиям JMAP `PushSubscription`
+доступен встроенный FCM HTTP v1 релей (data-only сообщение `{ type: "jmap_state_change" }`
+без данных писем):
+
+- `POST /api/push/fcm/register` (`Authorization: Bearer <stalwart_oauth_access_token>`,
+  тело `{ fcmToken, channelId? }`) — регистрирует или обновляет канал и возвращает `{ channelId, hookUrl }`.
+- `PUT /api/push/fcm/register` (`Authorization: Bearer <token>`,
+  тело `{ channelId, fcmToken }`) — обновляет `fcmToken` для существующего канала владельца.
+- `DELETE /api/push/fcm/register/[channelId]` (`Authorization: Bearer <token>`) — удаляет канал владельца.
+- `POST /api/push/fcm/hook/[channelId]` — вызывается Stalwart `PushSubscription`; при
+  ответе FCM `UNREGISTERED` / `404` удаляет канал и возвращает `410 Gone` (RFC 8030).
+
+Учётные данные Firebase задаются через `FIREBASE_SERVICE_ACCOUNT_JSON` (однострочный JSON)
+либо `FIREBASE_SERVICE_ACCOUNT_PATH` (путь к JSON-файлу сервисного аккаунта).
+
 ### Маппинг сущностей
 
 **JMAP (Stalwart):**
