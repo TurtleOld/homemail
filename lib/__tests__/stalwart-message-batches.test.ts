@@ -113,7 +113,7 @@ describe('StalwartJMAPProvider getMessageHeaders', () => {
         id: 'message-2',
         from: [{ email: 'news@example.test', name: 'News' }],
         receivedAt: '2026-10-02T10:00:00Z',
-        'header:List-Unsubscribe:asText': ' <https://example.test/unsubscribe?id=2> ',
+        'header:List-Unsubscribe': ' <https://example.test/unsubscribe?id=2>\r\n ',
       },
       {
         id: 'message-1',
@@ -136,8 +136,9 @@ describe('StalwartJMAPProvider getMessageHeaders', () => {
     expect(getEmails.mock.calls[0][0]).toEqual(['message-1', 'message-2', 'gone']);
     const properties: string[] = getEmails.mock.calls[0][1].properties;
     expect(properties).toEqual(
-      expect.arrayContaining(['id', 'from', 'receivedAt', 'header:List-Unsubscribe:asText'])
+      expect.arrayContaining(['id', 'from', 'receivedAt', 'header:List-Unsubscribe'])
     );
+    expect(properties.some((prop) => prop.includes(':asText'))).toBe(false);
     expect(properties).not.toContain('bodyStructure');
     expect(summaries).toEqual([
       {

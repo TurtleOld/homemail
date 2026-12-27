@@ -186,11 +186,11 @@ describe('StalwartJMAPProvider message details', () => {
   it('reads the top Authentication-Results header instead of a forged lower one', async () => {
     const getEmails = vi.fn().mockResolvedValue([
       email({
-        'header:Authentication-Results:asText:all': [
+        'header:Authentication-Results:all': [
           'mx.example.test; spf=pass smtp.mailfrom=sender@example.test; dkim=pass header.d=example.test; dmarc=pass header.from=example.test',
           'mx.forged.test; spf=fail; dkim=fail; dmarc=fail',
         ],
-        'header:Received-SPF:asText:all': [],
+        'header:Received-SPF:all': [],
       }),
     ]);
     const provider = providerWithClient({
@@ -201,8 +201,11 @@ describe('StalwartJMAPProvider message details', () => {
     const message = await provider.getMessage('account-1', 'message-1');
 
     expect(getEmails.mock.calls[0][1].properties).toContain(
-      'header:Authentication-Results:asText:all'
+      'header:Authentication-Results:all'
     );
+    expect(
+      getEmails.mock.calls[0][1].properties.some((prop: string) => prop.includes(':asText'))
+    ).toBe(false);
     expect(message?.authResults).toEqual({ spf: 'pass', dkim: 'pass', dmarc: 'pass' });
   });
 
@@ -211,8 +214,8 @@ describe('StalwartJMAPProvider message details', () => {
       getSession: vi.fn().mockResolvedValue(SESSION),
       getEmails: vi.fn().mockResolvedValue([
         email({
-          'header:Authentication-Results:asText:all': [],
-          'header:Received-SPF:asText:all': [
+          'header:Authentication-Results:all': [],
+          'header:Received-SPF:all': [
             'Pass (sender SPF authorized) identity=mailfrom; client-ip=192.0.2.1; envelope-from="user@example.test"; helo=mail.example.test',
             'Fail (forged) identity=mailfrom; envelope-from=forged@evil.test',
           ],
@@ -230,10 +233,10 @@ describe('StalwartJMAPProvider message details', () => {
       getSession: vi.fn().mockResolvedValue(SESSION),
       getEmails: vi.fn().mockResolvedValue([
         email({
-          'header:Authentication-Results:asText:all': [
+          'header:Authentication-Results:all': [
             'mx.attacker.test; spf=pass smtp.mailfrom=sender@example.test; dkim=pass header.d=example.test; dmarc=pass header.from=example.test',
           ],
-          'header:Received-SPF:asText:all': [
+          'header:Received-SPF:all': [
             'Pass (sender SPF authorized) identity=mailfrom; envelope-from="user@example.test"; helo=mail.example.test',
           ],
         }),

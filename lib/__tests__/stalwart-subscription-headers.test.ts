@@ -40,8 +40,8 @@ describe('StalwartJMAPProvider getMessage unsubscribe headers', () => {
         to: [{ email: 'member@example.test' }],
         subject: 'Weekly',
         receivedAt: '2026-10-01T10:00:00Z',
-        'header:List-Unsubscribe:asText': ' <https://example.test/unsubscribe?id=1> ',
-        'header:List-Unsubscribe-Post:asText': 'List-Unsubscribe=One-Click',
+        'header:List-Unsubscribe': ' <https://example.test/unsubscribe?id=1>\r\n ',
+        'header:List-Unsubscribe-Post': ' List-Unsubscribe=One-Click\r\n',
       },
     ]);
     const provider = providerWithClient({
@@ -51,12 +51,14 @@ describe('StalwartJMAPProvider getMessage unsubscribe headers', () => {
 
     const message = await provider.getMessage('account-1', 'message-1');
 
-    expect(getEmails.mock.calls[0][1].properties).toEqual(
+    const requestedProperties: string[] = getEmails.mock.calls[0][1].properties;
+    expect(requestedProperties).toEqual(
       expect.arrayContaining([
-        'header:List-Unsubscribe:asText',
-        'header:List-Unsubscribe-Post:asText',
+        'header:List-Unsubscribe',
+        'header:List-Unsubscribe-Post',
       ])
     );
+    expect(requestedProperties.some((prop) => prop.includes(':asText'))).toBe(false);
     expect(message?.headers).toEqual({
       'list-unsubscribe': '<https://example.test/unsubscribe?id=1>',
       'list-unsubscribe-post': 'List-Unsubscribe=One-Click',
