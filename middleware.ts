@@ -82,6 +82,12 @@ async function handleRequest(request: NextRequest) {
     return NextResponse.next();
   }
 
+  // FCM push relay authenticates registration with OAuth bearer tokens and
+  // hooks are invoked directly by Stalwart PushSubscription.
+  if (pathname.startsWith('/api/push/fcm/')) {
+    return NextResponse.next();
+  }
+
   // Browsers post CSP reports on their own, without cookies or custom headers.
   if (pathname === '/api/csp-report') {
     return NextResponse.next();

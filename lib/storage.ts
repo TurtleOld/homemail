@@ -437,6 +437,19 @@ export async function writeEncryptedStorage<T>(key: string, value: T): Promise<v
 }
 
 /**
+ * Remove a storage slot if it exists.
+ *
+ * Args:
+ *   key: Storage key scoped to an account or feature.
+ */
+export async function deleteStorage(key: string): Promise<void> {
+  assertValidStorageKey(key);
+  await runStorageWrite((db) => {
+    db.prepare('DELETE FROM storage_slots WHERE key = ?').run(key);
+  });
+}
+
+/**
  * Run a read-modify-write cycle on one or more storage keys under one database
  * transaction, so concurrent requests and worker processes cannot overwrite
  * each other's changes.
